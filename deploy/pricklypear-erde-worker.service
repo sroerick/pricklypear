@@ -1,0 +1,17 @@
+[Unit]
+Description=Pricklypear OS Erde Worker (Isolated X25519 Unsealer + Law-2 LLM Runner)
+After=pricklypear-os.service
+
+[Service]
+Type=oneshot
+User=pricklypear-worker
+Group=pricklypear
+UMask=0007
+WorkingDirectory=/var/lib/pricklypear
+ExecStart=/usr/local/bin/pp-erde-worker-run
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pricklypear/store
+ReadOnlyPaths=/etc/pricklypear/vault.key /etc/pricklypear/llm.env

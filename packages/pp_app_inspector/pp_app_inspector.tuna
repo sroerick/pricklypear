@@ -1,0 +1,34 @@
+-- pkg/pp_app_inspector: Independent Dynamic Web App Plugin for Pricklypear OS.
+-- NEVER imported by pp_os_runtime or tcvm_pricklypear!
+-- Mounted automatically at `/apps/inspector` via `prim("image.resolve", "pp_app_inspector")`
+-- whenever this `.tpack` is booted into the CAS image store.
+
+import "core/std" [list_len, int_to_bytes, bytes_replace]
+
+def insp_esc s =
+  s |> bytes_replace "&" "&amp;" |> bytes_replace "<" "&lt;" |> bytes_replace ">" "&gt;"
+
+export def pp_app_inspector req =
+  let defs = prim("image.defs", <>) in
+  let body =
+    "<div class=\"card\">"
+    ++ "<h1>Dynamic Plugin App: Live Image Inspector</h1>"
+    ++ "<p>This web app lives in an <strong>independent <code>.tpack</code> bundle</strong> never imported by Pricklypear core. "
+    ++ "It was resolved live from the CAS image via <code>prim(\"image.resolve\", \"pp_app_inspector\")</code>.</p>"
+    ++ "<ul>"
+    ++ "<li>Request method: <code>" ++ insp_esc req.method ++ "</code></li>"
+    ++ "<li>Request path: <code>" ++ insp_esc req.path ++ "</code></li>"
+    ++ "<li>Authenticated user: <code>" ++ insp_esc req.user ++ "</code></li>"
+    ++ "<li>Live defs visible in VM: <code>" ++ int_to_bytes (list_len defs) ++ "</code></li>"
+    ++ "</ul>"
+    ++ "<p><a href=\"/os\">Back to OS Console</a></p>"
+    ++ "</div>"
+  in
+  <"html" | "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Inspector App</title></head><body>" ++ body ++ "</body></html>">
+
+spec pp_app_inspector
+  "Dynamic web app plugin exports pp_app_inspector returning an HTML rose tree."
+  status implemented
+  caps [image]
+  accept "html esc escapes angle brackets" =
+    insp_esc "<script>" == "&lt;script&gt;"

@@ -1,0 +1,178 @@
+# Pricklypear OS — Docker Compose Deployment
+#
+# Quickstart (minimal OS: VM + Kernel + Filmstrip + capability-separated Erde worker):
+#   docker compose up -d
+#   open http://localhost:8080
+#
+# Opt-in pure-Tuna showcase apps (Office, Forge, Mail, Music, BitTorrent):
+#   docker compose --profile showcase up -d
+#
+# Opt-in automatic HTTPS reverse proxy via Caddy (set PP_DOMAIN in .env):
+#   docker compose --profile tls up -d
+
+services:
+  pricklypear:
+    image: ${PP_IMAGE_WEB:-ghcr.io/sroerick/pricklypear:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: web
+    platform: linux/amd64
+    restart: unless-stopped
+    ports:
+      - "${PP_BIND_ADDR:-127.0.0.1}:${PP_PORT:-8080}:18080"
+    environment:
+      PP_PORT: "18080"
+      PP_ADMIN_USER: "${PP_ADMIN_USER:-admin}"
+      PP_ADMIN_PASS: "${PP_ADMIN_PASS:-}"
+      PP_ADMIN_TOKEN: "${PP_ADMIN_TOKEN:-}"
+      PP_DOMAIN: "${PP_DOMAIN:-}"
+      PP_INSTALL_PACKAGES: "${PP_INSTALL_PACKAGES:-}"
+      PP_REBOOT_ON_START: "${PP_REBOOT_ON_START:-1}"
+    volumes:
+      - pricklypear-data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18080/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
+
+  erde-worker:
+    image: ${PP_IMAGE_WORKER:-ghcr.io/sroerick/pricklypear-worker:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: worker
+    platform: linux/amd64
+    restart: unless-stopped
+    depends_on:
+      pricklypear:
+        condition: service_healthy
+    environment:
+      PP_WORKER_INTERVAL: "${PP_WORKER_INTERVAL:-3}"
+      # Optional host-level fallback LLM keys (Law-2 $VAULT isolated; never mounted into web container).
+      # Users can also seal their own keys at /profile using the X25519 public key.
+      TCVM_VAULT_OPENAI_API_KEY: "${TCVM_VAULT_OPENAI_API_KEY:-}"
+      TCVM_VAULT_ANTHROPIC_API_KEY: "${TCVM_VAULT_ANTHROPIC_API_KEY:-}"
+      TCVM_VAULT_SYNTHETIC_API_KEY: "${TCVM_VAULT_SYNTHETIC_API_KEY:-}"
+    volumes:
+      - pricklypear-data:/data
+      - pricklypear-vault:/secrets
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  # -------------------------------------------------------------------------
+  # Opt-in Automatic HTTPS Reverse Proxy (--profile tls)
+  # -------------------------------------------------------------------------
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls", "showcase"]
+    restart: unless-stopped
+    depends_on:
+      pricklypear:
+        condition: service_healthy
+    ports:
+      - "${PP_HTTP_PORT:-80}:80"
+      - "${PP_HTTPS_PORT:-443}:443"
+      - "${PP_HTTPS_PORT:-443}:443/udp"
+      - "${PP_BIND_ADDR:-127.0.0.1}:8081:8081"
+      - "${PP_BIND_ADDR:-127.0.0.1}:8082:8082"
+      - "${PP_BIND_ADDR:-127.0.0.1}:8083:8083"
+      - "${PP_BIND_ADDR:-127.0.0.1}:8084:8084"
+      - "${PP_BIND_ADDR:-127.0.0.1}:8085:8085"
+    environment:
+      PP_CADDY_SITE: "${PP_DOMAIN:-:80}"
+    volumes:
+      - ./docker/Caddyfile.docker:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+  # -------------------------------------------------------------------------
+  # Opt-in Pure-Tuna Showcase Apps (--profile showcase)
+  # -------------------------------------------------------------------------
+  showcase-office:
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: showcase
+    platform: linux/amd64
+    profiles: ["showcase"]
+    restart: unless-stopped
+    command: ["office"]
+    volumes:
+      - pricklypear-suite:/suite
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  showcase-forge:
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    platform: linux/amd64
+    profiles: ["showcase"]
+    restart: unless-stopped
+    command: ["forge"]
+    volumes:
+      - pricklypear-suite:/suite
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  showcase-mail:
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    platform: linux/amd64
+    profiles: ["showcase"]
+    restart: unless-stopped
+    command: ["mail"]
+    environment:
+      PP_DOMAIN: "${PP_DOMAIN:-localhost}"
+      PP_MAIL_USER: "${PP_MAIL_USER:-admin}"
+      PP_MAIL_PASS: "${PP_MAIL_PASS:-change-me-mail-pass}"
+    volumes:
+      - pricklypear-suite:/suite
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  showcase-music:
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    platform: linux/amd64
+    profiles: ["showcase"]
+    restart: unless-stopped
+    command: ["music"]
+    volumes:
+      - pricklypear-suite:/suite
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+  showcase-bt:
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    platform: linux/amd64
+    profiles: ["showcase"]
+    restart: unless-stopped
+    command: ["bt"]
+    volumes:
+      - pricklypear-suite:/suite
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  pricklypear-data:
+  pricklypear-vault:
+  pricklypear-suite:
+  caddy-data:
+  caddy-config:

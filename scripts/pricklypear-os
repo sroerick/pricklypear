@@ -1,0 +1,179 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+TUNA_NATIVE="${TUNA_NATIVE:-$REPO_ROOT/tuna-native}"
+TPACK_REPOS="${TPACK_REPOS:-$REPO_ROOT/tpack-repos}"
+ERDE_BUNDLES="$TPACK_REPOS/tcvm-erde/bundles"
+
+TCVM="$TUNA_NATIVE/bin/tcvm"
+SEED="$TUNA_NATIVE/seed"
+LIBS="$TUNA_NATIVE/libraries"
+
+usage() {
+  cat <<'EOF'
+Usage: pricklypear-os <command> [args...]
+
+Minimal Pricklypear OS Distribution: VM + Compiler + Kernel + Filmstrip + Erde + X25519 Sealed Profile Vault.
+
+Commands:
+  build                                 Pack & verify tcvm_crypto_aead, pp_os_runtime, pp_os_erde_worker, pp_app_inspector
+  boot <store_dir> [extra.tpack...]     Boot minimal CAS image (+ optional extra .tpacks)
+  init-vault <store_dir> <key_file>     Generate X25519 keypair and publish ONLY public key into CAS
+  seed-admin <store_dir> <user> <pass> [token]
+                                        Seed admin account & system/main branch in CAS store
+  set-domain <store_dir> <domain>       Configure base domain for subdomain cookie/auth scoping (empty to clear)
+  serve <store_dir> [port]              Run live tcvm serve VM (default port: 18080)
+  install-pkg <store_dir> <pkg.tpack>   Install an opt-in .tpack into the image (preserves CAS data)
+  erde-tick <store_dir> [user]          Run one capability-separated Erde worker tick (--authority worker)
+  test                                  Run full minimal-OS + Erde + sealed profile vault + opt-in install tests
+EOF
+}
+
+cmd_build() {
+  mkdir -p "$ROOT/bundles"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    pkg/tcvm_crypto_aead 0.2.0 \
+    "$TPACK_REPOS/tcvm-crypto-aead/packages/tcvm_crypto_aead/tcvm_crypto_aead.tuna" \
+    "$ROOT/bundles/tcvm_crypto_aead.tpack" \
+    > "$ROOT/bundles/tcvm_crypto_aead.manifest"
+  "$TCVM" verify "$ROOT/bundles/tcvm_crypto_aead.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    pkg/pp_app_inspector 0.1.0 \
+    "$ROOT/packages/pp_app_inspector/pp_app_inspector.tuna" \
+    "$ROOT/bundles/pp_app_inspector.tpack" \
+    > "$ROOT/bundles/pp_app_inspector.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_app_inspector.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    --dep "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" \
+    --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
+    --dep "$ROOT/bundles/tcvm_crypto_aead.tpack" \
+    pkg/pp_os_runtime 0.7.0 \
+    "$ROOT/packages/pp_os_runtime/pp_os_runtime.tuna" \
+    "$ROOT/bundles/pp_os_runtime.tpack" \
+    > "$ROOT/bundles/pp_os_runtime.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_os_runtime.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
+    --dep "$ERDE_BUNDLES/tcvm_erde_runner.tpack" \
+    pkg/pp_os_erde_worker 0.6.0 \
+    "$ROOT/packages/pp_os_erde_worker/pp_os_erde_worker.tuna" \
+    "$ROOT/bundles/pp_os_erde_worker.tpack" \
+    > "$ROOT/bundles/pp_os_erde_worker.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_os_erde_worker.tpack"
+}
+
+minimal_base_tpacks() {
+  local list=(
+    "$LIBS/core_std.tpack"
+    "$LIBS/core_llm.tpack"
+    "$SEED/compiler.tpack"
+    "$SEED/compiler-package.tpack"
+    "$ROOT/bundles/tcvm_crypto_aead.tpack"
+    "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack"
+    "$ROOT/bundles/pp_os_runtime.tpack"
+    "$ERDE_BUNDLES/core_journal.tpack"
+    "$ERDE_BUNDLES/core_grants.tpack"
+    "$ERDE_BUNDLES/tcvm_erde_prompt.tpack"
+    "$ERDE_BUNDLES/tcvm_erde_turn.tpack"
+    "$ERDE_BUNDLES/tcvm_erde_park.tpack"
+    "$ERDE_BUNDLES/tcvm_erde_schedule.tpack"
+    "$ERDE_BUNDLES/tcvm_erde_thread.tpack"
+    "$ERDE_BUNDLES/tcvm_erde_runner.tpack"
+    "$ROOT/bundles/pp_os_erde_worker.tpack"
+  )
+  printf '%s\n' "${list[@]}"
+}
+
+cmd_boot() {
+  local store="${1:?missing store_dir}"
+  shift
+  mkdir -p "$store"
+  local tpacks=()
+  while IFS= read -r line; do
+    tpacks+=("$line")
+  done < <(minimal_base_tpacks)
+
+  if [[ -f "$store/extra_tpacks.list" ]]; then
+    while IFS= read -r ep; do
+      [[ -n "$ep" && -f "$ep" ]] && tpacks+=("$ep")
+    done < "$store/extra_tpacks.list"
+  fi
+  for extra in "$@"; do
+    local abs
+    abs="$(realpath "$extra")"
+    if ! grep -Fxq "$abs" "$store/extra_tpacks.list" 2>/dev/null; then
+      printf '%s\n' "$abs" >> "$store/extra_tpacks.list"
+      tpacks+=("$abs")
+    fi
+  done
+
+  echo "Booting Pricklypear Minimal OS into $store (${#tpacks[@]} .tpack bundles)..."
+  "$TCVM" boot "$store" "${tpacks[@]}"
+}
+
+cmd_init_vault() {
+  local store="${1:?missing store_dir}"
+  local key_file="${2:?missing key_file}"
+  local pub_file="${key_file%.key}.pub"
+  env PP_TCVM_BIN="$TCVM" PP_STORE_DIR="$store" \
+    python3 "$ROOT/deploy/pp-erde-worker-run" --init-vault "$key_file" "$pub_file"
+}
+
+cmd_seed_admin() {
+  local store="${1:?missing store_dir}"
+  local user="${2:?missing user}"
+  local pass="${3:?missing password}"
+  local tok="${4:-}"
+  local payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({"user":sys.argv[1],"password":sys.argv[2],"token":sys.argv[3]}))' "$user" "$pass" "$tok")"
+  "$TCVM" call "$store" --authority data pp_os_boot_admin "$payload"
+}
+
+cmd_set_domain() {
+  local store="${1:?missing store_dir}"
+  local dom="${2:-}"
+  "$TCVM" call "$store" --authority data pp_os_set_domain "$dom"
+}
+
+cmd_serve() {
+  local store="${1:?missing store_dir}"
+  local port="${2:-18080}"
+  exec "$TCVM" serve "$store" --authority data --port "$port"
+}
+
+cmd_install_pkg() {
+  local store="${1:?missing store_dir}"
+  local pkg="${2:?missing pkg.tpack}"
+  cmd_boot "$store" "$pkg"
+}
+
+cmd_erde_tick() {
+  local store="${1:?missing store_dir}"
+  local user="${2:-admin}"
+  "$TCVM" call "$store" --authority worker pp_os_erde_worker_tick "$user"
+}
+
+case "${1:-help}" in
+  build)       shift; cmd_build "$@" ;;
+  boot)        shift; cmd_boot "$@" ;;
+  init-vault)  shift; cmd_init_vault "$@" ;;
+  seed-admin)  shift; cmd_seed_admin "$@" ;;
+  set-domain)  shift; cmd_set_domain "$@" ;;
+  serve)       shift; cmd_serve "$@" ;;
+  install-pkg) shift; cmd_install_pkg "$@" ;;
+  erde-tick)   shift; cmd_erde_tick "$@" ;;
+  test)        shift; exec python3 "$ROOT/scripts/test_pricklypear_os.py" "$@" ;;
+  *)           usage ;;
+esac

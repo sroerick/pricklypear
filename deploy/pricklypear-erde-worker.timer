@@ -1,0 +1,11 @@
+[Unit]
+Description=Poll Pricklypear OS Erde CAS Queue every 15s
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=15s
+AccuracySec=2s
+Unit=pricklypear-erde-worker.service
+
+[Install]
+WantedBy=timers.target

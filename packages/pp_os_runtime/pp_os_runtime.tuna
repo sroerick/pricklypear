@@ -1,0 +1,3285 @@
+-- pkg/pp_os_runtime: Pricklypear OS — Live VM Web Interpreter & Dynamic Package Runtime.
+-- Runs directly inside `tcvm serve <store> --authority data --port <p>` (BEAM actors),
+-- connecting:
+--   1. Real in-VM Tuna compiler (`tuna.compile` ML + Lisp) + algebraic-effect
+--      capability-gated `tree.step` sandbox (`/repl`, `/api/eval`, `/api/repl`, `/api/compile`).
+--   2. Persistent CAS-compiled user branch web handlers (`/live/<user>/<def>`).
+--   3. Zero-rebuild dynamic `.tpack` package catalog, invoker & app router
+--      (`image.defs` + `image.resolve` -> `/os`, `/packages`, `/api/packages`,
+--      `/api/call`, `/packages/run`, `/apps/<name>`).
+--   4. Unified UTF-8 JSON-RPC 2.0 agent endpoint (`/rpc`) & upgraded `/.well-known/agent.json`.
+--   5. Full delegation to `pkg/tcvm_pricklypear` for all 12 built-in habitat apps,
+--      auth/sessions/invites, CAS branches, and Merkle sync, plus reverse-proxy
+--      `X-Forwarded-Proto: https` Secure cookie upgrading.
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold, list_mem, list_take,
+  kv_get, kv_set, kv_del,
+  bytes_len, bytes_slice, bytes_slice_from, bytes_at, bytes_find,
+  bytes_starts_with, bytes_contains, bytes_split, bytes_split_once, bytes_join,
+  bytes_trim, bytes_replace, bytes_sha256, bytes_to_int, int_to_bytes,
+  ascii_lower, percent_decode, clamp, min_int, dedup, sort_bytes
+]
+import "core/json" [
+  json_parse, json_encode, json_get, json_as_str, json_as_arr,
+  jobj, jstr, jint, jbool, jnull, jarr, jget_str, jget_int, jget_bool
+]
+import "pkg/tcvm_pricklypear" [
+  tcvm_pricklypear_boot,
+  tcvm_pricklypear_parse_http_request,
+  tcvm_pricklypear_handle_request,
+  tcvm_pricklypear_resp_new,
+  tcvm_pricklypear_resp_header,
+  tcvm_pricklypear_resp_html,
+  tcvm_pricklypear_resp_json,
+  tcvm_pricklypear_resp_text,
+  tcvm_pricklypear_resp_redirect,
+  tcvm_pricklypear_error_to_http,
+  tcvm_pricklypear_resp_to_http,
+  tcvm_pricklypear_auth_verify_session,
+  tcvm_pricklypear_route_build_table,
+  tcvm_pricklypear_route_match,
+  tcvm_pricklypear_route_render,
+  tcvm_pricklypear_auth_invite_mint,
+  tcvm_pricklypear_auth_invite_redeem,
+  tcvm_pricklypear_branch_fork,
+  tcvm_pricklypear_branch_lookup,
+  tcvm_pricklypear_branch_put_override,
+  tcvm_pricklypear_branch_drop_override,
+  tcvm_pricklypear_branch_promote,
+  tcvm_pricklypear_valid_utf8,
+  tcvm_pricklypear_username_valid
+]
+
+import "pkg/tcvm_erde_thread" [
+  erde_thread_load,
+  erde_thread_list_pending,
+  erde_thread_post_user,
+  erde_thread_clear,
+  erde_thread_get_llm_cfg,
+  erde_thread_set_llm_cfg,
+  erde_thread_get_policy,
+  erde_thread_set_policy
+]
+import "pkg/tcvm_crypto_aead" [
+  tcvm_crypto_aead_hex_decode,
+  tcvm_crypto_aead_hex_encode,
+  tcvm_crypto_aead_is_low_order_u,
+  tcvm_crypto_aead_x25519_public,
+  tcvm_crypto_aead_x25519_shared_secret,
+  tcvm_crypto_aead_aead_encrypt,
+  tcvm_crypto_aead_aead_decrypt
+]
+
+def pp_os_version = "0.7.0"
+def pp_os_default_fuel = 50000000
+def pp_os_max_fuel = 200000000
+def pp_os_max_src = 65536
+def pp_os_max_rounds = 64
+
+-- ============================================================================
+-- 1. Pure Helpers: HTML/Form/Query/Package Grouping
+-- ============================================================================
+
+def pp_os_html_esc s =
+  s
+  |> bytes_replace "&" "&amp;"
+  |> bytes_replace "<" "&lt;"
+  |> bytes_replace ">" "&gt;"
+  |> bytes_replace "\"" "&quot;"
+
+def pp_os_short12 h =
+  if bytes_len h <= 12 then h else bytes_slice h 0 12
+
+def pp_os_parse_form body =
+  if bytes_len (bytes_trim body) == 0 then []
+  else
+    let pairs = bytes_split "&" body in
+    let parse_one = fn p ->
+      match bytes_split_once "=" p with
+      | <"some" | k, v> ->
+          <percent_decode (bytes_replace "+" " " k), percent_decode (bytes_replace "+" " " v)>
+      | _ -> <percent_decode (bytes_replace "+" " " p), "">
+    in
+    list_map parse_one pairs
+
+def pp_os_form_get form k =
+  match kv_get k form with
+  | <"some" | v> -> v
+  | _ -> ""
+
+def pp_os_query_get q k =
+  match kv_get k q with
+  | <"some" | v> -> v
+  | _ -> ""
+
+def pp_os_segments path =
+  list_filter (fn s -> s != "") (bytes_split "/" path)
+
+def pp_os_str_or k obj fallback =
+  match jget_str k obj with
+  | <"some" | s> -> if s == "" then fallback else s
+  | _ -> fallback
+
+def pp_os_parse_ref s fallback =
+  match bytes_split_once "/" (bytes_trim s) with
+  | <"some" | o, n> -> if o == "" || n == "" then fallback else <"ref" | o, n>
+  | _ -> fallback
+
+def pp_os_store_root_hex name =
+  match prim("store.get_root", name) with
+  | <true, h> -> h
+  | _ -> ""
+
+def pp_os_store_save root_name val =
+  let h = prim("store.put", val) in
+  let rec retry n =
+    if n <= 0 then <"err" | "cas_conflict">
+    else
+      let prev = prim("store.get_root", root_name) in
+      if prim("store.cas_root", root_name, prev, h) then <"ok" | h>
+      else retry (n - 1)
+  in
+  retry 4
+
+def pp_os_store_load root_name =
+  match prim("store.get_root", root_name) with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, v> -> <"some" | h, v>
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+def pp_os_pkg_prefix def_name =
+  let parts = bytes_split "_" def_name in
+  match parts with
+  | "tcvm" :: "erde" :: a :: _ -> "tcvm_erde_" ++ a
+  | "erde" :: _ -> "tcvm_erde"
+  | "park" :: _ | "load" :: "parked" :: _ | "resume" :: "parked" :: _ | "fork" :: "parked" :: _
+  | "rewind" :: "parked" :: _ | "list" :: "parked" :: _ | "inbox" :: "refs" :: _ -> "core/erde_park"
+  | "grant" :: _ | "grants" :: _ | "check" :: "cap" :: _ | "plan" :: _ | "genesis" :: "grants" :: _
+  | "can" :: "attenuate" :: _ | "cap" :: "covers" :: _ | "scope" :: "covers" :: _ | "is" :: "grant" :: _
+  | "find" :: "grant" :: _ | "revoke" :: _ | "refute" :: _ | "mark" :: "refuted" :: _ -> "core/grants"
+  | "j" :: _ | "journal" :: _ | "seal" :: _ | "genesis" :: "hash" :: _ | "recompute" :: _
+  | "verify" :: _ | "forge" :: _ -> "core/journal"
+  | "call" :: "llm" :: _ | "build" :: "llm" :: _ | "parse" :: "llm" :: _ -> "core/llm"
+  | "tcvm" :: "pricklypear" :: _ -> "tcvm_pricklypear"
+  | "tcvm" :: "utf8" :: _ -> "tcvm_utf8"
+  | "tcvm" :: "pp" :: app :: _ -> "tcvm_pp_" ++ app
+  | "tcvm" :: a :: b :: _ -> "tcvm_" ++ a ++ "_" ++ b
+  | "tcvm" :: a :: _ -> "tcvm_" ++ a
+  | "pp" :: "app" :: app :: _ -> "pp_app_" ++ app
+  | "pp" :: "os" :: _ | "handle" :: _ -> "pp_os_runtime"
+  | "demo" :: "plugin" :: _ -> "demo_plugin"
+  | "shcmd" :: a :: _ -> "shcmd_" ++ a
+  | "compile" :: _ | "pack" :: _ | "parse" :: _ | "tok" :: _ | "lex" :: _
+  | "tokenize" :: _ | "abstract" :: _ | "definition" :: _ | "reserved" :: _
+  | "err" :: _ | "collect" :: _ | "escape" :: _ -> "core/compiler"
+  | "list" :: _ | "bytes" :: _ | "kv" :: _ | "int" :: _ | "option" :: _
+  | "result" :: _ | "is" :: _ | "safe" :: _ | "sort" :: _ | "byte" :: _
+  | "ascii" :: _ | "clamp" :: _ | "dedup" :: _ | "hex" :: _ | "max" :: _
+  | "min" :: _ | "merge" :: _ | "percent" :: _ | "pow2" :: _ | "split" :: _
+  | "has" :: _ -> "core/std"
+  | a :: b :: _ -> a ++ "_" ++ b
+  | a :: _ -> a
+  | [] -> "other"
+
+def pp_os_group_defs defs =
+  let tagged =
+    list_map (fn d -> pp_os_pkg_prefix d ++ "\t" ++ d) (dedup defs)
+  in
+  let sorted = sort_bytes tagged in
+  let rec go xs cur_pfx cur_items acc =
+    match xs with
+    | [] ->
+        let final = if cur_pfx == "" then acc else <cur_pfx, list_rev cur_items> :: acc in
+        list_rev final
+    | item :: rest ->
+        let <pfx, d> =
+          match bytes_split_once "\t" item with
+          | <"some" | p, name> -> <p, name>
+          | _ -> <"other", item>
+        in
+        if cur_pfx == "" then go rest pfx [d] acc
+        else if pfx == cur_pfx then go rest cur_pfx (d :: cur_items) acc
+        else go rest pfx [d] (<cur_pfx, list_rev cur_items> :: acc)
+  in
+  go sorted "" [] []
+
+def pp_os_find_apps defs =
+  let is_app = fn d -> bytes_starts_with "pp_app_" d in
+  let strip = fn d -> bytes_slice_from d 7 in
+  sort_bytes (dedup (list_map strip (list_filter is_app defs)))
+
+-- ============================================================================
+-- 2. Total Safe Value Inspector & Formatter (via trap-catching tree.step)
+-- ============================================================================
+
+def pp_os_probe_bytes v =
+  let f = fn x -> prim("bytes.len", x) in
+  match prim("tree.step", 64, <"vm" | "run", f, v, <>, <>>) with
+  | <"vm" | "normal", _, _, _, _> -> true
+  | _ -> false
+
+def pp_os_probe_int v =
+  let f = fn x -> prim("int.to_bytes", x) in
+  match prim("tree.step", 64, <"vm" | "run", f, v, <>, <>>) with
+  | <"vm" | "normal", s, _, _, _> -> <"some" | s>
+  | _ -> <"none" |>
+
+def pp_os_try_list v max_n =
+  let rec go cur n acc =
+    if n <= 0 then <"none" |>
+    else if cur == <> then <"some" | list_rev acc>
+    else if pp_os_probe_bytes cur then <"none" |>
+    else
+      match pp_os_probe_int cur with
+      | <"some" | _> -> <"none" |>
+      | _ ->
+          (match cur with
+           | <hd, tl> -> go tl (n - 1) (hd :: acc)
+           | _ -> <"none" |>)
+  in
+  go v max_n []
+
+def pp_os_is_text_bytes s =
+  let n = bytes_len s in
+  if n == 0 then false
+  else if not (tcvm_pricklypear_valid_utf8 s) then false
+  else
+    let rec scan i =
+      if i >= n then true
+      else
+        let c = bytes_at s i in
+        if c >= 32 || c == 9 || c == 10 || c == 13 then scan (i + 1)
+        else false
+    in
+    scan 0
+
+def pp_os_probe_text v =
+  if pp_os_probe_bytes v then pp_os_is_text_bytes v else false
+
+def pp_os_is_atom v =
+  v == <> || v == <<>> || pp_os_probe_text v
+  || (match pp_os_probe_int v with | <"some" | _> -> true | _ -> false)
+
+def pp_os_fmt_str s =
+  "\"" ++ (s |> bytes_replace "\\" "\\\\" |> bytes_replace "\"" "\\\"" |> bytes_replace "\n" "\\n") ++ "\""
+
+-- Strictly O(N) single-loop worklist formatter: zero nested loops, zero traps.
+def pp_os_fmt_val max_depth root_v =
+  let rec go fuel work out =
+    match work with
+    | [] -> bytes_join "" (list_rev out)
+    | _ when fuel <= 0 -> bytes_join "" (list_rev ("..." :: out))
+    | <"lit" | s> :: rest -> go (fuel - 1) rest (s :: out)
+    | <"tail" | sep, close, d, cur> :: rest ->
+        if cur == <> then go (fuel - 1) rest (close :: out)
+        else if pp_os_is_atom cur then
+          go (fuel - 1) (<"lit" | " . "> :: <"val" | d, cur> :: <"lit" | close> :: rest) out
+        else
+          (match cur with
+           | <h, t> -> go (fuel - 1) (<"lit" | sep> :: <"val" | d, h> :: <"tail" | sep, close, d, t> :: rest) out
+           | _ -> go (fuel - 1) (<"lit" | " . "> :: <"val" | d, cur> :: <"lit" | close> :: rest) out)
+    | <"val" | d, v> :: rest ->
+        if d <= 0 then go (fuel - 1) rest ("..." :: out)
+        else if v == <> then go (fuel - 1) rest ("<>" :: out)
+        else if v == <<>> then go (fuel - 1) rest ("true" :: out)
+        else if pp_os_probe_text v then go (fuel - 1) rest (pp_os_fmt_str v :: out)
+        else
+          (match pp_os_probe_int v with
+           | <"some" | s> -> go (fuel - 1) rest (s :: out)
+           | _ ->
+               let d1 = d - 1 in
+               (match v with
+                | <a> ->
+                    go (fuel - 1) (<"lit" | "<"> :: <"val" | d1, a> :: <"lit" | ">"> :: rest) out
+                | <tag, tail_v> when tag != <> && pp_os_probe_text tag ->
+                    if tail_v == <> then
+                      go (fuel - 1) (<"lit" | "<"> :: <"lit" | pp_os_fmt_str tag> :: <"lit" | " |>"> :: rest) out
+                    else if pp_os_is_atom tail_v then
+                      go (fuel - 1) (<"lit" | "<"> :: <"lit" | pp_os_fmt_str tag> :: <"lit" | ", "> :: <"val" | d1, tail_v> :: <"lit" | ">"> :: rest) out
+                    else
+                      (match tail_v with
+                       | <h, t> ->
+                           go (fuel - 1) (<"lit" | "<"> :: <"lit" | pp_os_fmt_str tag> :: <"lit" | " | "> :: <"val" | d1, h> :: <"tail" | ", ", ">", d1, t> :: rest) out
+                       | _ ->
+                           go (fuel - 1) (<"lit" | "<"> :: <"lit" | pp_os_fmt_str tag> :: <"lit" | ", "> :: <"val" | d1, tail_v> :: <"lit" | ">"> :: rest) out)
+                | <a, b> ->
+                    if b == <> then
+                      go (fuel - 1) (<"lit" | "["> :: <"val" | d1, a> :: <"lit" | "]"> :: rest) out
+                    else if pp_os_is_atom b then
+                      go (fuel - 1) (<"lit" | "<"> :: <"val" | d1, a> :: <"lit" | ", "> :: <"val" | d1, b> :: <"lit" | ">"> :: rest) out
+                    else
+                      (match b with
+                       | <_, _> ->
+                           go (fuel - 1) (<"lit" | "["> :: <"val" | d1, a> :: <"tail" | "; ", "]", d1, b> :: rest) out
+                       | _ ->
+                           go (fuel - 1) (<"lit" | "<"> :: <"val" | d1, a> :: <"lit" | ", "> :: <"val" | d1, b> :: <"lit" | ">"> :: rest) out)
+                | _ -> go (fuel - 1) rest ("<>" :: out)))
+    | _ :: rest -> go (fuel - 1) rest out
+  in
+  go 256 [<"val" | max_depth, root_v>] []
+
+def pp_os_display_val v =
+  if pp_os_probe_text v then v
+  else
+    match pp_os_probe_int v with
+    | <"some" | s> -> s
+    | _ -> pp_os_fmt_val 6 v
+
+def pp_os_scalar_to_json v =
+  if v == <> then jnull
+  else if v == <<>> then jbool true
+  else if pp_os_probe_text v then jstr v
+  else
+    match pp_os_probe_int v with
+    | <"some" | _> -> jint v
+    | _ -> jstr (pp_os_fmt_val 4 v)
+
+def pp_os_val_to_json _depth v =
+  if v == <> then jnull
+  else if v == <<>> then jbool true
+  else if pp_os_probe_text v then jstr v
+  else
+    match pp_os_probe_int v with
+    | <"some" | _> -> jint v
+    | _ ->
+        (match v with
+         | <a> -> jobj [<"stem", pp_os_scalar_to_json a>]
+         | <tag, tail_v> when pp_os_probe_text tag ->
+             (match pp_os_try_list tail_v 32 with
+              | <"some" | xs> -> jobj [<"tag", jstr tag>; <"args", jarr (list_map pp_os_scalar_to_json xs)>]
+              | _ -> jobj [<"left", jstr tag>; <"right", pp_os_scalar_to_json tail_v>])
+         | <a, b> ->
+             (match pp_os_try_list v 32 with
+              | <"some" | xs> -> jarr (list_map pp_os_scalar_to_json xs)
+              | _ -> jobj [<"left", pp_os_scalar_to_json a>; <"right", pp_os_scalar_to_json b>])
+         | _ -> jnull)
+
+-- ============================================================================
+-- 3. Algebraic-Effect Capability-Gated Sandbox (`tree.step` Kernel)
+-- ============================================================================
+
+def pp_os_store_write_allowed ident root_name =
+  if bytes_starts_with "vault/" root_name then false
+  else if ident.is_admin then true
+  else
+    let pfx1 = "data/u/" ++ ident.name ++ "/" in
+    let pfx2 = "branch/" ++ ident.name ++ "/" in
+    let pfx3 = "live/" ++ ident.name ++ "/" in
+    bytes_starts_with pfx1 root_name
+    || bytes_starts_with pfx2 root_name
+    || bytes_starts_with pfx3 root_name
+
+def pp_os_handle_effect ident op payload =
+  match op with
+  | "image.defs" ->
+      <"ok" | prim("image.defs", <>), "image.defs">
+  | "image.resolve" ->
+      if pp_os_probe_bytes payload then
+        if bytes_starts_with "pp_os_vault_" payload then <"err" | "capability_denied:vault_export">
+        else <"ok" | prim("image.resolve", payload), "image.resolve:" ++ payload>
+      else <"err" | "bad_arg:image.resolve">
+  | "store.get" ->
+      if pp_os_probe_bytes payload then
+        <"ok" | prim("store.get", payload), "store.get:" ++ pp_os_short12 payload>
+      else <"err" | "bad_arg:store.get">
+  | "store.get_root" ->
+      if pp_os_probe_bytes payload then
+        if bytes_starts_with "vault/" payload then <"err" | "capability_denied:vault">
+        else <"ok" | prim("store.get_root", payload), "store.get_root:" ++ payload>
+      else <"err" | "bad_arg:store.get_root">
+  | "store.put" ->
+      <"ok" | prim("store.put", payload), "store.put">
+  | "store.cas_root" ->
+      (match payload with
+       | <rname, <prev, next_h>> when pp_os_probe_bytes rname ->
+           if pp_os_store_write_allowed ident rname then
+             <"ok" | prim("store.cas_root", rname, prev, next_h), "store.cas_root:" ++ rname>
+           else <"err" | "capability_denied:store.cas_root:" ++ rname>
+       | _ -> <"err" | "bad_arg:store.cas_root">)
+  | "host.random_bytes" ->
+      <"ok" | prim("host.random_bytes", payload), "host.random_bytes">
+  | _ ->
+      <"err" | "capability_denied:" ++ op>
+
+def pp_os_step_with_caps ident fuel fn_val arg_val =
+  let total_budget = clamp 1000 pp_os_max_fuel fuel in
+  let init_vm = <"vm" | "run", fn_val, arg_val, <>, <>> in
+  let rec loop rounds rem_fuel vm_state trace =
+    if rounds <= 0 || rem_fuel <= 0 then <"err" | "budget_exceeded", list_rev trace>
+    else
+      let slice = min_int rem_fuel 5000000 in
+      match prim("tree.step", slice, vm_state) with
+      | <"vm" | "normal", val, _, _, _> ->
+          <"ok" | val, list_rev trace>
+      | <"vm" | "pending", op, payload, stack, dirty> ->
+          (match pp_os_handle_effect ident op payload with
+           | <"ok" | reply, note> ->
+               loop (rounds - 1) rem_fuel (<"vm" | "deliver", reply, <>, stack, dirty>) (note :: trace)
+           | <"err" | reason> ->
+               <"err" | reason, list_rev (reason :: trace)>)
+      | <"vm" | "run", f, x, stack, dirty> ->
+          let rem2 = rem_fuel - slice in
+          if rem2 <= 0 then <"err" | "budget_exceeded", list_rev trace>
+          else loop (rounds - 1) rem2 (<"vm" | "run", f, x, stack, dirty>) trace
+      | <"vm" | "deliver", v, _, stack, dirty> ->
+          let rem2 = rem_fuel - slice in
+          if rem2 <= 0 then <"err" | "budget_exceeded", list_rev trace>
+          else loop (rounds - 1) rem2 (<"vm" | "deliver", v, <>, stack, dirty>) trace
+      | <"vm" | "trapped", msg, _, _, _> ->
+          let m = if pp_os_probe_bytes msg then msg else pp_os_fmt_val 4 msg in
+          <"err" | "trapped:" ++ m, list_rev trace>
+      | <"vm" | "overflow", _, _, _, _> ->
+          <"err" | "overflow", list_rev trace>
+      | _ ->
+          <"err" | "invalid_vm_state", list_rev trace>
+  in
+  loop pp_os_max_rounds total_budget init_vm []
+
+-- ============================================================================
+-- 4. Real In-VM Compiler (ML + Auto-Lisp Expr & Program Modes) + CAS Live Defs
+-- ============================================================================
+
+def pp_os_compile_expr src =
+  let trimmed = bytes_trim src in
+  if bytes_len trimmed == 0 then <"err" | "empty_source">
+  else if bytes_len trimmed > pp_os_max_src then <"err" | "source_too_large">
+  else
+    match prim("tuna.compile", "expr", trimmed) with
+    | <true, thunk> -> <"ok" | thunk, "ml">
+    | <false, err1> ->
+        if bytes_starts_with "(" trimmed then
+          let wrapped = "(export def _eval (_) " ++ trimmed ++ ")" in
+          (match prim("tuna.compile", "program", wrapped) with
+           | <true, defs> ->
+               (match kv_get "_eval" defs with
+                | <"some" | thunk> -> <"ok" | thunk, "lisp">
+                | _ -> <"err" | "lisp_compile_no_entry">)
+           | <false, err2> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err2>
+           | _ -> <"err" | "compile_error">)
+        else <"err" | "compile_error:" ++ pp_os_fmt_val 5 err1>
+    | _ -> <"err" | "compile_error">
+
+def pp_os_eval_live ident branch_str src fuel persist =
+  match pp_os_compile_expr src with
+  | <"err" | reason> -> <"err" | reason>
+  | <"ok" | thunk, syntax_mode> ->
+      (match pp_os_step_with_caps ident fuel thunk <> with
+       | <"err" | reason, trace> -> <"err" | reason, trace>
+       | <"ok" | val, trace> ->
+           let rendered = pp_os_display_val val in
+           let val_hash = bytes_sha256 rendered in
+           let cas_hash =
+             if persist then
+               let thunk_h = prim("store.put", thunk) in
+               let entry = { user_id = ident.id; branch = branch_str; src = src;
+                             syntax = syntax_mode; thunk_hash = thunk_h;
+                             val_hash = val_hash; preview = rendered } in
+               (match pp_os_store_save ("repl/" ++ ident.name ++ "/last") entry with
+                | <"ok" | h> -> h
+                | _ -> "")
+             else ""
+           in
+           <"ok" | val, rendered, cas_hash, val_hash, syntax_mode, trace>)
+
+def pp_os_live_index_root user = "live/" ++ user ++ "/index"
+def pp_os_live_def_root user name = "live/" ++ user ++ "/def/" ++ name
+
+def pp_os_live_list user =
+  match pp_os_store_load (pp_os_live_index_root user) with
+  | <"some" | _h, entries> -> entries
+  | _ -> []
+
+def pp_os_compile_program ident src =
+  let trimmed = bytes_trim src in
+  if bytes_len trimmed == 0 then <"err" | "empty_source">
+  else if bytes_len trimmed > pp_os_max_src then <"err" | "source_too_large">
+  else
+    match prim("tuna.compile", "program", trimmed) with
+    | <false, err> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err>
+    | <true, defs> ->
+        let existing = pp_os_live_list ident.name in
+        let rec save_defs xs idx saved =
+          match xs with
+          | [] -> <"ok" | idx, list_rev saved>
+          | <dname, fn_val> :: rest ->
+              let rec_obj = <"live_def" | dname, trimmed, fn_val> in
+              (match pp_os_store_save (pp_os_live_def_root ident.name dname) rec_obj with
+               | <"ok" | dh> ->
+                   let idx2 = kv_set dname dh idx in
+                   save_defs rest idx2 (<dname, dh> :: saved)
+               | <"err" | tag> -> <"err" | tag>)
+          | _ :: rest -> save_defs rest idx saved
+        in
+        (match save_defs defs existing [] with
+         | <"err" | tag> -> <"err" | tag>
+         | <"ok" | idx2, saved> ->
+             (match pp_os_store_save (pp_os_live_index_root ident.name) idx2 with
+              | <"ok" | idx_h> -> <"ok" | idx_h, saved>
+              | <"err" | tag> -> <"err" | tag>))
+    | _ -> <"err" | "compile_error">
+
+def pp_os_invoke_image_def ident def_name arg_raw arg_mode fuel =
+  match prim("image.resolve", def_name) with
+  | <true, fn_val> ->
+      let arg_res =
+        if arg_mode == "expr" then
+          (match pp_os_compile_expr arg_raw with
+           | <"ok" | thunk, _> ->
+               (match pp_os_step_with_caps ident fuel thunk <> with
+                | <"ok" | v, _> -> <"ok" | v>
+                | <"err" | r, _> -> <"err" | r>)
+           | <"err" | r> -> <"err" | r>)
+        else <"ok" | arg_raw>
+      in
+      (match arg_res with
+       | <"err" | reason> -> <"err" | reason, []>
+       | <"ok" | arg_val> -> pp_os_step_with_caps ident fuel fn_val arg_val)
+  | _ -> <"err" | "def_not_found:" ++ def_name, []>
+
+-- ============================================================================
+-- 5. HTML UI: Pricklypear OS Dashboard, Live REPL & Package Console
+-- ============================================================================
+
+def pp_os_favicon_svg =
+  "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\">"
+  ++ "<rect width=\"32\" height=\"32\" rx=\"7\" fill=\"#0f1117\"/>"
+  ++ "<path d=\"M16 5c-2.2 0-4 2.2-4 5.5v13h8v-13C20 7.2 18.2 5 16 5zm-7 7c-1.7 0-3 1.3-3 3v3c0 1.7 1.3 3 3 3h2v-3H9v-3c0-.6.4-1 1-1h1v-2H9zm14 0h-2v2h1c.6 0 1 .4 1 1v3h-2v3h2c1.7 0 3-1.3 3-3v-3c0-1.7-1.3-3-3-3z\" fill=\"#7ee787\"/>"
+  ++ "</svg>"
+
+def pp_os_style =
+  "<style>"
+  ++ "*,*::before,*::after{box-sizing:border-box}"
+  ++ "body{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:#0f1117;color:#e6edf3;margin:0;padding:1.25rem;line-height:1.5}"
+  ++ "a{color:#79c0ff;text-decoration:none}a:hover{text-decoration:underline}"
+  ++ ".pp-os-bar{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center;border-bottom:1px solid #30363d;padding-bottom:.75rem;margin-bottom:1.25rem;font-size:.9rem}"
+  ++ ".pp-os-bar .brand{font-weight:700;color:#7ee787;font-size:1.05rem;margin-right:.35rem}"
+  ++ ".pp-os-bar a.nav-link{padding:.2rem .5rem;border-radius:6px;color:#c9d1d9}"
+  ++ ".pp-os-bar a.nav-link:hover{background:#21262d;color:#f0f6fc;text-decoration:none}"
+  ++ ".pp-os-bar a.nav-link.is-active{background:#1f6feb;color:#fff;font-weight:600}"
+  ++ ".pp-os-bar .pp-acct{margin-left:auto;display:flex;gap:.5rem;align-items:center;flex-wrap:wrap}"
+  ++ ".pp-inline-form{display:inline;margin:0}"
+  ++ ".pp-btn-ghost{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:.2rem .6rem;font-size:.82rem;cursor:pointer;font-family:inherit}"
+  ++ ".pp-btn-ghost:hover{background:#30363d;color:#fff}"
+  ++ ".pp-main{max-width:1200px;margin:0 auto}"
+  ++ "header.topbar{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:.6rem .9rem;margin-bottom:1rem}"
+  ++ "header.topbar .brand{font-weight:700;color:#7ee787}"
+  ++ "header.topbar .who,header.topbar .branch{display:inline-block;background:#21262d;border:1px solid #30363d;border-radius:999px;padding:.1rem .55rem;font-size:.82rem;color:#c9d1d9}"
+  ++ "header.topbar .topnav{display:flex;gap:.75rem;flex-wrap:wrap;margin-left:auto}"
+  ++ "section.pane,section.pp-pane{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:1rem;margin-bottom:1rem}"
+  ++ ".grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:1rem}"
+  ++ ".card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:1rem}"
+  ++ "h1,h2,h3{margin-top:0;color:#f0f6fc}h1{font-size:1.45rem}h2{font-size:1.15rem;margin-top:1.1rem}h3{font-size:1rem;margin-top:1rem}"
+  ++ "label{display:block;color:#c9d1d9;font-size:.85rem;margin:.35rem 0 .2rem}"
+  ++ "textarea,input:not([type=checkbox]):not([type=radio]),select{width:100%;max-width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:.45rem .6rem;font-family:inherit;font-size:.88rem;margin:.25rem 0 .55rem}"
+  ++ "input::placeholder,textarea::placeholder{color:#8b949e}"
+  ++ "section.pane form,section.pp-pane form{display:flex;flex-wrap:wrap;gap:.6rem;align-items:flex-end;margin:.6rem 0 .9rem;padding:.65rem;background:#0d1117;border:1px solid #21262d;border-radius:6px}"
+  ++ "section.pane form label,section.pp-pane form label{display:inline-flex;flex-direction:column;gap:.25rem;flex:1 1 150px;min-width:130px;margin:0;color:#8b949e;font-size:.8rem}"
+  ++ "section.pane form label:has(textarea),section.pp-pane form label:has(textarea){flex:1 1 100%;width:100%}"
+  ++ "section.pane form label:has(input[type=checkbox]),section.pp-pane form label:has(input[type=checkbox]){flex-direction:row;align-items:center;flex:0 0 auto;min-width:0;gap:.4rem;padding-bottom:.45rem}"
+  ++ "section.pane form input:not([type=checkbox]):not([type=radio]),section.pane form select,section.pp-pane form input:not([type=checkbox]):not([type=radio]),section.pp-pane form select{width:100%;margin:0}"
+  ++ "section.pane form textarea,section.pp-pane form textarea{width:100%;min-height:84px;margin:0}"
+  ++ ".db-path-input{min-width:270px}"
+  ++ ".fin-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.6rem;margin:.75rem 0 1rem}"
+  ++ ".fin-kpis span{background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:.5rem .7rem;font-size:.84rem;color:#c9d1d9;display:flex;flex-direction:column;gap:.15rem}"
+  ++ ".fin-kpis span strong{font-size:.74rem;color:#8b949e;text-transform:uppercase;letter-spacing:.03em}"
+  ++ "#fs-rail,.fs-rail{display:flex;flex-wrap:wrap;gap:.45rem;margin:.75rem 0 1rem}"
+  ++ "#fs-rail button,.fs-rail button{background:#21262d;color:#c9d1d9;border:1px solid #30363d;padding:.35rem .7rem;font-size:.85rem}"
+  ++ "#fs-rail button:hover,.fs-rail button:hover{background:#30363d;color:#fff}"
+  ++ "#fs-rail button[aria-pressed=true],#fs-rail button.is-active,.fs-rail button.is-active{background:#1f6feb;border-color:#1f6feb;color:#fff}"
+  ++ ".muted{color:#8b949e;font-size:.9rem}"
+  ++ "button{background:#238636;color:#fff;border:none;border-radius:6px;padding:.45rem .9rem;cursor:pointer;font-family:inherit;font-weight:600;font-size:.88rem}"
+  ++ "button:hover{background:#2ea043}"
+  ++ "table{width:100%;border-collapse:collapse;margin:.75rem 0;font-size:.88rem;display:block;overflow-x:auto}"
+  ++ "th,td{text-align:left;padding:.45rem .65rem;border-bottom:1px solid #30363d}"
+  ++ "th{color:#c9d1d9;background:#161b22}"
+  ++ "pre,code{font-family:inherit}"
+  ++ "pre{background:#0d1117;border:1px solid #30363d;border-radius:6px;padding:.75rem;overflow:auto;white-space:pre-wrap}"
+  ++ "code{background:#21262d;padding:.1rem .35rem;border-radius:4px;font-size:.88em}"
+  ++ ".badge{display:inline-block;background:#21262d;border:1px solid #30363d;border-radius:999px;padding:.12rem .55rem;font-size:.8rem;margin:.15rem;color:#c9d1d9}"
+  ++ "details.pkg-more{display:inline-block;margin-top:.35rem}"
+  ++ "details.pkg-more summary{cursor:pointer;list-style:none}"
+  ++ "details.pkg-more summary::-webkit-details-marker{display:none}"
+  ++ "details.pkg-more .pkg-extra{margin-top:.4rem}"
+  ++ ".err{color:#ff7b72}.notice{color:#7ee787}.empty{color:#8b949e;font-style:italic}"
+  ++ "@media (max-width:640px){body{padding:.75rem}.pp-os-bar{gap:.4rem;font-size:.82rem}.pp-os-bar .pp-acct{margin-left:0;width:100%}.grid{grid-template-columns:1fr}}"
+  ++ "</style>"
+
+def pp_os_nav_link active_path href label =
+  let is_cur = active_path == href in
+  let cls = if is_cur then "nav-link is-active" else "nav-link" in
+  let aria = if is_cur then " aria-current=\"page\"" else "" in
+  "<a class=\"" ++ cls ++ "\" href=\"" ++ href ++ "\"" ++ aria ++ ">" ++ label ++ "</a>"
+
+def pp_os_header ident active_path =
+  let who = if ident.id == "" then "anonymous" else ident.name in
+  let acct_action =
+    if ident.id == "" then
+      "<a class=\"pp-btn-ghost\" href=\"/login\">Sign in</a>"
+    else
+      "<form method=\"post\" action=\"/logout\" class=\"pp-inline-form\"><button type=\"submit\" class=\"pp-btn-ghost\">Sign out</button></form>"
+  in
+  "<header class=\"pp-os-bar\">"
+  ++ "<a class=\"brand\" href=\"/os\">Pricklypear OS v" ++ pp_os_version ++ "</a>"
+  ++ pp_os_nav_link active_path "/" "Filmstrip"
+  ++ pp_os_nav_link active_path "/feedback" "Feedback"
+  ++ pp_os_nav_link active_path "/erde" "Erde Agent"
+  ++ pp_os_nav_link active_path "/profile" "Profile &amp; Keys"
+  ++ pp_os_nav_link active_path "/repl" "Live Interpreter"
+  ++ pp_os_nav_link active_path "/os" "OS Console"
+  ++ pp_os_nav_link active_path "/packages" "Packages"
+  ++ pp_os_nav_link active_path "/code" "Code"
+  ++ "<span class=\"pp-acct\"><span class=\"badge\">user: " ++ pp_os_html_esc who ++ "</span>" ++ acct_action ++ "</span>"
+  ++ "</header>"
+
+def pp_os_feedback_widget_tag ident active_path =
+  if ident.id == "" || active_path == "/" || active_path == "/login" || active_path == "/welcome" || active_path == "/review" then ""
+  else "<script src=\"/static/feedback.js\" defer></script>"
+
+def pp_os_page_at active_path title ident body_html =
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+  ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+  ++ "<link rel=\"icon\" href=\"/favicon.ico\" type=\"image/svg+xml\">"
+  ++ "<title>" ++ pp_os_html_esc title ++ " — Pricklypear OS</title>"
+  ++ pp_os_style ++ "</head><body>"
+  ++ pp_os_header ident active_path
+  ++ "<main class=\"pp-main\">" ++ body_html ++ "</main>"
+  ++ pp_os_feedback_widget_tag ident active_path
+  ++ "</body></html>"
+
+def pp_os_page title ident body_html =
+  pp_os_page_at "" title ident body_html
+
+def pp_os_decorate_html ident active_path body =
+  if bytes_contains body "pp-os-bar" then body
+  else if bytes_contains body "</head>" && bytes_contains body "<body>" then
+    let head_inject =
+      "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+      ++ "<link rel=\"icon\" href=\"/favicon.ico\" type=\"image/svg+xml\">"
+      ++ pp_os_style ++ "</head>"
+    in
+    let body_open = "<body>" ++ pp_os_header ident active_path ++ "<main class=\"pp-main\">" in
+    let body_close = "</main>" ++ pp_os_feedback_widget_tag ident active_path ++ "</body>" in
+    let body_titled =
+      if bytes_contains body "</title>" && not (bytes_contains body "— Pricklypear OS</title>") then
+        bytes_replace "</title>" " — Pricklypear OS</title>" body
+      else body
+    in
+    body_titled
+    |> bytes_replace "</head>" head_inject
+    |> bytes_replace "<body>" body_open
+    |> bytes_replace "</body>" body_close
+  else body
+
+def pp_os_list_drop n xs =
+  let rec go k rem =
+    if k <= 0 then rem
+    else match rem with | [] -> [] | _ :: t -> go (k - 1) t
+  in
+  go n xs
+
+def pp_os_render_pkg_card pair =
+  match pair with
+  | <pfx, defs> ->
+      let sample = list_take 8 defs in
+      let rest = pp_os_list_drop 8 defs in
+      let badges = bytes_join " " (list_map (fn d -> "<span class=\"badge\">" ++ pp_os_html_esc d ++ "</span>") sample) in
+      let extra =
+        if rest == [] then ""
+        else
+          let rest_badges = bytes_join " " (list_map (fn d -> "<span class=\"badge\">" ++ pp_os_html_esc d ++ "</span>") rest) in
+          "<details class=\"pkg-more\"><summary class=\"badge\">+" ++ int_to_bytes (list_len rest) ++ " more</summary>"
+          ++ "<div class=\"pkg-extra\">" ++ rest_badges ++ "</div></details>"
+      in
+      "<div class=\"card pkg-card\" data-pkg=\"" ++ pp_os_html_esc pfx ++ "\"><h3>"
+      ++ pp_os_html_esc pfx ++ " (" ++ int_to_bytes (list_len defs) ++ ")</h3>"
+      ++ "<div>" ++ badges ++ "</div>" ++ extra ++ "</div>"
+  | _ -> ""
+
+def pp_os_render_live_links user entries =
+  if entries == [] then "<p class=\"empty\">No compiled branch handlers yet. Use <a href=\"/repl\">/repl</a> or <code>POST /api/compile</code> to publish one.</p>"
+  else
+    let mk = fn kv ->
+      match kv with
+      | <name, h> ->
+          "<li><a href=\"/live/" ++ pp_os_html_esc user ++ "/" ++ pp_os_html_esc name ++ "\">/live/"
+          ++ pp_os_html_esc user ++ "/" ++ pp_os_html_esc name ++ "</a> <code>"
+          ++ pp_os_short12 h ++ "</code></li>"
+      | _ -> ""
+    in
+    "<ul>" ++ bytes_join "" (list_map mk entries) ++ "</ul>"
+
+def pp_os_render_dashboard ident notice_html =
+  let defs = prim("image.defs", <>) in
+  let groups = pp_os_group_defs defs in
+  let apps = pp_os_find_apps defs in
+  let app_links =
+    if apps == [] then "<span class=\"badge\">none mounted</span>"
+    else bytes_join " " (list_map (fn a -> "<a class=\"badge\" href=\"/apps/" ++ pp_os_html_esc a ++ "\">/apps/" ++ pp_os_html_esc a ++ "</a>") apps)
+  in
+  let live_section =
+    if ident.id == "" then "<p><a href=\"/login\">Sign in</a> to compile live handlers and run packages.</p>"
+    else pp_os_render_live_links ident.name (pp_os_live_list ident.name)
+  in
+  let cards = bytes_join "" (list_map pp_os_render_pkg_card groups) in
+  let html =
+    "<h1>Pricklypear Minimal OS Surface</h1>"
+    ++ "<p><strong>VM + Compiler + Kernel + Filmstrip + Erde</strong> — everything else is an opt-in <code>.tpack</code> package installed via <code>pp-os-ctl install</code> or compiled live in <a href=\"/repl\">/repl</a> &amp; <a href=\"/erde\">/erde</a>.</p>"
+    ++ "<p><span class=\"badge\">loaded defs: " ++ int_to_bytes (list_len defs) ++ "</span> "
+    ++ "<span class=\"badge\">package groups: " ++ int_to_bytes (list_len groups) ++ "</span> "
+    ++ "<span class=\"badge\">system/main: " ++ pp_os_short12 (pp_os_store_root_hex "system/main") ++ "</span> "
+    ++ "<a class=\"badge\" href=\"/.well-known/agent.json\">agent.json</a></p>"
+    ++ notice_html
+    ++ "<div class=\"grid\">"
+    ++ "<div class=\"card\"><h2>Run Any Loaded Export</h2>"
+    ++ "<form method=\"post\" action=\"/packages/run\">"
+    ++ "<label>Exported def name<input name=\"def\" placeholder=\"e.g. demo_plugin_greet or tcvm_lang_forth_run_output\"></label>"
+    ++ "<label>Argument<input name=\"arg\" placeholder=\"world\"></label>"
+    ++ "<label>Arg mode<select name=\"arg_mode\"><option value=\"raw\">raw string</option><option value=\"expr\">Tuna expression</option></select></label>"
+    ++ "<button type=\"submit\">Invoke in VM</button></form></div>"
+    ++ "<div class=\"card\"><h2>Mounted Dynamic Web Apps</h2><p>" ++ app_links ++ "</p>"
+    ++ "<h2>Live Branch Handlers</h2>" ++ live_section ++ "</div>"
+    ++ "</div>"
+    ++ "<h2>Loaded Image Packages</h2><div class=\"grid\">" ++ cards ++ "</div>"
+  in
+  pp_os_page_at "/os" "OS Console" ident html
+
+def pp_os_render_packages_page ident notice_html =
+  let defs = prim("image.defs", <>) in
+  let groups = pp_os_group_defs defs in
+  let apps = pp_os_find_apps defs in
+  let app_links =
+    if apps == [] then "<span class=\"badge\">none mounted</span>"
+    else bytes_join " " (list_map (fn a -> "<a class=\"badge\" href=\"/apps/" ++ pp_os_html_esc a ++ "\">/apps/" ++ pp_os_html_esc a ++ "</a>") apps)
+  in
+  let cards = bytes_join "" (list_map pp_os_render_pkg_card groups) in
+  let filter_js =
+    "<script>(function(){var i=document.getElementById('pkg-filter');if(!i)return;i.addEventListener('input',function(){var q=i.value.trim().toLowerCase();document.querySelectorAll('.pkg-card').forEach(function(c){c.style.display=!q||c.textContent.toLowerCase().indexOf(q)>=0?'':'none';});});})();</script>"
+  in
+  let html =
+    "<h1>Loaded Image Packages</h1>"
+    ++ "<p><span class=\"badge\">" ++ int_to_bytes (list_len groups) ++ " packages</span> "
+    ++ "<span class=\"badge\">" ++ int_to_bytes (list_len defs) ++ " exported defs</span> "
+    ++ "<span class=\"badge\">mounted apps: " ++ int_to_bytes (list_len apps) ++ "</span></p>"
+    ++ "<p>Mounted web apps: " ++ app_links ++ "</p>"
+    ++ notice_html
+    ++ "<label for=\"pkg-filter\">Filter packages or definitions</label>"
+    ++ "<input id=\"pkg-filter\" type=\"search\" placeholder=\"Search by package or def name (e.g. forth, utf8, pricklypear)...\">"
+    ++ "<div class=\"grid\">" ++ cards ++ "</div>"
+    ++ filter_js
+  in
+  pp_os_page_at "/packages" "Packages" ident html
+
+def pp_os_render_repl_page ident result_html last_src =
+  let html =
+    "<h1>Live In-VM Tuna Interpreter</h1>"
+    ++ "<p>Compiles real Tuna (ML or Lisp S-expression) via <code>prim(\"tuna.compile\", ...)</code> and executes inside a capability-gated <code>tree.step</code> sandbox.</p>"
+    ++ result_html
+    ++ "<div class=\"grid\">"
+    ++ "<div class=\"card\"><h2>Evaluate Expression (ML or Lisp)</h2>"
+    ++ "<form method=\"post\" action=\"/api/repl\">"
+    ++ "<label>Tuna expression<textarea name=\"expr\" rows=\"5\">" ++ pp_os_html_esc last_src ++ "</textarea></label>"
+    ++ "<button type=\"submit\">Compile &amp; Run</button></form></div>"
+    ++ "<div class=\"card\"><h2>Compile &amp; Mount Live Branch Handler</h2>"
+    ++ "<form method=\"post\" action=\"/api/compile\">"
+    ++ "<label>Tuna program (exports become /live/&lt;user&gt;/&lt;def&gt;)<textarea name=\"src\" rows=\"5\">"
+    ++ "export def hello req = \"&lt;h1&gt;Hello from live CAS handler, \" ++ req.user ++ \"!&lt;/h1&gt;\""
+    ++ "</textarea></label>"
+    ++ "<button type=\"submit\">Compile to CAS</button></form></div>"
+    ++ "</div>"
+  in
+  pp_os_page_at "/repl" "Live Interpreter" ident html
+
+-- ============================================================================
+-- 6. HTTP Route Handlers (OS, Interpreter, Packages, Live Handlers, RPC)
+-- ============================================================================
+
+def pp_os_req_with_xsid req =
+  let xsid = match kv_get "x-session-id" req.headers with
+    | <"some" | v> -> bytes_trim v
+    | _ -> ""
+  in
+  let keep_auth = fn kv ->
+    match kv with
+    | <k, _> -> k == "cookie" || k == "authorization"
+    | _ -> false
+  in
+  let slim_hdrs = list_filter keep_auth req.headers in
+  let has_cookie = match kv_get "cookie" slim_hdrs with
+    | <"some" | _> -> true
+    | _ -> false
+  in
+  let hdrs2 = if xsid == "" || has_cookie then slim_hdrs else <"cookie", "pp_sid=" ++ xsid> :: slim_hdrs in
+  { method = req.method; path = req.path; query = req.query;
+    headers = hdrs2;
+    body = req.body; htmx = req.htmx }
+
+def pp_os_req_strip_cookie req =
+  let hdrs2 = list_filter (fn kv -> match kv with | <k, _> -> k != "cookie" && k != "authorization" | _ -> false) req.headers in
+  { method = req.method; path = req.path; query = req.query;
+    headers = hdrs2;
+    body = req.body; htmx = req.htmx }
+
+def pp_os_is_native_habitat_path path =
+  path == "/finance" || bytes_starts_with "/finance/" path
+  || path == "/budget" || bytes_starts_with "/budget/" path
+  || path == "/tables" || bytes_starts_with "/tables/" path
+  || path == "/notes" || bytes_starts_with "/notes/" path
+  || path == "/pads" || bytes_starts_with "/pads/" path
+  || path == "/flashcards" || bytes_starts_with "/flashcards/" path
+  || path == "/workout" || bytes_starts_with "/workout/" path
+  || path == "/dabar" || bytes_starts_with "/dabar/" path
+  || path == "/songs" || bytes_starts_with "/songs/" path
+  || path == "/structed" || bytes_starts_with "/structed/" path
+  || path == "/orch" || bytes_starts_with "/orch/" path
+  || path == "/evidence" || bytes_starts_with "/evidence/" path
+  || path == "/import" || bytes_starts_with "/import/" path
+
+def pp_os_inject_csrf csrf body =
+  if csrf == "" || not (bytes_contains body "</form>") then body
+  else bytes_replace "</form>" ("<input type=\"hidden\" name=\"csrf\" value=\"" ++ pp_os_html_esc csrf ++ "\"></form>") body
+
+def pp_os_csrf_ok req meta_csrf =
+  if meta_csrf == "" then true
+  else
+    let form = pp_os_parse_form req.body in
+    let ftok = pp_os_form_get form "csrf" in
+    let htok = match kv_get "x-csrf-token" req.headers with | <"some" | v> -> bytes_trim v | _ -> "" in
+    ftok == meta_csrf || htok == meta_csrf
+
+def pp_os_anon_ident =
+  { id = ""; name = "anon"; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" }
+
+def pp_os_next_clock_ns _ =
+  let base = 1798336000000000000 in
+  match pp_os_store_load "os/clock_ns" with
+  | <"some" | _h, cur> ->
+      let next = cur + 1000000000 in
+      let _ = pp_os_store_save "os/clock_ns" next in
+      next
+  | _ ->
+      let _ = pp_os_store_save "os/clock_ns" base in
+      base
+
+def pp_os_forward_trusted_effect op payload =
+  match op with
+  | "host.now_ns" -> <"ok" | pp_os_next_clock_ns <>>
+  | "host.random_bytes" -> <"ok" | prim("host.random_bytes", payload)>
+  | "store.get" -> <"ok" | prim("store.get", payload)>
+  | "store.put" -> <"ok" | prim("store.put", payload)>
+  | "store.get_root" -> <"ok" | prim("store.get_root", payload)>
+  | "store.cas_root" ->
+      (match payload with
+       | <rname, <prev, next_h>> -> <"ok" | prim("store.cas_root", rname, prev, next_h)>
+       | _ -> <"err" | "bad_cas_root">)
+  | "image.defs" -> <"ok" | prim("image.defs", <>)>
+  | "image.resolve" -> <"ok" | prim("image.resolve", payload)>
+  | _ -> <"err" | "unsupported_effect">
+
+def pp_os_run_trusted_with_clock fn_val arg_val =
+  let init_vm = <"vm" | "run", fn_val, arg_val, <>, <>> in
+  let rec loop rounds vm_state =
+    if rounds <= 0 then <"err" | "clock_bridge_rounds_exceeded">
+    else
+      match prim("tree.step", pp_os_max_fuel, vm_state) with
+      | <"vm" | "normal", val, _, _, _> -> <"ok" | val>
+      | <"vm" | "pending", op, payload, stack, dirty> ->
+          (match pp_os_forward_trusted_effect op payload with
+           | <"ok" | reply> -> loop (rounds - 1) (<"vm" | "deliver", reply, <>, stack, dirty>)
+           | <"err" | reason> -> <"err" | reason>)
+      | <"vm" | "run", f, x, stack, dirty> ->
+          loop (rounds - 1) (<"vm" | "run", f, x, stack, dirty>)
+      | <"vm" | "deliver", v, _, stack, dirty> ->
+          loop (rounds - 1) (<"vm" | "deliver", v, <>, stack, dirty>)
+      | <"vm" | "trapped", _, _, _, _> -> <"err" | "trapped">
+      | _ -> <"err" | "invalid_vm_state">
+  in
+  loop 256 init_vm
+
+def pp_os_auth_ident_full req =
+  let req2 = pp_os_req_with_xsid req in
+  match pp_os_run_trusted_with_clock tcvm_pricklypear_auth_verify_session req2 with
+  | <"ok" | <"some" | <ident, meta>>> -> <ident, meta.csrf_hash>
+  | _ -> <pp_os_anon_ident, "">
+
+def pp_os_auth_ident req =
+  let <ident, _> = pp_os_auth_ident_full req in
+  ident
+
+def pp_os_is_https req =
+  match kv_get "x-forwarded-proto" req.headers with
+  | <"some" | v> -> ascii_lower (bytes_trim v) == "https"
+  | _ -> false
+
+def pp_os_req_host req =
+  let raw =
+    match kv_get "x-forwarded-host" req.headers with
+    | <"some" | v> when bytes_trim v != "" -> bytes_trim v
+    | _ ->
+        (match kv_get "host" req.headers with
+         | <"some" | v2> -> bytes_trim v2
+         | _ -> "")
+  in
+  let first = match bytes_split_once "," raw with | <"some" | a, _> -> bytes_trim a | _ -> raw in
+  ascii_lower first
+
+def pp_os_bare_host host_str =
+  match bytes_split_once ":" host_str with
+  | <"some" | h, _> -> h
+  | _ -> host_str
+
+def pp_os_ends_with sfx s =
+  let ns = bytes_len s in
+  let nf = bytes_len sfx in
+  if nf == 0 then true
+  else if ns < nf then false
+  else bytes_slice s (ns - nf) nf == sfx
+
+def pp_os_domain_config_root = "os/config/domain"
+
+def pp_os_matches_domain base_dom host_str =
+  let d = pp_os_bare_host (ascii_lower (bytes_trim base_dom)) in
+  let b = pp_os_bare_host (ascii_lower (bytes_trim host_str)) in
+  d != "" && (b == d || pp_os_ends_with ("." ++ d) b)
+
+def pp_os_is_pricklypear_domain host_str =
+  pp_os_matches_domain "pricklypear.rocks" host_str
+
+def pp_os_configured_domain _ =
+  match pp_os_store_load pp_os_domain_config_root with
+  | <"some" | _h, d> -> pp_os_bare_host (ascii_lower (bytes_trim d))
+  | _ -> ""
+
+def pp_os_effective_domain host_str =
+  let cfg = pp_os_configured_domain <> in
+  if cfg != "" then cfg
+  else if pp_os_is_pricklypear_domain host_str then "pricklypear.rocks"
+  else ""
+
+def pp_os_domain_scheme req =
+  match kv_get "x-forwarded-proto" req.headers with
+  | <"some" | v> when ascii_lower (bytes_trim v) == "http" -> "http"
+  | _ -> "https"
+
+def pp_os_upgrade_secure_cookies resp =
+  let fix_hdr = fn kv ->
+    match kv with
+    | <k, v> ->
+        if ascii_lower k == "set-cookie" && not (bytes_contains (ascii_lower v) "; secure") then
+          <k, v ++ "; Secure">
+        else <k, v>
+    | _ -> kv
+  in
+  tcvm_pricklypear_resp_new resp.status (list_map fix_hdr resp.headers) resp.body
+
+def pp_os_scope_domain_cookies domain_val resp =
+  let fix_hdr = fn kv ->
+    match kv with
+    | <k, v> ->
+        if ascii_lower k == "set-cookie" && not (bytes_contains (ascii_lower v) "domain=") then
+          <k, v ++ "; Domain=" ++ domain_val>
+        else <k, v>
+    | _ -> kv
+  in
+  tcvm_pricklypear_resp_new resp.status (list_map fix_hdr resp.headers) resp.body
+
+def pp_os_relax_sameorigin_frame_hdrs resp =
+  let fix_hdr = fn kv ->
+    match kv with
+    | <k, v> ->
+        if ascii_lower k == "x-frame-options" && ascii_lower (bytes_trim v) == "deny" then
+          <k, "SAMEORIGIN">
+        else <k, v>
+    | _ -> kv
+  in
+  tcvm_pricklypear_resp_new resp.status (list_map fix_hdr resp.headers) resp.body
+
+def pp_os_origin_host orig_lower =
+  let rest =
+    if bytes_starts_with "https://" orig_lower then bytes_slice orig_lower 8 (bytes_len orig_lower - 8)
+    else if bytes_starts_with "http://" orig_lower then bytes_slice orig_lower 7 (bytes_len orig_lower - 7)
+    else ""
+  in
+  let authority = match bytes_split_once "/" rest with | <"some" | a, _> -> a | _ -> rest in
+  pp_os_bare_host authority
+
+def pp_os_allowed_origin req =
+  match kv_get "origin" req.headers with
+  | <"none" |> -> ""
+  | <"some" | orig> ->
+      let o = bytes_trim orig in
+      let lo = ascii_lower o in
+      let oh = pp_os_origin_host lo in
+      let req_host = pp_os_req_host req in
+      let req_bare = pp_os_bare_host req_host in
+      let cfg_dom = pp_os_configured_domain <> in
+      if oh != "" && (
+           oh == "127.0.0.1"
+           || oh == "localhost"
+           || (req_bare != "" && oh == req_bare)
+           || (cfg_dom != "" && pp_os_matches_domain cfg_dom oh)
+           || (cfg_dom == "" && pp_os_is_pricklypear_domain oh)
+         ) then o
+      else ""
+
+def pp_os_with_cors req resp =
+  let orig = pp_os_allowed_origin req in
+  if orig == "" then resp
+  else
+    let hdrs =
+      <"Access-Control-Allow-Origin", orig>
+      :: <"Access-Control-Allow-Credentials", "true">
+      :: <"Access-Control-Allow-Headers", "Content-Type, Authorization">
+      :: <"Access-Control-Allow-Methods", "GET, POST, OPTIONS">
+      :: <"Vary", "Origin">
+      :: resp.headers
+    in
+    tcvm_pricklypear_resp_new resp.status hdrs resp.body
+
+def pp_os_agent_manifest _ =
+  let defs = prim("image.defs", <>) in
+  let groups = pp_os_group_defs defs in
+  let apps = pp_os_find_apps defs in
+  json_encode (jobj [
+    <"name", jstr "pricklypear-os">;
+    <"version", jstr pp_os_version>;
+    <"distribution", jstr "minimal-filmstrip-erde">;
+    <"engine", jstr "tcvm">;
+    <"habitat", jstr "pricklypear-v3">;
+    <"loaded_defs", jint (list_len defs)>;
+    <"loaded_packages", jarr (list_map (fn g -> match g with | <p, _> -> jstr p | _ -> jstr "") groups)>;
+    <"mounted_apps", jarr (list_map jstr apps)>;
+    <"protocol_caps", jarr [jstr "http"; jstr "htmx"; jstr "json-rpc"; jstr "cas-sync"; jstr "live-tuna-compile"; jstr "dynamic-image-dispatch"; jstr "erde-cas-threads"; jstr "x25519-sealed-profile-vault"]>;
+    <"public_routes", jarr [jstr "/welcome"; jstr "/api/health"; jstr "/os"; jstr "/packages"; jstr "/api/packages"; jstr "/code"; jstr "/.well-known/agent.json"]>;
+    <"auth_schemes", jarr [jstr "bearer"; jstr "cookie"; jstr "x-session-id"]>;
+    <"endpoints", jobj [
+      <"eval", jstr "/api/eval">;
+      <"repl", jstr "/api/repl">;
+      <"compile", jstr "/api/compile">;
+      <"call", jstr "/api/call">;
+      <"packages", jstr "/api/packages">;
+      <"profile", jstr "/profile">;
+      <"profile_keys", jstr "/api/profile/keys">;
+      <"erde_thread", jstr "/api/erde/thread">;
+      <"erde_post", jstr "/api/erde/post">;
+      <"erde_clear", jstr "/api/erde/clear">;
+      <"erde_config", jstr "/api/erde/config">;
+      <"feedback", jstr "/feedback">;
+      <"api_feedback", jstr "/api/feedback">;
+      <"review_batches", jstr "/api/review/batches">;
+      <"auth_check", jstr "/api/auth/check">;
+      <"rpc", jstr "/rpc">;
+      <"live_prefix", jstr "/live/">;
+      <"apps_prefix", jstr "/apps/">;
+      <"sync_prefix", jstr "/api/sync/">
+    ]>
+  ])
+
+def pp_os_handle_api_packages _ =
+  let defs = prim("image.defs", <>) in
+  let groups = pp_os_group_defs defs in
+  let apps = pp_os_find_apps defs in
+  let mk_grp = fn g ->
+    match g with
+    | <pfx, xs> ->
+        jobj [<"package", jstr pfx>; <"count", jint (list_len xs)>; <"defs", jarr (list_map jstr xs)>]
+    | _ -> jobj []
+  in
+  let body = json_encode (jobj [
+    <"ok", jbool true>;
+    <"version", jstr pp_os_version>;
+    <"total_defs", jint (list_len defs)>;
+    <"mounted_apps", jarr (list_map jstr apps)>;
+    <"packages", jarr (list_map mk_grp groups)>
+  ]) in
+  tcvm_pricklypear_resp_json 200 body
+
+def pp_os_handle_api_eval req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> ->
+        tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let src = pp_os_str_or "expr" doc "" in
+        let branch = pp_os_str_or "branch" doc (ident.name ++ "/personal") in
+        let fuel = match jget_int "max_steps" doc with
+          | <"some" | n> -> n
+          | _ -> (match jget_int "fuel" doc with | <"some" | n2> -> n2 | _ -> pp_os_default_fuel)
+        in
+        let persist = match jget_bool "persist" doc with | <"some" | b> -> b | _ -> true in
+        (match pp_os_eval_live ident branch src fuel persist with
+         | <"ok" | val, rendered, cas_hash, val_hash, syntax_mode, trace> ->
+             tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+               <"ok", jbool true>;
+               <"value", jstr rendered>;
+               <"json", pp_os_val_to_json 6 val>;
+               <"syntax", jstr syntax_mode>;
+               <"cas_hash", jstr cas_hash>;
+               <"val_hash", jstr val_hash>;
+               <"branch", jstr branch>;
+               <"effects", jarr (list_map jstr trace)>
+             ]))
+         | <"err" | reason, trace> ->
+             let status = if bytes_starts_with "capability_denied" reason then 403 else 400 in
+             tcvm_pricklypear_resp_json status (json_encode (jobj [
+               <"ok", jbool false>;
+               <"error", jstr reason>;
+               <"effects", jarr (list_map jstr trace)>
+             ]))
+         | <"err" | reason> ->
+             tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr reason>])))
+
+def pp_os_handle_api_repl req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false req.htmx.is_hx
+  else
+    let form = pp_os_parse_form req.body in
+    let src = match pp_os_form_get form "expr" with
+      | "" ->
+          (match json_parse req.body with
+           | <"ok" | doc> -> pp_os_str_or "expr" doc req.body
+           | _ -> req.body)
+      | s -> s
+    in
+    let branch = match pp_os_form_get form "branch" with
+      | "" -> ident.name ++ "/personal"
+      | b -> b
+    in
+    match pp_os_eval_live ident branch src pp_os_default_fuel true with
+    | <"ok" | _val, rendered, cas_hash, val_hash, syntax_mode, trace> ->
+        let text = "ok (" ++ syntax_mode ++ ")\ncas=" ++ pp_os_short12 cas_hash
+          ++ "\nval_hash=" ++ pp_os_short12 val_hash
+          ++ "\nvalue=" ++ rendered
+          ++ (if trace == [] then "" else "\neffects=" ++ bytes_join ", " trace)
+          ++ "\n"
+        in
+        if req.htmx.is_hx then
+          tcvm_pricklypear_resp_html 200 ("<pre class=\"repl-out\">" ++ pp_os_html_esc text ++ "</pre>")
+        else if pp_os_form_get form "expr" != "" then
+          tcvm_pricklypear_resp_html 200
+            (pp_os_render_repl_page ident ("<pre class=\"repl-out\">" ++ pp_os_html_esc text ++ "</pre>") src)
+        else tcvm_pricklypear_resp_text 200 text
+    | <"err" | reason, _trace> ->
+        if pp_os_form_get form "expr" != "" then
+          tcvm_pricklypear_resp_html 400
+            (pp_os_render_repl_page ident ("<pre class=\"err\">" ++ pp_os_html_esc reason ++ "</pre>") src)
+        else tcvm_pricklypear_resp_text 400 ("err: " ++ reason ++ "\n")
+    | <"err" | reason> ->
+        tcvm_pricklypear_resp_text 400 ("err: " ++ reason ++ "\n")
+
+def pp_os_handle_api_compile req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let form = pp_os_parse_form req.body in
+    let from_form = pp_os_form_get form "src" in
+    let src =
+      if from_form != "" then from_form
+      else
+        match json_parse req.body with
+        | <"ok" | doc> -> pp_os_str_or "src" doc req.body
+        | _ -> req.body
+    in
+    match pp_os_compile_program ident src with
+    | <"err" | reason> ->
+        if from_form != "" then
+          tcvm_pricklypear_resp_html 400
+            (pp_os_render_repl_page ident ("<pre class=\"err\">" ++ pp_os_html_esc reason ++ "</pre>") "")
+        else tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr reason>]))
+    | <"ok" | idx_h, saved> ->
+        let mk_item = fn kv ->
+          match kv with
+          | <dname, dh> ->
+              jobj [
+                <"def", jstr dname>;
+                <"hash", jstr dh>;
+                <"url", jstr ("/live/" ++ ident.name ++ "/" ++ dname)>
+              ]
+          | _ -> jobj []
+        in
+        if from_form != "" then
+          let links = pp_os_render_live_links ident.name saved in
+          tcvm_pricklypear_resp_html 200
+            (pp_os_render_repl_page ident ("<div class=\"card\"><h3>Compiled to CAS (" ++ pp_os_short12 idx_h ++ ")</h3>" ++ links ++ "</div>") "")
+        else
+          tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+            <"ok", jbool true>;
+            <"index_hash", jstr idx_h>;
+            <"defs", jarr (list_map mk_item saved)>
+          ]))
+
+def pp_os_handle_api_call req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> ->
+        tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let def_name = pp_os_str_or "def" doc "" in
+        let arg_raw = match jget_str "arg" doc with | <"some" | s> -> s | _ -> "" in
+        let arg_mode = pp_os_str_or "arg_mode" doc "raw" in
+        let fuel = match jget_int "fuel" doc with | <"some" | n> -> n | _ -> pp_os_default_fuel in
+        if def_name == "" then
+          tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_def">]))
+        else
+          match pp_os_invoke_image_def ident def_name arg_raw arg_mode fuel with
+          | <"ok" | val, trace> ->
+              tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                <"ok", jbool true>;
+                <"def", jstr def_name>;
+                <"value", jstr (pp_os_display_val val)>;
+                <"json", pp_os_val_to_json 6 val>;
+                <"effects", jarr (list_map jstr trace)>
+              ]))
+          | <"err" | reason, trace> ->
+              let status =
+                if bytes_starts_with "def_not_found" reason then 404
+                else if bytes_starts_with "capability_denied" reason then 403
+                else 400
+              in
+              tcvm_pricklypear_resp_json status (json_encode (jobj [
+                <"ok", jbool false>;
+                <"def", jstr def_name>;
+                <"error", jstr reason>;
+                <"effects", jarr (list_map jstr trace)>
+              ]))
+
+def pp_os_handle_packages_run req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let def_name = bytes_trim (pp_os_form_get form "def") in
+    let arg_raw = pp_os_form_get form "arg" in
+    let arg_mode = match pp_os_form_get form "arg_mode" with | "" -> "raw" | m -> m in
+    match pp_os_invoke_image_def ident def_name arg_raw arg_mode pp_os_default_fuel with
+    | <"ok" | val, trace> ->
+        let out = "<div class=\"card\"><h3>Result: " ++ pp_os_html_esc def_name ++ "</h3><pre>"
+          ++ pp_os_html_esc (pp_os_display_val val) ++ "</pre>"
+          ++ (if trace == [] then "" else "<p>effects: " ++ pp_os_html_esc (bytes_join ", " trace) ++ "</p>")
+          ++ "</div>"
+        in
+        tcvm_pricklypear_resp_html 200 (pp_os_render_dashboard ident out)
+    | <"err" | reason, _trace> ->
+        let out = "<div class=\"card\"><h3 class=\"err\">Error: " ++ pp_os_html_esc def_name ++ "</h3><pre class=\"err\">"
+          ++ pp_os_html_esc reason ++ "</pre></div>"
+        in
+        tcvm_pricklypear_resp_html 400 (pp_os_render_dashboard ident out)
+
+def pp_os_result_to_http ident active_path val =
+  match val with
+  | <"html" | body> when pp_os_probe_bytes body ->
+      tcvm_pricklypear_resp_html 200 (pp_os_decorate_html ident active_path body)
+  | <"json" | body> when pp_os_probe_bytes body -> tcvm_pricklypear_resp_json 200 body
+  | <"text" | body> when pp_os_probe_bytes body -> tcvm_pricklypear_resp_text 200 body
+  | <"resp" | status, ctype, body> when pp_os_probe_bytes ctype && pp_os_probe_bytes body ->
+      tcvm_pricklypear_resp_new status [<"Content-Type", ctype>] body
+  | _ ->
+      let s = pp_os_display_val val in
+      if bytes_starts_with "<!doctype" (ascii_lower (bytes_trim s))
+         || bytes_starts_with "<html" (ascii_lower (bytes_trim s))
+         || bytes_starts_with "<h1" (ascii_lower (bytes_trim s))
+         || bytes_starts_with "<div" (ascii_lower (bytes_trim s)) then
+        tcvm_pricklypear_resp_html 200 (pp_os_page_at active_path "Live Handler" ident s)
+      else tcvm_pricklypear_resp_text 200 s
+
+def pp_os_make_req_record req ident =
+  { method = req.method; path = req.path; query = req.query;
+    body = req.body; user = ident.name; is_admin = ident.is_admin }
+
+def pp_os_handle_live_route req ident =
+  let segs = pp_os_segments req.path in
+  match segs with
+  | "live" :: owner :: def_name :: _ ->
+      (match pp_os_store_load (pp_os_live_def_root owner def_name) with
+       | <"none" |> -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
+       | <"some" | _h, <"live_def" | _name, _src, fn_val>> ->
+           let arg_rec = pp_os_make_req_record req ident in
+           (match pp_os_step_with_caps ident pp_os_default_fuel fn_val arg_rec with
+            | <"ok" | val, _trace> -> pp_os_result_to_http ident req.path val
+            | <"err" | reason, _trace> ->
+                tcvm_pricklypear_resp_html 500
+                  (pp_os_page_at req.path "Live Handler Error" ident ("<h1 class=\"err\">Live handler error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre>")))
+       | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false)
+  | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
+
+def pp_os_handle_dynamic_app req ident =
+  let segs = pp_os_segments req.path in
+  match segs with
+  | "apps" :: app_name :: _ ->
+      let def_name = "pp_app_" ++ app_name in
+      (match prim("image.resolve", def_name) with
+       | <true, fn_val> ->
+           let arg_rec = pp_os_make_req_record req ident in
+           (match pp_os_step_with_caps ident pp_os_default_fuel fn_val arg_rec with
+            | <"ok" | val, _trace> -> pp_os_result_to_http ident req.path val
+            | <"err" | reason, _trace> ->
+                tcvm_pricklypear_resp_html 500
+                  (pp_os_page_at req.path ("App Error: " ++ app_name) ident ("<h1 class=\"err\">App error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre>")))
+       | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false)
+  | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
+
+-- ============================================================================
+-- 6b. Native Erde Agent Surface (`/erde`, `/api/erde/*`, CAS-parked threads)
+-- ============================================================================
+
+def pp_os_erde_ns ident = "erde/u/" ++ ident.name
+
+def pp_os_erde_default_policy =
+  "You are Erde, the native agent runtime inside Pricklypear OS."
+
+def pp_os_erde_llm_cfg_json cfg =
+  match cfg with
+  | <"llm_cfg" | wire, base_url, model, key_name, max_tok> ->
+      jobj [
+        <"wire", jstr wire>;
+        <"base_url", jstr base_url>;
+        <"model", jstr model>;
+        <"key_env", jstr key_name>;
+        <"max_tokens", jint max_tok>
+      ]
+  | _ -> jobj []
+
+def pp_os_erde_thread_json ident =
+  let ns = pp_os_erde_ns ident in
+  let th = erde_thread_load ns ident.name in
+  let pend = erde_thread_list_pending ns in
+  let cfg = erde_thread_get_llm_cfg ns in
+  let pol = erde_thread_get_policy ns pp_os_erde_default_policy in
+  let mk_msg = fn m ->
+    match m with
+    | <"msg" | role, text> -> jobj [<"role", jstr role>; <"text", jstr text>]
+    | _ -> jobj []
+  in
+  let mk_tr = fn t ->
+    match t with
+    | <"trace" | kind, label, detail> -> jobj [<"kind", jstr kind>; <"label", jstr label>; <"detail", jstr detail>]
+    | _ -> jobj []
+  in
+  jobj [
+    <"ok", jbool true>;
+    <"namespace", jstr ns>;
+    <"id", jstr th.id>;
+    <"status", jstr th.status>;
+    <"status_text", jstr th.status_text>;
+    <"seq", jint th.seq>;
+    <"pending", jarr (list_map jstr pend)>;
+    <"messages", jarr (list_map mk_msg th.messages)>;
+    <"trace", jarr (list_map mk_tr th.trace)>;
+    <"llm_cfg", pp_os_erde_llm_cfg_json cfg>;
+    <"policy", jstr pol>
+  ]
+
+def pp_os_render_erde_page ident notice_html =
+  if ident.id == "" then
+    pp_os_page_at "/erde" "Erde Agent" ident
+      ("<h1>Erde Agent Runtime</h1><p><a href=\"/login\">Sign in</a> to open your CAS-backed Erde thread.</p>")
+  else
+    let ns = pp_os_erde_ns ident in
+    let th = erde_thread_load ns ident.name in
+    let pend = erde_thread_list_pending ns in
+    let cfg = erde_thread_get_llm_cfg ns in
+    let pol = erde_thread_get_policy ns pp_os_erde_default_policy in
+    let <wire, base_url, model, key_name, max_tok> =
+      match cfg with
+      | <"llm_cfg" | w, bu, m, kn, mt> -> <w, bu, m, kn, mt>
+      | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 4096>
+    in
+    let mk_msg_html = fn m ->
+      match m with
+      | <"msg" | role, text> ->
+          "<div class=\"card\" style=\"margin-bottom:.6rem\"><span class=\"badge\">" ++ pp_os_html_esc role
+          ++ "</span><pre>" ++ pp_os_html_esc text ++ "</pre></div>"
+      | _ -> ""
+    in
+    let msgs_html =
+      if th.messages == [] then "<p class=\"empty\">No messages yet. Ask Erde to inspect packages, evaluate Tuna, or compile a live branch route.</p>"
+      else bytes_join "" (list_map mk_msg_html th.messages)
+    in
+    let mk_tr_html = fn t ->
+      match t with
+      | <"trace" | kind, label, detail> ->
+          "<li><span class=\"badge\">" ++ pp_os_html_esc kind ++ "</span> <strong>"
+          ++ pp_os_html_esc label ++ "</strong>: <code>" ++ pp_os_html_esc detail ++ "</code></li>"
+      | _ -> ""
+    in
+    let tr_html =
+      if th.trace == [] then "<p class=\"empty\">No tool traces on current turn.</p>"
+      else "<ul>" ++ bytes_join "" (list_map mk_tr_html th.trace) ++ "</ul>"
+    in
+    let body =
+      "<h1>Erde Agent Thread</h1>"
+      ++ "<p>Capability-separated native agent runtime (<code>pkg/tcvm_erde_thread</code> in web <code>data</code> actor; "
+      ++ "<code>pkg/tcvm_erde_runner</code> in isolated <code>worker</code> actor with <code>$VAULT</code> keys).</p>"
+      ++ "<p><span class=\"badge\">namespace: " ++ pp_os_html_esc ns ++ "</span> "
+      ++ "<span class=\"badge\">status: " ++ pp_os_html_esc th.status ++ "</span> "
+      ++ "<span class=\"badge\">pending queue: " ++ int_to_bytes (list_len pend) ++ "</span> "
+      ++ "<span class=\"badge\">seq: " ++ int_to_bytes th.seq ++ "</span></p>"
+      ++ notice_html
+      ++ "<div class=\"grid\">"
+      ++ "<div class=\"card\"><h2>Prompt Erde</h2>"
+      ++ "<form method=\"post\" action=\"/erde/post\">"
+      ++ "<label>Message<textarea name=\"prompt\" rows=\"4\" placeholder=\"Ask Erde to inspect loaded packages, run Tuna, or compile a live route...\"></textarea></label>"
+      ++ "<button type=\"submit\">Send to CAS Queue</button></form>"
+      ++ "<form method=\"post\" action=\"/erde/clear\" style=\"margin-top:.5rem\">"
+      ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Clear Thread</button></form></div>"
+      ++ "<div class=\"card\"><h2>LLM &amp; Policy Config (No Secrets in CAS)</h2>"
+      ++ "<form method=\"post\" action=\"/erde/config\">"
+      ++ "<label>Wire<input name=\"wire\" value=\"" ++ pp_os_html_esc wire ++ "\"></label>"
+      ++ "<label>Base URL<input name=\"base_url\" value=\"" ++ pp_os_html_esc base_url ++ "\"></label>"
+      ++ "<label>Model<input name=\"model\" value=\"" ++ pp_os_html_esc model ++ "\"></label>"
+      ++ "<label>Vault Key Env Name<input name=\"key_env\" value=\"" ++ pp_os_html_esc key_name ++ "\"></label>"
+      ++ "<label>Max Tokens<input name=\"max_tokens\" value=\"" ++ int_to_bytes max_tok ++ "\"></label>"
+      ++ "<label>System Policy<textarea name=\"policy\" rows=\"2\">" ++ pp_os_html_esc pol ++ "</textarea></label>"
+      ++ "<button type=\"submit\">Save Config</button></form></div>"
+      ++ "</div>"
+      ++ "<h2>Conversation</h2>" ++ msgs_html
+      ++ "<h2>Latest Tool Trace</h2>" ++ tr_html
+    in
+    pp_os_page_at "/erde" "Erde Agent" ident body
+
+def pp_os_handle_erde_post req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json false
+  else
+    let prompt =
+      if is_json then
+        (match json_parse req.body with | <"ok" | doc> -> pp_os_str_or "prompt" doc "" | _ -> "")
+      else pp_os_form_get (pp_os_parse_form req.body) "prompt"
+    in
+    let trimmed = bytes_trim prompt in
+    if bytes_len trimmed == 0 then
+      if is_json then tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "empty_prompt">]))
+      else tcvm_pricklypear_resp_html 400 (pp_os_render_erde_page ident "<p class=\"err\">Prompt cannot be empty.</p>")
+    else
+      let ns = pp_os_erde_ns ident in
+      let ok = erde_thread_post_user ns ident.name trimmed in
+      if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+      else if ok then tcvm_pricklypear_resp_redirect "/erde"
+      else tcvm_pricklypear_resp_html 500 (pp_os_render_erde_page ident "<p class=\"err\">CAS write conflict.</p>")
+
+def pp_os_handle_erde_clear req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json false
+  else
+    let _ = erde_thread_clear (pp_os_erde_ns ident) ident.name in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+    else tcvm_pricklypear_resp_redirect "/erde"
+
+def pp_os_handle_erde_config req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json false
+  else
+    let ns = pp_os_erde_ns ident in
+    let <wire, base_url, model, key_env, max_tok, pol> =
+      if is_json then
+        (match json_parse req.body with
+         | <"ok" | doc> ->
+             let mt = match jget_int "max_tokens" doc with | <"some" | n> when n > 0 -> n | _ -> 4096 in
+             <pp_os_str_or "wire" doc "openai",
+              pp_os_str_or "base_url" doc "https://api.synthetic.new/openai",
+              pp_os_str_or "model" doc "syn:large:text",
+              pp_os_str_or "key_env" doc "SYNTHETIC_API_KEY",
+              mt,
+              pp_os_str_or "policy" doc "">
+         | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 4096, "">)
+      else
+        let form = pp_os_parse_form req.body in
+        let mt = match bytes_to_int (pp_os_form_get form "max_tokens") with | <"some" | n> when n > 0 -> n | _ -> 4096 in
+        let g = fn k d -> let v = bytes_trim (pp_os_form_get form k) in if v == "" then d else v in
+        <g "wire" "openai", g "base_url" "https://api.synthetic.new/openai",
+         g "model" "syn:large:text", g "key_env" "SYNTHETIC_API_KEY", mt,
+         bytes_trim (pp_os_form_get form "policy")>
+    in
+    let _ = erde_thread_set_llm_cfg ns wire base_url model key_env max_tok in
+    let _ = if pol != "" then erde_thread_set_policy ns pol else true in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+    else tcvm_pricklypear_resp_redirect "/erde"
+
+-- ============================================================================
+-- 6c. Asymmetric X25519 Sealed-Box Per-User Profile Key Vault (`/profile`)
+-- Web tier ONLY holds X25519 PUBLIC key (`vault/system/pubkey`). It can seal
+-- user API keys with ephemeral X25519 + RFC 8439 ChaCha20-Poly1305 AEAD bound
+-- to `AAD = "pp-key:v1:<user>:<slot>"`, and can NEVER decrypt any stored key.
+-- ============================================================================
+
+def pp_os_vault_pubkey_root = "vault/system/pubkey"
+def pp_os_vault_index_root user = "vault/u/" ++ user ++ "/index"
+def pp_os_vault_slot_root user slot = "vault/u/" ++ user ++ "/slot/" ++ slot
+def pp_os_vault_aad user slot = "pp-key:v1:" ++ user ++ ":" ++ slot
+
+def pp_os_vault_slot_valid s =
+  let n = bytes_len s in
+  if n < 1 || n > 32 then false
+  else
+    let rec ok i =
+      if i >= n then true
+      else
+        let c = bytes_at s i in
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 then ok (i + 1)
+        else false
+    in
+    ok 0
+
+def pp_os_vault_mask_secret s =
+  let n = bytes_len s in
+  if n <= 8 then "••••••••"
+  else bytes_slice s 0 4 ++ "••••" ++ bytes_slice s (n - 4) 4
+
+def pp_os_vault_get_pubkey _ =
+  match pp_os_store_load pp_os_vault_pubkey_root with
+  | <"some" | _h, pub_hex> when pp_os_probe_bytes pub_hex && bytes_len pub_hex == 64 ->
+      <"some" | pub_hex>
+  | _ -> <"none" |>
+
+def pp_os_vault_load_index user =
+  match pp_os_store_load (pp_os_vault_index_root user) with
+  | <"some" | _h, xs> -> xs
+  | _ -> []
+
+def pp_os_vault_seal_with_pub eph_priv nonce host_pub_hex aad plaintext =
+  match tcvm_crypto_aead_hex_decode host_pub_hex with
+  | <"err" | _> -> <"err" | "bad_vault_pubkey">
+  | <"ok" | host_pub> ->
+      (match tcvm_crypto_aead_x25519_public eph_priv with
+       | <"err" | _> -> <"err" | "x25519_pub_failed">
+       | <"ok" | eph_pub> ->
+           (match tcvm_crypto_aead_x25519_shared_secret eph_priv host_pub with
+            | <"err" | _> -> <"err" | "x25519_shared_failed">
+            | <"ok" | shared> ->
+                let kdf_hex = bytes_sha256 ("pp-sealed-key:v1:" ++ shared ++ eph_pub ++ host_pub) in
+                (match tcvm_crypto_aead_hex_decode kdf_hex with
+                 | <"err" | _> -> <"err" | "kdf_decode_failed">
+                 | <"ok" | key32> ->
+                     (match tcvm_crypto_aead_aead_encrypt key32 nonce aad plaintext with
+                      | <"err" | _> -> <"err" | "aead_encrypt_failed">
+                      | <"ok" | ct> ->
+                          <"ok" | tcvm_crypto_aead_hex_encode eph_pub,
+                                  tcvm_crypto_aead_hex_encode nonce,
+                                  tcvm_crypto_aead_hex_encode ct>))))
+
+def pp_os_vault_put_key user slot provider secret =
+  let clean_slot = ascii_lower (bytes_trim slot) in
+  let clean_prov = ascii_lower (bytes_trim provider) in
+  let clean_sec = bytes_trim secret in
+  if not (pp_os_vault_slot_valid clean_slot) then <"err" | "invalid_slot">
+  else if bytes_len clean_sec < 8 || bytes_len clean_sec > 4096 then <"err" | "invalid_secret_length">
+  else
+    match pp_os_vault_get_pubkey <> with
+    | <"none" |> -> <"err" | "vault_not_initialized">
+    | <"some" | host_pub_hex> ->
+        let eph_priv = prim("host.random_bytes", 32) in
+        let nonce = prim("host.random_bytes", 12) in
+        let aad = pp_os_vault_aad user clean_slot in
+        (match pp_os_vault_seal_with_pub eph_priv nonce host_pub_hex aad clean_sec with
+         | <"err" | e> -> <"err" | e>
+         | <"ok" | eph_pub_hex, nonce_hex, ct_hex> ->
+             let fp = pp_os_short12 (bytes_sha256 ("pp-fp:" ++ clean_sec)) in
+             let masked = pp_os_vault_mask_secret clean_sec in
+             let prov_final = if clean_prov == "" then clean_slot else clean_prov in
+             let env_rec = <"sealed_key" | "v1", clean_slot, prov_final, masked, fp, host_pub_hex, eph_pub_hex, nonce_hex, ct_hex> in
+             (match pp_os_store_save (pp_os_vault_slot_root user clean_slot) env_rec with
+              | <"err" | e> -> <"err" | e>
+              | <"ok" | env_h> ->
+                  let meta = <"key_meta" | clean_slot, prov_final, masked, fp, pp_os_short12 env_h> in
+                  let idx2 = kv_set clean_slot meta (pp_os_vault_load_index user) in
+                  (match pp_os_store_save (pp_os_vault_index_root user) idx2 with
+                   | <"ok" | _> -> <"ok" | meta>
+                   | <"err" | e> -> <"err" | e>)))
+
+def pp_os_vault_delete_key user slot =
+  let clean_slot = ascii_lower (bytes_trim slot) in
+  if not (pp_os_vault_slot_valid clean_slot) then <"err" | "invalid_slot">
+  else
+    let _rev = pp_os_store_save (pp_os_vault_slot_root user clean_slot) (<"revoked" |>) in
+    let idx2 = kv_del clean_slot (pp_os_vault_load_index user) in
+    pp_os_store_save (pp_os_vault_index_root user) idx2
+
+def pp_os_vault_meta_json kv =
+  match kv with
+  | <_k, <"key_meta" | slot, prov, masked, fp, env_h>> ->
+      jobj [
+        <"slot", jstr slot>;
+        <"provider", jstr prov>;
+        <"masked", jstr masked>;
+        <"fingerprint", jstr fp>;
+        <"envelope_hash", jstr env_h>;
+        <"key_env", jstr ("USER:" ++ slot)>;
+        <"cipher", jstr "x25519+chacha20-poly1305">
+      ]
+  | _ -> jobj []
+
+def pp_os_vault_list_json ident =
+  let pub_opt = pp_os_vault_get_pubkey <> in
+  let ready = match pub_opt with | <"some" | _> -> true | _ -> false in
+  let pub_short = match pub_opt with | <"some" | p> -> pp_os_short12 p | _ -> "" in
+  let idx = pp_os_vault_load_index ident.name in
+  jobj [
+    <"ok", jbool true>;
+    <"user", jstr ident.name>;
+    <"vault_ready", jbool ready>;
+    <"pubkey_prefix", jstr pub_short>;
+    <"keys", jarr (list_map pp_os_vault_meta_json idx)>
+  ]
+
+def pp_os_render_profile_page ident notice_html =
+  if ident.id == "" then
+    pp_os_page_at "/profile" "Profile & Keys" ident
+      ("<h1>Profile &amp; Sealed API Keys</h1><p><a href=\"/login\">Sign in</a> to manage your encrypted provider keys.</p>")
+  else
+    let pub_opt = pp_os_vault_get_pubkey <> in
+    let pub_badge = match pub_opt with
+      | <"some" | p> -> "<span class=\"badge\">X25519 vault pubkey: " ++ pp_os_short12 p ++ " (encrypt-only)</span>"
+      | _ -> "<span class=\"badge err\">vault pubkey not initialized (run pp-os-ctl init-vault)</span>"
+    in
+    let idx = pp_os_vault_load_index ident.name in
+    let mk_row = fn kv ->
+      match kv with
+      | <_k, <"key_meta" | slot, prov, masked, fp, env_h>> ->
+          "<tr><td><code>" ++ pp_os_html_esc slot ++ "</code></td>"
+          ++ "<td>" ++ pp_os_html_esc prov ++ "</td>"
+          ++ "<td><code>" ++ pp_os_html_esc masked ++ "</code></td>"
+          ++ "<td><code>" ++ pp_os_html_esc fp ++ "</code></td>"
+          ++ "<td><code>USER:" ++ pp_os_html_esc slot ++ "</code></td>"
+          ++ "<td>"
+          ++ "<form method=\"post\" action=\"/profile/keys/use\" class=\"pp-inline-form\">"
+          ++ "<input type=\"hidden\" name=\"slot\" value=\"" ++ pp_os_html_esc slot ++ "\">"
+          ++ "<input type=\"hidden\" name=\"provider\" value=\"" ++ pp_os_html_esc prov ++ "\">"
+          ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Use in Erde</button></form> "
+          ++ "<form method=\"post\" action=\"/profile/keys/delete\" class=\"pp-inline-form\">"
+          ++ "<input type=\"hidden\" name=\"slot\" value=\"" ++ pp_os_html_esc slot ++ "\">"
+          ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Revoke</button></form>"
+          ++ "</td></tr>"
+      | _ -> ""
+    in
+    let table_html =
+      if idx == [] then "<p class=\"empty\">No keys deployed yet. Add a provider key below — it is sealed with X25519 + ChaCha20-Poly1305 before storage.</p>"
+      else
+        "<table><thead><tr><th>Slot</th><th>Provider</th><th>Masked</th><th>Fingerprint</th><th>Erde Key Ref</th><th>Actions</th></tr></thead><tbody>"
+        ++ bytes_join "" (list_map mk_row idx) ++ "</tbody></table>"
+    in
+    let body =
+      "<h1>Profile &amp; Sealed API Keys</h1>"
+      ++ "<p>Keys are sealed in the web VM with <strong>ephemeral X25519 + RFC 8439 ChaCha20-Poly1305</strong> bound to your username &amp; slot (<code>AAD</code>). "
+      ++ "The web server holds <strong>only the public key</strong> and can never decrypt stored keys; only the isolated <code>pricklypear-worker</code> process can unseal them into Law-2 <code>$VAULT</code> memory during your Erde turn.</p>"
+      ++ "<p><span class=\"badge\">user: " ++ pp_os_html_esc ident.name ++ "</span> " ++ pub_badge ++ "</p>"
+      ++ notice_html
+      ++ "<div class=\"card\"><h2>Deploy or Rotate a Provider Key</h2>"
+      ++ "<form method=\"post\" action=\"/profile/keys\">"
+      ++ "<label>Slot name (a-z, 0-9, -, _)<input name=\"slot\" placeholder=\"e.g. openai, anthropic, synthetic\" value=\"synthetic\"></label>"
+      ++ "<label>Provider<select name=\"provider\"><option value=\"synthetic\">synthetic (OpenAI wire)</option><option value=\"openai\">openai</option><option value=\"anthropic\">anthropic</option><option value=\"openrouter\">openrouter</option><option value=\"custom\">custom</option></select></label>"
+      ++ "<label>API Key (sealed immediately; never displayed again)<input name=\"api_key\" type=\"password\" autocomplete=\"off\" placeholder=\"sk-...\"></label>"
+      ++ "<button type=\"submit\">Seal &amp; Save to Profile</button></form></div>"
+      ++ "<h2>Deployed Sealed Keys</h2>" ++ table_html
+    in
+    pp_os_page_at "/profile" "Profile & Keys" ident body
+
+def pp_os_handle_profile_put req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json false
+  else
+    let <slot, prov, secret> =
+      if is_json then
+        (match json_parse req.body with
+         | <"ok" | doc> -> <pp_os_str_or "slot" doc "", pp_os_str_or "provider" doc "", pp_os_str_or "api_key" doc "">
+         | _ -> <"", "", "">)
+      else
+        let form = pp_os_parse_form req.body in
+        <pp_os_form_get form "slot", pp_os_form_get form "provider", pp_os_form_get form "api_key">
+    in
+    match pp_os_vault_put_key ident.name slot prov secret with
+    | <"ok" | meta> ->
+        if is_json then
+          tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+            <"ok", jbool true>;
+            <"key", pp_os_vault_meta_json <slot, meta>>
+          ]))
+        else tcvm_pricklypear_resp_redirect "/profile"
+    | <"err" | reason> ->
+        if is_json then
+          tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr reason>]))
+        else
+          tcvm_pricklypear_resp_html 400 (pp_os_render_profile_page ident ("<p class=\"err\">Error: " ++ pp_os_html_esc reason ++ "</p>"))
+
+def pp_os_handle_profile_delete req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json false
+  else
+    let slot =
+      if is_json then
+        (match json_parse req.body with | <"ok" | doc> -> pp_os_str_or "slot" doc "" | _ -> "")
+      else pp_os_form_get (pp_os_parse_form req.body) "slot"
+    in
+    match pp_os_vault_delete_key ident.name slot with
+    | <"ok" | _> ->
+        if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_vault_list_json ident))
+        else tcvm_pricklypear_resp_redirect "/profile"
+    | <"err" | reason> ->
+        if is_json then tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr reason>]))
+        else tcvm_pricklypear_resp_html 400 (pp_os_render_profile_page ident ("<p class=\"err\">Error: " ++ pp_os_html_esc reason ++ "</p>"))
+
+def pp_os_handle_profile_use req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let slot = ascii_lower (bytes_trim (pp_os_form_get form "slot")) in
+    let prov = ascii_lower (bytes_trim (pp_os_form_get form "provider")) in
+    if not (pp_os_vault_slot_valid slot) then
+      tcvm_pricklypear_resp_html 400 (pp_os_render_profile_page ident "<p class=\"err\">Invalid slot.</p>")
+    else
+      let ns = pp_os_erde_ns ident in
+      let <wire, base_url, model> =
+        match prov with
+        | "anthropic" -> <"anthropic", "https://api.anthropic.com", "claude-sonnet-4-20250514">
+        | "openai" -> <"openai", "https://api.openai.com", "gpt-4o">
+        | "openrouter" -> <"openai", "https://openrouter.ai/api", "anthropic/claude-sonnet-4">
+        | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text">
+      in
+      let _ = erde_thread_set_llm_cfg ns wire base_url model ("USER:" ++ slot) 4096 in
+      tcvm_pricklypear_resp_redirect "/erde"
+
+-- ============================================================================
+-- 6c. CAS Feedback Store, Caddy forward_auth & Filmstrip Showcase (`/`, `/feedback`, `/review`)
+-- ============================================================================
+
+def pp_os_fb_items_root = "data/feedback/items"
+def pp_os_fb_seq_root = "data/feedback/seq"
+def pp_os_review_batches_root = "data/review/batches"
+
+def pp_os_pad4 n =
+  let s = int_to_bytes n in
+  let l = bytes_len s in
+  if l == 1 then "000" ++ s
+  else if l == 2 then "00" ++ s
+  else if l == 3 then "0" ++ s
+  else s
+
+def pp_os_norm_verdict v =
+  match ascii_lower (bytes_trim v) with
+  | "on_track" | "on-track" | "approve" | "approved" | "good" -> "on_track"
+  | "needs_polish" | "needs-polish" | "polish" | "changes" | "needs_changes" -> "needs_polish"
+  | "idea" | "suggestion" | "feature" -> "idea"
+  | _ -> "bug"
+
+def pp_os_norm_severity s =
+  match ascii_lower (bytes_trim s) with
+  | "blocker" -> "blocker"
+  | "high" -> "high"
+  | "low" -> "low"
+  | "nit" -> "nit"
+  | _ -> "medium"
+
+def pp_os_norm_status s =
+  match ascii_lower (bytes_trim s) with
+  | "open" -> "open"
+  | "triaged" -> "triaged"
+  | "fixed" -> "fixed"
+  | "verified" -> "verified"
+  | "approved" -> "approved"
+  | "wontfix" -> "wontfix"
+  | _ -> "open"
+
+def pp_os_fb_load _ =
+  match pp_os_store_load pp_os_fb_items_root with
+  | <"some" | _h, xs> -> xs
+  | _ -> []
+
+def pp_os_fb_next_id _ =
+  let cur = match pp_os_store_load pp_os_fb_seq_root with
+    | <"some" | _h, n> -> n
+    | _ -> 0
+  in
+  let nxt = cur + 1 in
+  let _ = pp_os_store_save pp_os_fb_seq_root nxt in
+  "FB-" ++ pp_os_pad4 nxt
+
+def pp_os_fb_default_title verdict notes =
+  let trimmed = bytes_trim notes in
+  if bytes_len trimmed == 0 then
+    match verdict with
+    | "on_track" -> "On the right track"
+    | "needs_polish" -> "Needs polish"
+    | "idea" -> "Feature idea"
+    | _ -> "Issue reported"
+  else
+    let first_ln = match bytes_split_once "\n" trimmed with | <"some" | a, _> -> bytes_trim a | _ -> trimmed in
+    if bytes_len first_ln <= 72 then first_ln else bytes_slice first_ln 0 72
+
+def pp_os_fb_create ident app title notes verdict severity category route url viewport batch =
+  let clean_app = ascii_lower (bytes_trim app) in
+  let app_val = if clean_app == "" then "pricklypear-os" else clean_app in
+  let v_norm = pp_os_norm_verdict verdict in
+  let sev_norm = pp_os_norm_severity severity in
+  let cat_val = let c = ascii_lower (bytes_trim category) in if c == "" then "ux" else c in
+  let title_val = let t = bytes_trim title in if t == "" then pp_os_fb_default_title v_norm notes else t in
+  let st_val = if v_norm == "on_track" then "approved" else "open" in
+  let id_val = pp_os_fb_next_id <> in
+  let ts = pp_os_next_clock_ns <> in
+  let item = {
+    id = id_val;
+    app = app_val;
+    title = title_val;
+    notes = bytes_trim notes;
+    verdict = v_norm;
+    severity = sev_norm;
+    category = cat_val;
+    route = if bytes_trim route == "" then "/" else bytes_trim route;
+    url = bytes_trim url;
+    viewport = if bytes_trim viewport == "" then "desktop" else bytes_trim viewport;
+    status = st_val;
+    reporter = if ident.name == "" then "anonymous" else ident.name;
+    batch = if bytes_trim batch == "" then "batch-1" else bytes_trim batch;
+    created_ns = ts
+  } in
+  let existing = pp_os_fb_load <> in
+  match pp_os_store_save pp_os_fb_items_root (item :: existing) with
+  | <"ok" | _h> -> <"ok" | item>
+  | <"err" | e> -> <"err" | e>
+
+def pp_os_fb_patch_item it st_norm note_add =
+  let trimmed = bytes_trim note_add in
+  let notes2 =
+    if trimmed == "" then it.notes
+    else if it.notes == "" then trimmed
+    else it.notes ++ "\n\n[" ++ st_norm ++ "] " ++ trimmed
+  in
+  {
+    id = it.id; app = it.app; title = it.title; notes = notes2;
+    verdict = it.verdict; severity = it.severity; category = it.category;
+    route = it.route; url = it.url; viewport = it.viewport;
+    status = st_norm; reporter = it.reporter; batch = it.batch;
+    created_ns = it.created_ns
+  }
+
+def pp_os_fb_set_status target_id new_status note_add =
+  let st_norm = pp_os_norm_status new_status in
+  let items = pp_os_fb_load <> in
+  let rec upd xs found acc =
+    match xs with
+    | [] -> <found, list_rev acc>
+    | it :: rest ->
+        if it.id == target_id then
+          let it2 = pp_os_fb_patch_item it st_norm note_add in
+          upd rest (<"some" | it2>) (it2 :: acc)
+        else upd rest found (it :: acc)
+  in
+  match upd items (<"none" |>) [] with
+  | << "none" |>, _> -> <"err" | "not_found">
+  | << "some" | updated>, next_items> ->
+      (match pp_os_store_save pp_os_fb_items_root next_items with
+       | <"ok" | _h> -> <"ok" | updated>
+       | <"err" | e> -> <"err" | e>)
+
+def pp_os_fb_to_json it =
+  jobj [
+    <"id", jstr it.id>;
+    <"app", jstr it.app>;
+    <"title", jstr it.title>;
+    <"summary", jstr it.notes>;
+    <"notes", jstr it.notes>;
+    <"verdict", jstr it.verdict>;
+    <"severity", jstr it.severity>;
+    <"category", jstr it.category>;
+    <"route", jstr it.route>;
+    <"url", jstr it.url>;
+    <"viewport", jstr it.viewport>;
+    <"status", jstr it.status>;
+    <"reporter", jstr it.reporter>;
+    <"batch", jstr it.batch>;
+    <"created_ns", jint it.created_ns>
+  ]
+
+def pp_os_fb_filter items app_f status_f verdict_f =
+  let a = ascii_lower (bytes_trim app_f) in
+  let s = ascii_lower (bytes_trim status_f) in
+  let v = ascii_lower (bytes_trim verdict_f) in
+  list_filter (fn it ->
+    (a == "" || ascii_lower it.app == a)
+    && (s == "" || ascii_lower it.status == s)
+    && (v == "" || ascii_lower it.verdict == v)
+  ) items
+
+def pp_os_review_app_url _req slug _fallback_port =
+  match slug with
+  | "office" -> "/office"
+  | "forge" -> "/forge"
+  | "mail" -> "/mail"
+  | "finance" -> "/finance"
+  | "music" -> "/music"
+  | "bt" -> "/bt"
+  | _ -> "/" ++ slug
+
+def pp_os_default_batch1 req =
+  {
+    id = "batch-1";
+    title = "Batch 1 — Core 6 GUI Showcase";
+    description = "Play with each seeded pure-Tuna app in its Filmstrip pane, run through the checklist, and drop notes or mark it on the right track.";
+    apps = [
+      {
+        slug = "office";
+        name = "Office";
+        subtitle = "Docs & Motion-Graphics Decks Studio";
+        url = pp_os_review_app_url req "office" 8081;
+        checklist = [
+          "Open Welcome to Tuna Docs and switch between Edit Mode and Publish Mode (Academic / Editorial)";
+          "Export a PDF or Published HTML and check typography";
+          "Open Markdown + Motion Decks and click Present Fullscreen (test arrow keys + 60fps motion)";
+          "Create or edit a document and reload to verify CAS persistence"
+        ]
+      };
+      {
+        slug = "forge";
+        name = "Forge";
+        subtitle = "Tuna Git Forge & Pull Requests";
+        url = pp_os_review_app_url req "forge" 8082;
+        checklist = [
+          "Open the seeded tuna-town repository and browse files under src/main.tuna";
+          "Click a commit in Recent Commits and inspect the colorized unified diff";
+          "Open Pull Requests, create or inspect a PR, and test 1-click merge";
+          "Check navigation tab pills, readability, and narrow/mobile feel"
+        ]
+      };
+      {
+        slug = "mail";
+        name = "Mail";
+        subtitle = "Tuna Clay Webmail & JMAP";
+        url = pp_os_review_app_url req "mail" 8083;
+        checklist = [
+          "Browse the seeded INBOX messages and inspect HTML email rendering";
+          "Compose and send a test message or reply and check Sent / Inbox";
+          "Test folder switching and search ergonomics";
+          "Note what feels missing or clunky compared to Fastmail / Gmail"
+        ]
+      };
+      {
+        slug = "finance";
+        name = "Finance";
+        subtitle = "YNAB-Style Double-Entry Budgeting";
+        url = pp_os_review_app_url req "finance" 0;
+        checklist = [
+          "Inspect KPI cards (Ready to Assign, On-Budget Cash, Net Worth)";
+          "Record an expense or split transaction and verify envelope update";
+          "Move funds between two envelopes (zero-sum) or add a goal";
+          "Evaluate form ergonomics — does everyday entry feel fast?"
+        ]
+      };
+      {
+        slug = "music";
+        name = "Music";
+        subtitle = "Tuna Music Web Player & OpenSubsonic";
+        url = pp_os_review_app_url req "music" 8084;
+        checklist = [
+          "Open a seeded album (Prickly Sessions / Night Shift) and play a track";
+          "Scrub the audio timeline (HTTP 206 Range streaming) and open the Queue drawer";
+          "Switch between Albums, Artists, All Tracks, and Playlists tabs + test Search";
+          "Check visual polish, cover art, and dark-studio feel"
+        ]
+      };
+      {
+        slug = "bt";
+        name = "BitTorrent";
+        subtitle = "Tuna BT Web UI, Piece Map & Stack Tools";
+        url = pp_os_review_app_url req "bt" 8085;
+        checklist = [
+          "Inspect a preloaded .torrent in the queue — check Overview, Piece Map, and Files tabs";
+          "Run the SHA-1 Verifier on a seeded torrent and inspect the Activity Feed";
+          "Open BT Stack Tools: paste a magnet: URI or test the Swarm Simulator & Bencode Decoder";
+          "Evaluate the dark-studio layout, queue controls (Pause/Resume/Seed), and ergonomics"
+        ]
+      }
+    ]
+  }
+
+def pp_os_load_custom_batches _ =
+  match pp_os_store_load pp_os_review_batches_root with
+  | <"some" | _h, xs> -> xs
+  | _ -> []
+
+def pp_os_batch_to_json b =
+  let mk_app = fn a ->
+    jobj [
+      <"slug", jstr a.slug>;
+      <"name", jstr a.name>;
+      <"subtitle", jstr a.subtitle>;
+      <"url", jstr a.url>;
+      <"checklist", jarr (list_map jstr a.checklist)>
+    ]
+  in
+  jobj [
+    <"id", jstr b.id>;
+    <"title", jstr b.title>;
+    <"description", jstr b.description>;
+    <"apps", jarr (list_map mk_app b.apps)>
+  ]
+
+def pp_os_default_desktop_habitat =
+  {
+    id = "desktop-habitat";
+    title = "Desktop 2 — Habitat Apps";
+    description = "Built-in Pricklypear personal apps running natively inside Filmstrip panes.";
+    apps = [
+      { slug = "notes"; name = "Notes"; subtitle = "CAS Markdown Notes"; url = "/notes"; checklist = ["Create or edit a note and verify CAS persistence"] };
+      { slug = "pads"; name = "Pads"; subtitle = "Scratchpads"; url = "/pads"; checklist = ["Create a quick scratchpad"] };
+      { slug = "erde"; name = "Erde"; subtitle = "Native Agent Runtime"; url = "/erde"; checklist = ["Inspect thread state and provider config"] };
+      { slug = "flashcards"; name = "Flashcards"; subtitle = "Spaced Repetition"; url = "/flashcards"; checklist = ["Add a card and test review flow"] };
+      { slug = "workout"; name = "Workout"; subtitle = "Training Log"; url = "/workout"; checklist = ["Log a set and verify history"] };
+      { slug = "songs"; name = "Songs"; subtitle = "Songbook"; url = "/songs"; checklist = ["Inspect song metadata and dropdowns"] }
+    ]
+  }
+
+def pp_os_default_desktop_os =
+  {
+    id = "desktop-os";
+    title = "Desktop 3 — OS & Triage";
+    description = "Pricklypear OS console, live Tuna interpreter, packages, sealed keys, and full feedback queue.";
+    apps = [
+      { slug = "feedback"; name = "Feedback Queue"; subtitle = "All Human Notes in CAS"; url = "/feedback"; checklist = ["Review and triage submitted notes across apps"] };
+      { slug = "os"; name = "OS Console"; subtitle = "Live VM & Loaded Packages"; url = "/os"; checklist = ["Inspect loaded defs and mounted apps"] };
+      { slug = "repl"; name = "Live REPL"; subtitle = "In-VM Tuna Compiler"; url = "/repl"; checklist = ["Evaluate a Tuna expression live"] };
+      { slug = "packages"; name = "Packages"; subtitle = "Dynamic Image Inspector"; url = "/packages"; checklist = ["Browse loaded package groups"] };
+      { slug = "profile"; name = "Profile & Keys"; subtitle = "X25519 Sealed-Box Vault"; url = "/profile"; checklist = ["Check sealed-box public key and slots"] }
+    ]
+  }
+
+def pp_os_all_batches req =
+  let custom = pp_os_load_custom_batches <> in
+  let has_b1 = list_fold (fn acc b -> acc || b.id == "batch-1") false custom in
+  let base = if has_b1 then custom else pp_os_default_batch1 req :: custom in
+  list_append base [pp_os_default_desktop_habitat; pp_os_default_desktop_os]
+
+def pp_os_parse_batch_json doc =
+  let bid = bytes_trim (pp_os_str_or "id" doc "") in
+  let btitle = bytes_trim (pp_os_str_or "title" doc bid) in
+  let bdesc = bytes_trim (pp_os_str_or "description" doc "") in
+  if bid == "" then <"err" | "missing_batch_id">
+  else
+    match json_get "apps" doc with
+    | <"some" | arr_v> ->
+        (match json_as_arr arr_v with
+         | <"some" | app_docs> ->
+             let parse_app = fn ad ->
+               let cl = match json_get "checklist" ad with
+                 | <"some" | cv> ->
+                     (match json_as_arr cv with
+                      | <"some" | cxs> -> list_filter (fn s -> s != "") (list_map (fn x -> match json_as_str x with | <"some" | s> -> s | _ -> "") cxs)
+                      | _ -> [])
+                 | _ -> []
+               in
+               {
+                 slug = ascii_lower (bytes_trim (pp_os_str_or "slug" ad ""));
+                 name = bytes_trim (pp_os_str_or "name" ad (pp_os_str_or "slug" ad "App"));
+                 subtitle = bytes_trim (pp_os_str_or "subtitle" ad "");
+                 url = bytes_trim (pp_os_str_or "url" ad "/");
+                 checklist = cl
+               }
+             in
+             let apps = list_filter (fn a -> a.slug != "") (list_map parse_app app_docs) in
+             if apps == [] then <"err" | "empty_apps">
+             else <"ok" | { id = bid; title = btitle; description = bdesc; apps = apps }>
+         | _ -> <"err" | "apps_must_be_array">)
+    | _ -> <"err" | "missing_apps">
+
+def pp_os_save_batch batch =
+  let cur = pp_os_load_custom_batches <> in
+  let filtered = list_filter (fn b -> b.id != batch.id) cur in
+  match pp_os_store_save pp_os_review_batches_root (batch :: filtered) with
+  | <"ok" | h> -> <"ok" | h>
+  | <"err" | e> -> <"err" | e>
+
+-- Caddy `forward_auth` gate (`/api/auth/check`)
+def pp_os_handle_auth_check req ident =
+  if ident.id != "" then
+    let hdrs = [
+      <"Content-Type", "application/json; charset=utf-8">;
+      <"X-Pricklypear-User", ident.name>;
+      <"X-Pricklypear-Admin", if ident.is_admin then "true" else "false">
+    ] in
+    tcvm_pricklypear_resp_new 200 hdrs (json_encode (jobj [<"ok", jbool true>; <"user", jstr ident.name>]))
+  else
+    let accept_hdr = match kv_get "accept" req.headers with | <"some" | a> -> ascii_lower a | _ -> "" in
+    let want_html = bytes_contains accept_hdr "text/html" || (accept_hdr == "" && not (bytes_contains accept_hdr "json")) in
+    if want_html then tcvm_pricklypear_resp_redirect "/login"
+    else tcvm_pricklypear_resp_json 401 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "unauthorized">]))
+
+-- API: `/api/feedback` (GET list, POST create, OPTIONS CORS)
+def pp_os_handle_api_feedback_get req ident =
+  if ident.id == "" then
+    pp_os_with_cors req (tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false)
+  else
+    let app_f = pp_os_query_get req.query "app" in
+    let status_f = pp_os_query_get req.query "status" in
+    let verdict_f = pp_os_query_get req.query "verdict" in
+    let items = pp_os_fb_filter (pp_os_fb_load <>) app_f status_f verdict_f in
+    let body = json_encode (jobj [
+      <"ok", jbool true>;
+      <"count", jint (list_len items)>;
+      <"items", jarr (list_map pp_os_fb_to_json items)>
+    ]) in
+    pp_os_with_cors req (tcvm_pricklypear_resp_json 200 body)
+
+def pp_os_handle_api_feedback_post req ident =
+  if ident.id == "" then
+    pp_os_with_cors req (tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false)
+  else
+    match json_parse req.body with
+    | <"err" | _> ->
+        pp_os_with_cors req (tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])))
+    | <"ok" | doc> ->
+        let app = pp_os_str_or "app" doc "pricklypear-os" in
+        let title = pp_os_str_or "title" doc "" in
+        let notes = pp_os_str_or "notes" doc (pp_os_str_or "summary" doc (pp_os_str_or "actual" doc "")) in
+        let verdict = pp_os_str_or "verdict" doc "bug" in
+        let severity = pp_os_str_or "severity" doc "medium" in
+        let category = pp_os_str_or "category" doc "ux" in
+        let route = pp_os_str_or "route" doc "/" in
+        let url = pp_os_str_or "url" doc "" in
+        let viewport = pp_os_str_or "viewport" doc "desktop" in
+        let batch = pp_os_str_or "batch" doc "batch-1" in
+        (match pp_os_fb_create ident app title notes verdict severity category route url viewport batch with
+         | <"ok" | item> ->
+             pp_os_with_cors req (tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"item", pp_os_fb_to_json item>])))
+         | <"err" | e> ->
+             pp_os_with_cors req (tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))))
+
+def pp_os_handle_api_feedback_status req ident =
+  if ident.id == "" then
+    pp_os_with_cors req (tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false)
+  else
+    match json_parse req.body with
+    | <"err" | _> ->
+        pp_os_with_cors req (tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])))
+    | <"ok" | doc> ->
+        let fid = pp_os_str_or "id" doc "" in
+        let st = pp_os_str_or "status" doc "open" in
+        let note = pp_os_str_or "note" doc "" in
+        (match pp_os_fb_set_status fid st note with
+         | <"ok" | item> ->
+             pp_os_with_cors req (tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"item", pp_os_fb_to_json item>])))
+         | <"err" | e> ->
+             let code = if e == "not_found" then 404 else 400 in
+             pp_os_with_cors req (tcvm_pricklypear_resp_json code (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))))
+
+def pp_os_handle_api_batches_get req ident =
+  if ident.id == "" then
+    tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let batches = pp_os_all_batches req in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+      <"ok", jbool true>;
+      <"batches", jarr (list_map pp_os_batch_to_json batches)>
+    ]))
+
+def pp_os_handle_api_batches_post req ident =
+  if ident.id == "" then
+    tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> ->
+        tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        (match pp_os_parse_batch_json doc with
+         | <"err" | e> ->
+             tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+         | <"ok" | b> ->
+             (match pp_os_save_batch b with
+              | <"ok" | h> ->
+                  tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"hash", jstr h>; <"batch", pp_os_batch_to_json b>]))
+              | <"err" | e> ->
+                  tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))))
+
+-- HTML Feedback Triage Queue (`/feedback`)
+def pp_os_verdict_badge v =
+  match v with
+  | "on_track" -> "<span class=\"badge\" style=\"background:#133a24;border-color:#2ea043;color:#7ee787\">on track</span>"
+  | "needs_polish" -> "<span class=\"badge\" style=\"background:#3d2b0a;border-color:#d29922;color:#f2cc60\">needs polish</span>"
+  | "idea" -> "<span class=\"badge\" style=\"background:#122d4f;border-color:#388bfd;color:#79c0ff\">idea</span>"
+  | _ -> "<span class=\"badge\" style=\"background:#44181a;border-color:#f85149;color:#ff7b72\">bug</span>"
+
+def pp_os_render_feedback_row it =
+  let notes_html = if it.notes == "" then "<span class=\"muted\">(no notes)</span>" else "<div style=\"white-space:pre-wrap;margin-top:.25rem\">" ++ pp_os_html_esc it.notes ++ "</div>" in
+  let route_txt = if it.route == "" then "/" else it.route in
+  "<tr>"
+  ++ "<td><code>" ++ pp_os_html_esc it.id ++ "</code></td>"
+  ++ "<td><span class=\"badge\">" ++ pp_os_html_esc it.app ++ "</span></td>"
+  ++ "<td>" ++ pp_os_verdict_badge it.verdict ++ " <span class=\"badge\">" ++ pp_os_html_esc it.severity ++ "</span></td>"
+  ++ "<td><strong>" ++ pp_os_html_esc it.title ++ "</strong>" ++ notes_html
+  ++ "<div class=\"muted\" style=\"font-size:.78rem;margin-top:.25rem\">route: <code>" ++ pp_os_html_esc route_txt ++ "</code> · by " ++ pp_os_html_esc it.reporter ++ " · " ++ pp_os_html_esc it.batch ++ "</div></td>"
+  ++ "<td><span class=\"badge\">" ++ pp_os_html_esc it.status ++ "</span>"
+  ++ "<form method=\"post\" action=\"/feedback/status\" style=\"margin-top:.35rem;display:flex;gap:.3rem;flex-wrap:wrap;padding:0;border:none;background:none\">"
+  ++ "<input type=\"hidden\" name=\"id\" value=\"" ++ pp_os_html_esc it.id ++ "\">"
+  ++ "<select name=\"status\" aria-label=\"Status\" style=\"width:auto;margin:0;padding:.2rem .35rem;font-size:.78rem\">"
+  ++ "<option value=\"open\"" ++ (if it.status == "open" then " selected" else "") ++ ">open</option>"
+  ++ "<option value=\"triaged\"" ++ (if it.status == "triaged" then " selected" else "") ++ ">triaged</option>"
+  ++ "<option value=\"fixed\"" ++ (if it.status == "fixed" then " selected" else "") ++ ">fixed</option>"
+  ++ "<option value=\"verified\"" ++ (if it.status == "verified" then " selected" else "") ++ ">verified</option>"
+  ++ "<option value=\"approved\"" ++ (if it.status == "approved" then " selected" else "") ++ ">approved</option>"
+  ++ "<option value=\"wontfix\"" ++ (if it.status == "wontfix" then " selected" else "") ++ ">wontfix</option>"
+  ++ "</select><button type=\"submit\" style=\"padding:.2rem .5rem;font-size:.78rem\">Set</button></form></td>"
+  ++ "</tr>"
+
+def pp_os_render_feedback_page req ident notice_html =
+  if ident.id == "" then
+    pp_os_page_at "/feedback" "Human Feedback Queue" ident
+      "<h1>Human Feedback Queue</h1><p><a href=\"/login\">Sign in</a> to view and submit feedback across Pricklypear apps.</p>"
+  else
+    let app_f = pp_os_query_get req.query "app" in
+    let verdict_f = pp_os_query_get req.query "verdict" in
+    let status_f = pp_os_query_get req.query "status" in
+    let all_items = pp_os_fb_load <> in
+    let items = pp_os_fb_filter all_items app_f status_f verdict_f in
+    let rows_html =
+      if items == [] then "<p class=\"empty\">No feedback items match this filter yet. Open <a href=\"/\">Filmstrip</a> to review apps or add an item below.</p>"
+      else "<table><thead><tr><th>ID</th><th>App</th><th>Verdict</th><th>Details</th><th>Status</th></tr></thead><tbody>"
+        ++ bytes_join "" (list_map pp_os_render_feedback_row items)
+        ++ "</tbody></table>"
+    in
+    let mk_filt = fn href lbl active ->
+      let cls = if active then "badge" else "badge" in
+      let sty = if active then " style=\"background:#1f6feb;color:#fff;border-color:#1f6feb\"" else "" in
+      "<a class=\"" ++ cls ++ "\" href=\"" ++ href ++ "\"" ++ sty ++ ">" ++ lbl ++ "</a>"
+    in
+    let filter_bar =
+      "<div style=\"display:flex;gap:.4rem;flex-wrap:wrap;margin-bottom:1rem;align-items:center\">"
+      ++ "<span class=\"muted\">Filter:</span>"
+      ++ mk_filt "/feedback" ("All (" ++ int_to_bytes (list_len all_items) ++ ")") (app_f == "" && verdict_f == "" && status_f == "")
+      ++ mk_filt "/feedback?verdict=on_track" "On Track" (verdict_f == "on_track")
+      ++ mk_filt "/feedback?verdict=needs_polish" "Needs Polish" (verdict_f == "needs_polish")
+      ++ mk_filt "/feedback?verdict=bug" "Bugs" (verdict_f == "bug")
+      ++ mk_filt "/feedback?verdict=idea" "Ideas" (verdict_f == "idea")
+      ++ mk_filt "/feedback?status=open" "Open Only" (status_f == "open")
+      ++ "<span class=\"muted\" style=\"margin-left:.5rem\">App:</span>"
+      ++ mk_filt "/feedback?app=office" "office" (app_f == "office")
+      ++ mk_filt "/feedback?app=forge" "forge" (app_f == "forge")
+      ++ mk_filt "/feedback?app=mail" "mail" (app_f == "mail")
+      ++ mk_filt "/feedback?app=finance" "finance" (app_f == "finance")
+      ++ mk_filt "/feedback?app=music" "music" (app_f == "music")
+      ++ mk_filt "/feedback?app=bt" "bt" (app_f == "bt")
+      ++ "</div>"
+    in
+    let form_html =
+      "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Log Feedback</h2>"
+      ++ "<form method=\"post\" action=\"/feedback\" style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.6rem\">"
+      ++ "<label>App<input name=\"app\" value=\"" ++ pp_os_html_esc (if app_f == "" then "office" else app_f) ++ "\" placeholder=\"office, forge, mail...\"></label>"
+      ++ "<label>Verdict<select name=\"verdict\"><option value=\"bug\">Bug / Broken</option><option value=\"needs_polish\">Needs Polish</option><option value=\"on_track\">On the Right Track</option><option value=\"idea\">Idea</option></select></label>"
+      ++ "<label>Severity<select name=\"severity\"><option value=\"medium\">medium</option><option value=\"high\">high</option><option value=\"blocker\">blocker</option><option value=\"low\">low</option><option value=\"nit\">nit</option></select></label>"
+      ++ "<label>Route<input name=\"route\" value=\"/\" placeholder=\"/finance\"></label>"
+      ++ "<label style=\"grid-column:1/-1\">Title (optional)<input name=\"title\" placeholder=\"Short summary...\"></label>"
+      ++ "<label style=\"grid-column:1/-1\">Notes<textarea name=\"notes\" rows=\"3\" placeholder=\"What did you notice, like, or want changed?\"></textarea></label>"
+      ++ "<div><button type=\"submit\">Save to CAS</button></div>"
+      ++ "</form></div>"
+    in
+    pp_os_page_at "/feedback" "Human Feedback Queue" ident
+      ("<h1>Human Feedback Queue</h1>"
+       ++ "<p class=\"muted\">Every note from <a href=\"/\">Filmstrip Showcase</a>, the floating feedback drawer, and <code>bugctl.py</code> lands here in CAS (<code>data/feedback/items</code>).</p>"
+       ++ notice_html ++ filter_bar ++ "<div class=\"card\" style=\"margin-bottom:1rem\">" ++ rows_html ++ "</div>" ++ form_html)
+
+def pp_os_handle_feedback_form req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let app = pp_os_form_get form "app" in
+    let title = pp_os_form_get form "title" in
+    let notes = pp_os_form_get form "notes" in
+    let verdict = pp_os_form_get form "verdict" in
+    let severity = pp_os_form_get form "severity" in
+    let route = pp_os_form_get form "route" in
+    let _ = pp_os_fb_create ident app title notes verdict severity "ux" route "" "desktop" "batch-1" in
+    tcvm_pricklypear_resp_redirect "/feedback"
+
+def pp_os_handle_feedback_status_form req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let fid = pp_os_form_get form "id" in
+    let st = pp_os_form_get form "status" in
+    let _ = pp_os_fb_set_status fid st "" in
+    tcvm_pricklypear_resp_redirect "/feedback"
+
+-- Universal Floating Feedback Widget (`/static/feedback.js`)
+def pp_os_feedback_widget_js =
+  bytes_join "\n" [
+    "(function(){";
+    "  if (window.__ppFeedbackInit || window.self !== window.top) return;";
+    "  window.__ppFeedbackInit = true;";
+    "  var scriptEl = document.currentScript;";
+    "  var apiBase = (scriptEl && scriptEl.getAttribute('data-api')) || '';";
+    "  function detectApp(){";
+    "    if (scriptEl && scriptEl.getAttribute('data-app')) return scriptEl.getAttribute('data-app');";
+    "    var h = location.hostname || '';";
+    "    var parts = h.split('.');";
+    "    if (parts.length >= 3 && ['office','forge','mail','music','bt'].indexOf(parts[0]) >= 0) return parts[0];";
+    "    var p = (location.pathname || '/').split('/').filter(Boolean);";
+    "    if (p[0] === 'apps' && p[1]) return p[1];";
+    "    return p[0] || 'pricklypear-os';";
+    "  }";
+    "  var st = document.createElement('style');";
+    "  st.textContent = '#pp-fb-btn{position:fixed;right:18px;bottom:18px;z-index:99990;background:#1f6feb;color:#fff;border:1px solid #388bfd;border-radius:999px;padding:8px 14px;font:600 13px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.45)}#pp-fb-btn:hover{background:#388bfd}#pp-fb-box{position:fixed;right:18px;bottom:64px;width:360px;max-width:calc(100vw - 24px);z-index:99991;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:10px;padding:12px;box-shadow:0 12px 32px rgba(0,0,0,.6);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;display:none}#pp-fb-box.open{display:block}#pp-fb-box h3{margin:0 0 8px;font-size:14px;display:flex;justify-content:space-between;align-items:center}#pp-fb-box .vrow{display:flex;gap:4px;flex-wrap:wrap;margin:6px 0}#pp-fb-box .vbtn{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:4px 8px;font:12px inherit;cursor:pointer}#pp-fb-box .vbtn.sel{background:#1f6feb;border-color:#58a6ff;color:#fff}#pp-fb-box textarea,#pp-fb-box input,#pp-fb-box select{width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 8px;font:12px inherit;margin:4px 0}#pp-fb-box .factions{display:flex;justify-content:space-between;align-items:center;margin-top:6px}#pp-fb-msg{font-size:12px;color:#7ee787;margin-top:4px}';";
+    "  document.head.appendChild(st);";
+    "  var btn = document.createElement('button');";
+    "  btn.id = 'pp-fb-btn'; btn.type = 'button'; btn.textContent = 'Feedback (Ctrl+Shift+F)';";
+    "  var box = document.createElement('div');";
+    "  box.id = 'pp-fb-box';";
+    "  box.innerHTML = '<h3><span>Feedback · <code id=\"pp-fb-app\"></code></span><button type=\"button\" id=\"pp-fb-x\" style=\"background:none;border:none;color:#8b949e;cursor:pointer;font-size:16px\">×</button></h3>' +";
+    "    '<div class=\"vrow\">' +";
+    "    '<button type=\"button\" class=\"vbtn\" data-v=\"on_track\">On track</button>' +";
+    "    '<button type=\"button\" class=\"vbtn sel\" data-v=\"needs_polish\">Needs polish</button>' +";
+    "    '<button type=\"button\" class=\"vbtn\" data-v=\"bug\">Bug</button>' +";
+    "    '<button type=\"button\" class=\"vbtn\" data-v=\"idea\">Idea</button>' +";
+    "    '</div>' +";
+    "    '<input id=\"pp-fb-title\" placeholder=\"Short title (optional)\">' +";
+    "    '<textarea id=\"pp-fb-notes\" rows=\"4\" placeholder=\"What did you notice, like, or want changed? (Ctrl+Enter to send)\"></textarea>' +";
+    "    '<div class=\"factions\"><select id=\"pp-fb-sev\" style=\"width:auto\"><option value=\"medium\">medium</option><option value=\"high\">high</option><option value=\"blocker\">blocker</option><option value=\"low\">low</option><option value=\"nit\">nit</option></select><button type=\"button\" id=\"pp-fb-send\" style=\"background:#238636;color:#fff;border:none;border-radius:6px;padding:6px 12px;font:600 12px inherit;cursor:pointer\">Send Feedback</button></div><div id=\"pp-fb-msg\"></div>';";
+    "  document.body.appendChild(btn); document.body.appendChild(box);";
+    "  var verdict = 'needs_polish';";
+    "  function toggle(force){";
+    "    var open = (typeof force === 'boolean') ? force : !box.classList.contains('open');";
+    "    box.classList.toggle('open', open);";
+    "    if (open) { document.getElementById('pp-fb-app').textContent = detectApp(); document.getElementById('pp-fb-notes').focus(); }";
+    "  }";
+    "  btn.onclick = function(){ toggle(); };";
+    "  document.getElementById('pp-fb-x').onclick = function(){ toggle(false); };";
+    "  box.querySelectorAll('.vbtn').forEach(function(b){ b.onclick = function(){ verdict = b.getAttribute('data-v'); box.querySelectorAll('.vbtn').forEach(function(x){ x.classList.toggle('sel', x===b); }); }; });";
+    "  async function submit(){";
+    "    var notesEl = document.getElementById('pp-fb-notes');";
+    "    var titleEl = document.getElementById('pp-fb-title');";
+    "    var sevEl = document.getElementById('pp-fb-sev');";
+    "    var msgEl = document.getElementById('pp-fb-msg');";
+    "    msgEl.style.color = '#8b949e'; msgEl.textContent = 'Saving to CAS...';";
+    "    try {";
+    "      var r = await fetch(apiBase + '/api/feedback', {";
+    "        method: 'POST', credentials: 'include', headers: {'Content-Type':'application/json'},";
+    "        body: JSON.stringify({app: detectApp(), verdict: verdict, severity: sevEl.value, title: titleEl.value, notes: notesEl.value, route: location.pathname + location.search, url: location.href, viewport: window.innerWidth + 'x' + window.innerHeight})";
+    "      });";
+    "      var d = await r.json();";
+    "      if (d && d.ok) { msgEl.style.color = '#7ee787'; msgEl.textContent = 'Saved ' + d.item.id + '!'; notesEl.value = ''; titleEl.value = ''; }";
+    "      else { msgEl.style.color = '#ff7b72'; msgEl.textContent = 'Error: ' + ((d && d.error) || r.status); }";
+    "    } catch (e) { msgEl.style.color = '#ff7b72'; msgEl.textContent = 'Network error: ' + e; }";
+    "  }";
+    "  document.getElementById('pp-fb-send').onclick = submit;";
+    "  document.getElementById('pp-fb-notes').addEventListener('keydown', function(e){ if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submit(); } });";
+    "  document.addEventListener('keydown', function(e){ if (e.ctrlKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); toggle(); } });";
+    "})();"
+  ]
+
+-- Interactive Filmstrip Showcase Controller (`/static/filmstrip.js`)
+def pp_os_filmstrip_showcase_js =
+  bytes_join "\n" [
+    "(function(){";
+    "  var dataEl = document.getElementById('fs-showcase-data');";
+    "  if (!dataEl) return;";
+    "  var state = JSON.parse(dataEl.textContent || '{}');";
+    "  var batches = state.batches || [];";
+    "  var items = state.feedback || [];";
+    "  var curBatch = batches[0] || {id:'batch-1', title:'Showcase', apps:[]};";
+    "  var activeIdx = 0;";
+    "  var splitMode = false;";
+    "  var secondIdx = 1;";
+    "  var panelOpen = true;";
+    "  var mounted = {};";
+    "  var verdict = 'needs_polish';";
+    "  var tabsEl = document.getElementById('fs-app-tabs');";
+    "  var stageEl = document.getElementById('fs-stage');";
+    "  var panelEl = document.getElementById('fs-review-panel');";
+    "  var habDrawer = document.getElementById('fs-habitat-drawer');";
+    "  function curApp(){ return curBatch.apps[activeIdx] || curBatch.apps[0]; }";
+    "  function verdictDot(slug){";
+    "    var mine = items.filter(function(x){ return x.app === slug; });";
+    "    if (!mine.length) return {sym:'○', cls:'dot-none', tip:'Not reviewed yet'};";
+    "    var latest = mine[0].verdict;";
+    "    if (latest === 'on_track') return {sym:'✓', cls:'dot-ok', tip:'On the right track'};";
+    "    if (latest === 'bug') return {sym:'●', cls:'dot-bug', tip:'Bug logged'};";
+    "    if (latest === 'idea') return {sym:'★', cls:'dot-idea', tip:'Idea logged'};";
+    "    return {sym:'!', cls:'dot-warn', tip:'Needs polish'};";
+    "  }";
+    "  function patchSameOriginFrame(fr, app){";
+    "    try {";
+    "      var doc = fr.contentDocument;";
+    "      if (!doc) return;";
+    "      var osBar = doc.querySelector('.pp-os-bar');";
+    "      if (osBar) osBar.style.display = 'none';";
+    "      doc.querySelectorAll('a[href=\"/\"]').forEach(function(a){ a.setAttribute('href', app.url); });";
+    "      var urlEl = fr.parentElement && fr.parentElement.querySelector('.fs-pane-url');";
+    "      if (urlEl && fr.contentWindow) urlEl.textContent = fr.contentWindow.location.pathname + fr.contentWindow.location.search;";
+    "    } catch (e) {}";
+    "  }";
+    "  function ensureFrame(app){";
+    "    if (mounted[app.slug]) return mounted[app.slug];";
+    "    var pane = document.createElement('div');";
+    "    pane.className = 'fs-pane';";
+    "    pane.setAttribute('data-app', app.slug);";
+    "    var bar = document.createElement('div');";
+    "    bar.className = 'fs-pane-bar';";
+    "    bar.innerHTML = '<span class=\"fs-pane-title\">' + esc(app.name) + ' <span class=\"muted\">' + esc(app.subtitle || '') + '</span></span>' +";
+    "      '<span class=\"fs-pane-acts\"><code class=\"fs-pane-url\">' + esc(app.url) + '</code>' +";
+    "      '<button type=\"button\" class=\"pp-btn-ghost fs-home\">Home</button>' +";
+    "      '<button type=\"button\" class=\"pp-btn-ghost fs-reload\">Reload</button>' +";
+    "      '<a class=\"pp-btn-ghost\" target=\"_blank\" rel=\"noopener\" href=\"' + esc(app.url) + '\">Open Tab ↗</a></span>';";
+    "    var fr = document.createElement('iframe');";
+    "    fr.className = 'fs-frame';";
+    "    fr.src = app.url;";
+    "    fr.title = app.name;";
+    "    fr.addEventListener('load', function(){ patchSameOriginFrame(fr, app); });";
+    "    bar.querySelector('.fs-home').onclick = function(){ fr.src = app.url; };";
+    "    bar.querySelector('.fs-reload').onclick = function(){ try { fr.contentWindow.location.reload(); } catch (_) { fr.src = app.url; } };";
+    "    pane.appendChild(bar); pane.appendChild(fr); stageEl.appendChild(pane);";
+    "    mounted[app.slug] = pane;";
+    "    return pane;";
+    "  }";
+    "  function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;'); }";
+    "  function renderTabs(){";
+    "    tabsEl.innerHTML = '';";
+    "    curBatch.apps.forEach(function(app, idx){";
+    "      var b = document.createElement('button');";
+    "      b.type = 'button';";
+    "      var isAct = idx === activeIdx;";
+    "      var isSec = splitMode && idx === secondIdx && idx !== activeIdx;";
+    "      b.className = 'fs-tab' + (isAct ? ' is-active' : '') + (isSec ? ' is-second' : '');";
+    "      var d = verdictDot(app.slug);";
+    "      var cnt = items.filter(function(x){ return x.app === app.slug; }).length;";
+    "      b.innerHTML = '<span class=\"fs-num\">' + (idx+1) + '</span><span>' + esc(app.name) + '</span><span class=\"fs-dot ' + d.cls + '\" title=\"' + d.tip + '\">' + d.sym + '</span>' + (cnt ? '<span class=\"fs-cnt\">' + cnt + '</span>' : '');";
+    "      b.onclick = function(e){";
+    "        if (splitMode && e.shiftKey && idx !== activeIdx) { secondIdx = idx; renderAll(); return; }";
+    "        if (splitMode && idx !== activeIdx) { secondIdx = activeIdx; }";
+    "        activeIdx = idx; renderAll();";
+    "      };";
+    "      tabsEl.appendChild(b);";
+    "    });";
+    "  }";
+    "  function renderStage(){";
+    "    var app1 = curApp(); if (!app1) return;";
+    "    ensureFrame(app1);";
+    "    var app2 = (splitMode && curBatch.apps.length > 1) ? curBatch.apps[secondIdx % curBatch.apps.length] : null;";
+    "    if (app2 && app2.slug === app1.slug) app2 = curBatch.apps[(activeIdx + 1) % curBatch.apps.length];";
+    "    if (app2) ensureFrame(app2);";
+    "    stageEl.classList.toggle('is-split', !!app2);";
+    "    Object.keys(mounted).forEach(function(slug){";
+    "      var p = mounted[slug];";
+    "      var show = slug === app1.slug || (app2 && slug === app2.slug);";
+    "      p.style.display = show ? 'flex' : 'none';";
+    "      p.classList.toggle('is-focused', slug === app1.slug);";
+    "    });";
+    "  }";
+    "  function checkKey(slug, i){ return 'pp_chk_' + curBatch.id + '_' + slug + '_' + i; }";
+    "  function renderPanel(){";
+    "    panelEl.style.display = panelOpen ? 'flex' : 'none';";
+    "    var app = curApp(); if (!app) return;";
+    "    document.getElementById('fs-rv-title').textContent = (activeIdx+1) + '. ' + app.name;";
+    "    document.getElementById('fs-rv-sub').textContent = app.subtitle || '';";
+    "    var clEl = document.getElementById('fs-rv-checklist');";
+    "    clEl.innerHTML = '';";
+    "    (app.checklist || []).forEach(function(step, i){";
+    "      var li = document.createElement('label');";
+    "      li.className = 'fs-chk';";
+    "      var cb = document.createElement('input');";
+    "      cb.type = 'checkbox';";
+    "      cb.checked = localStorage.getItem(checkKey(app.slug, i)) === '1';";
+    "      cb.onchange = function(){ localStorage.setItem(checkKey(app.slug, i), cb.checked ? '1' : '0'); };";
+    "      var sp = document.createElement('span'); sp.textContent = step;";
+    "      li.appendChild(cb); li.appendChild(sp); clEl.appendChild(li);";
+    "    });";
+    "    var listEl = document.getElementById('fs-rv-notes-list');";
+    "    var mine = items.filter(function(x){ return x.app === app.slug; });";
+    "    if (!mine.length) { listEl.innerHTML = '<p class=\"muted\" style=\"margin:4px 0;font-size:12px\">No notes for ' + esc(app.name) + ' yet.</p>'; }";
+    "    else {";
+    "      listEl.innerHTML = mine.map(function(it){";
+    "        return '<div class=\"fs-note-card\"><div class=\"fs-note-top\"><code>' + esc(it.id) + '</code> <span class=\"fs-vtag v-' + esc(it.verdict) + '\">' + esc(it.verdict.replace('_',' ')) + '</span> <span class=\"muted\">' + esc(it.severity) + '</span></div>' +";
+    "          '<div class=\"fs-note-title\">' + esc(it.title) + '</div>' +";
+    "          (it.notes && it.notes !== it.title ? '<div class=\"fs-note-body\">' + esc(it.notes) + '</div>' : '') + '</div>';";
+    "      }).join('');";
+    "    }";
+    "  }";
+    "  var deskTabsEl = document.getElementById('fs-desktop-tabs');";
+    "  function renderDesktops(){";
+    "    deskTabsEl.innerHTML = '';";
+    "    batches.forEach(function(b, i){";
+    "      var btn = document.createElement('button');";
+    "      btn.type = 'button';";
+    "      btn.className = 'fs-desk-pill' + (b.id === curBatch.id ? ' is-active' : '');";
+    "      btn.textContent = b.title.replace(/^Batch 1 — /, '1: ').replace(/^Desktop \\d+ — /, (i+1) + ': ');";
+    "      btn.onclick = function(){ curBatch = batches[i]; activeIdx = 0; secondIdx = 1; renderAll(); };";
+    "      deskTabsEl.appendChild(btn);";
+    "    });";
+    "  }";
+    "  function renderAll(){ renderDesktops(); renderTabs(); renderStage(); renderPanel(); }";
+    "  document.getElementById('fs-toggle-split').onclick = function(){ splitMode = !splitMode; this.classList.toggle('is-active', splitMode); renderAll(); };";
+    "  document.getElementById('fs-toggle-panel').onclick = function(){ panelOpen = !panelOpen; this.classList.toggle('is-active', panelOpen); renderPanel(); };";
+    "  document.getElementById('fs-toggle-habitat').onclick = function(){ habDrawer.classList.toggle('open'); this.classList.toggle('is-active', habDrawer.classList.contains('open')); };";
+    "  document.querySelectorAll('.fs-vbtn').forEach(function(b){";
+    "    b.onclick = function(){ verdict = b.getAttribute('data-v'); document.querySelectorAll('.fs-vbtn').forEach(function(x){ x.classList.toggle('sel', x===b); }); };";
+    "  });";
+    "  function activeRoute(app){";
+    "    try { var p = mounted[app.slug]; var fr = p && p.querySelector('iframe'); if (fr && fr.contentWindow) return fr.contentWindow.location.pathname + fr.contentWindow.location.search; } catch (_) {}";
+    "    return app.url;";
+    "  }";
+    "  async function submitFeedback(overrideVerdict){";
+    "    var app = curApp(); if (!app) return;";
+    "    var v = overrideVerdict || verdict;";
+    "    var notesEl = document.getElementById('fs-fb-notes');";
+    "    var titleEl = document.getElementById('fs-fb-title');";
+    "    var sevEl = document.getElementById('fs-fb-sev');";
+    "    var statusEl = document.getElementById('fs-fb-status');";
+    "    var liveRoute = activeRoute(app);";
+    "    statusEl.style.color = '#8b949e'; statusEl.textContent = 'Saving to CAS...';";
+    "    try {";
+    "      var r = await fetch('/api/feedback', {";
+    "        method: 'POST', credentials: 'include', headers: {'Content-Type':'application/json'},";
+    "        body: JSON.stringify({app: app.slug, verdict: v, severity: sevEl.value, title: titleEl.value, notes: notesEl.value, route: liveRoute, url: location.origin + liveRoute, viewport: window.innerWidth + 'x' + window.innerHeight, batch: curBatch.id})";
+    "      });";
+    "      var d = await r.json();";
+    "      if (d && d.ok) {";
+    "        items.unshift(d.item);";
+    "        notesEl.value = ''; titleEl.value = '';";
+    "        statusEl.style.color = '#7ee787'; statusEl.textContent = 'Saved ' + d.item.id + ' (' + v.replace('_',' ') + ')';";
+    "        renderTabs(); renderPanel();";
+    "      } else { statusEl.style.color = '#ff7b72'; statusEl.textContent = 'Error: ' + ((d && d.error) || r.status); }";
+    "    } catch (e) { statusEl.style.color = '#ff7b72'; statusEl.textContent = 'Network error: ' + e; }";
+    "  }";
+    "  document.getElementById('fs-fb-send').onclick = function(){ submitFeedback(); };";
+    "  document.getElementById('fs-quick-ok').onclick = function(){ submitFeedback('on_track'); };";
+    "  document.getElementById('fs-fb-notes').addEventListener('keydown', function(e){ if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submitFeedback(); } });";
+    "  document.addEventListener('keydown', function(e){";
+    "    if (e.altKey && e.key >= '1' && e.key <= '9') {";
+    "      var idx = parseInt(e.key, 10) - 1;";
+    "      if (idx < curBatch.apps.length) { e.preventDefault(); activeIdx = idx; renderAll(); }";
+    "    } else if (e.altKey && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); panelOpen = !panelOpen; renderPanel(); }";
+    "  });";
+    "  renderAll();";
+    "})();"
+  ]
+
+def pp_os_filmstrip_showcase_css =
+  "<style>"
+  ++ "body{padding:.75rem 1rem 0;height:100vh;display:flex;flex-direction:column;overflow:hidden}"
+  ++ ".pp-os-bar{margin-bottom:.65rem;padding-bottom:.55rem;flex:0 0 auto}"
+  ++ ".fs-deck-bar{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:.45rem .65rem;margin-bottom:.65rem;flex:0 0 auto}"
+  ++ "#fs-desktop-tabs{display:flex;gap:.3rem;align-items:center;padding-right:.55rem;border-right:1px solid #30363d}"
+  ++ ".fs-desk-pill{background:#0d1117;color:#8b949e;border:1px solid #30363d;border-radius:999px;padding:.24rem .6rem;font-size:.76rem;font-weight:600;cursor:pointer}"
+  ++ ".fs-desk-pill:hover{color:#e6edf3;border-color:#58a6ff}"
+  ++ ".fs-desk-pill.is-active{background:#238636;border-color:#2ea043;color:#fff}"
+  ++ "#fs-app-tabs{display:flex;gap:.35rem;flex-wrap:wrap;align-items:center}"
+  ++ ".fs-tab{display:inline-flex;align-items:center;gap:.4rem;background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:.35rem .65rem;font-size:.84rem;font-weight:600;cursor:pointer}"
+  ++ ".fs-tab:hover{background:#30363d;color:#fff}"
+  ++ ".fs-tab.is-active{background:#1f6feb;border-color:#58a6ff;color:#fff}"
+  ++ ".fs-tab.is-second{border-color:#7ee787;box-shadow:inset 0 0 0 1px #7ee787}"
+  ++ ".fs-num{opacity:.7;font-size:.75rem}"
+  ++ ".fs-dot{font-size:.8rem}.dot-ok{color:#7ee787}.dot-warn{color:#f2cc60}.dot-bug{color:#ff7b72}.dot-idea{color:#79c0ff}.dot-none{color:#8b949e}"
+  ++ ".fs-cnt{background:rgba(0,0,0,.35);border-radius:999px;padding:0 .38rem;font-size:.72rem}"
+  ++ ".fs-deck-right{margin-left:auto;display:flex;gap:.4rem;align-items:center;flex-wrap:wrap}"
+  ++ ".fs-deck-right button.is-active{background:#1f6feb;color:#fff;border-color:#58a6ff}"
+  ++ "#fs-habitat-drawer{display:none;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:.55rem .75rem;margin-bottom:.65rem;flex:0 0 auto;flex-wrap:wrap;gap:.45rem;align-items:center;font-size:.84rem}"
+  ++ "#fs-habitat-drawer.open{display:flex}"
+  ++ ".fs-workspace{flex:1 1 auto;min-height:0;display:flex;gap:.65rem;padding-bottom:.65rem}"
+  ++ "#fs-stage{flex:1 1 auto;min-width:0;display:flex;gap:.65rem;min-height:0}"
+  ++ ".fs-pane{flex:1 1 0;min-width:0;display:flex;flex-direction:column;background:#161b22;border:1px solid #30363d;border-radius:8px;overflow:hidden}"
+  ++ ".fs-pane.is-focused{border-color:#388bfd}"
+  ++ ".fs-pane-bar{display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.35rem .65rem;background:#0d1117;border-bottom:1px solid #30363d;font-size:.82rem;flex:0 0 auto}"
+  ++ ".fs-pane-acts{display:flex;gap:.4rem;align-items:center}"
+  ++ ".fs-pane-url{font-size:.75rem;color:#8b949e;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+  ++ ".fs-frame{flex:1 1 auto;width:100%;height:100%;border:0;background:#0d1117}"
+  ++ "#fs-review-panel{width:360px;flex:0 0 360px;display:flex;flex-direction:column;background:#161b22;border:1px solid #30363d;border-radius:8px;padding:.75rem;overflow-y:auto;gap:.6rem}"
+  ++ ".fs-rv-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem}"
+  ++ ".fs-rv-head h1{font-size:1.1rem;margin:0}"
+  ++ ".fs-chk-box{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:.55rem .65rem}"
+  ++ ".fs-chk-box h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.04em;color:#8b949e;margin:0 0 .4rem}"
+  ++ ".fs-chk{display:flex;gap:.45rem;align-items:flex-start;margin:.3rem 0;font-size:.82rem;color:#c9d1d9;cursor:pointer}"
+  ++ ".fs-chk input{margin-top:.2rem;flex:0 0 auto}"
+  ++ ".fs-vrow{display:grid;grid-template-columns:1fr 1fr;gap:.35rem}"
+  ++ ".fs-vbtn{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:.38rem .5rem;font-size:.8rem;cursor:pointer;font-weight:600}"
+  ++ ".fs-vbtn.sel{background:#1f6feb;border-color:#58a6ff;color:#fff}"
+  ++ ".fs-fb-box{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:.6rem;display:flex;flex-direction:column;gap:.4rem}"
+  ++ ".fs-fb-box input,.fs-fb-box textarea,.fs-fb-box select{margin:0;font-size:.82rem}"
+  ++ ".fs-fb-acts{display:flex;gap:.4rem;align-items:center;justify-content:space-between}"
+  ++ ".fs-note-card{background:#0d1117;border:1px solid #21262d;border-radius:6px;padding:.45rem .55rem;margin-bottom:.4rem;font-size:.8rem}"
+  ++ ".fs-note-top{display:flex;gap:.35rem;align-items:center;margin-bottom:.2rem}"
+  ++ ".fs-vtag{padding:.05rem .4rem;border-radius:999px;font-size:.72rem;font-weight:600}"
+  ++ ".v-on_track{background:#133a24;color:#7ee787}.v-needs_polish{background:#3d2b0a;color:#f2cc60}.v-bug{background:#44181a;color:#ff7b72}.v-idea{background:#122d4f;color:#79c0ff}"
+  ++ ".fs-note-title{font-weight:600;color:#f0f6fc}.fs-note-body{color:#c9d1d9;white-space:pre-wrap;margin-top:.2rem}"
+  ++ "@media (max-width:960px){body{height:auto;overflow:auto}.fs-workspace{flex-direction:column}#fs-stage{min-height:65vh}#fs-review-panel{width:100%;flex:0 0 auto}}"
+  ++ "</style>"
+
+def pp_os_render_filmstrip_showcase req ident =
+  let batches = pp_os_all_batches req in
+  let feedback = pp_os_fb_load <> in
+  let payload = json_encode (jobj [
+    <"batches", jarr (list_map pp_os_batch_to_json batches)>;
+    <"feedback", jarr (list_map pp_os_fb_to_json feedback)>
+  ]) in
+  let safe_payload = bytes_replace "</" "<\\/" payload in
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+  ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+  ++ "<link rel=\"icon\" href=\"/favicon.ico\" type=\"image/svg+xml\">"
+  ++ "<title>Filmstrip Showcase — Pricklypear OS</title>"
+  ++ pp_os_style ++ pp_os_filmstrip_showcase_css ++ "</head><body>"
+  ++ pp_os_header ident "/"
+  ++ "<div class=\"fs-deck-bar\" role=\"toolbar\" aria-label=\"Filmstrip Virtual Desktops\">"
+  ++ "<div id=\"fs-desktop-tabs\" role=\"tablist\" aria-label=\"Virtual Desktops\"></div>"
+  ++ "<div id=\"fs-app-tabs\" role=\"tablist\"></div>"
+  ++ "<div class=\"fs-deck-right\">"
+  ++ "<button type=\"button\" id=\"fs-toggle-split\" class=\"pp-btn-ghost\" title=\"View 2 apps side-by-side (Shift+click a tab to pick second pane)\">Split 2-Up</button>"
+  ++ "<button type=\"button\" id=\"fs-toggle-habitat\" class=\"pp-btn-ghost\">Habitat Apps</button>"
+  ++ "<button type=\"button\" id=\"fs-toggle-panel\" class=\"pp-btn-ghost is-active\" title=\"Toggle Review &amp; Feedback pane (Alt+P)\">Feedback Pane</button>"
+  ++ "</div></div>"
+  ++ "<div id=\"fs-habitat-drawer\">"
+  ++ "<strong style=\"color:#7ee787\">Habitat:</strong>"
+  ++ "<a class=\"badge\" href=\"/notes\">Notes</a>"
+  ++ "<a class=\"badge\" href=\"/pads\">Pads</a>"
+  ++ "<a class=\"badge\" href=\"/flashcards\">Flashcards</a>"
+  ++ "<a class=\"badge\" href=\"/workout\">Workout</a>"
+  ++ "<a class=\"badge\" href=\"/dabar\">Dabar</a>"
+  ++ "<a class=\"badge\" href=\"/songs\">Songs</a>"
+  ++ "<a class=\"badge\" href=\"/structed\">Structed</a>"
+  ++ "<a class=\"badge\" href=\"/finance\">Finance</a>"
+  ++ "<a class=\"badge\" href=\"/orch\">Orch</a>"
+  ++ "<a class=\"badge\" href=\"/erde\">Erde</a>"
+  ++ "<a class=\"badge\" href=\"/filmstrip\">Classic Filmstrip</a>"
+  ++ "</div>"
+  ++ "<div class=\"fs-workspace\">"
+  ++ "<div id=\"fs-stage\"></div>"
+  ++ "<aside id=\"fs-review-panel\" aria-label=\"Guided Review and Feedback\">"
+  ++ "<div class=\"fs-rv-head\"><div><h1 id=\"fs-rv-title\">Showcase</h1><div id=\"fs-rv-sub\" class=\"muted\" style=\"font-size:.8rem\"></div></div>"
+  ++ "<button type=\"button\" id=\"fs-quick-ok\" style=\"padding:.32rem .6rem;font-size:.78rem\" title=\"Mark this app on the right track\">✓ On Track</button></div>"
+  ++ "<div class=\"fs-chk-box\"><h2>Things to Try (Alt+1..6 switches tabs)</h2><div id=\"fs-rv-checklist\"></div></div>"
+  ++ "<div class=\"fs-fb-box\">"
+  ++ "<div class=\"fs-vrow\">"
+  ++ "<button type=\"button\" class=\"fs-vbtn\" data-v=\"on_track\">✓ On track</button>"
+  ++ "<button type=\"button\" class=\"fs-vbtn sel\" data-v=\"needs_polish\">! Needs polish</button>"
+  ++ "<button type=\"button\" class=\"fs-vbtn\" data-v=\"bug\">● Bug / Broken</button>"
+  ++ "<button type=\"button\" class=\"fs-vbtn\" data-v=\"idea\">★ Idea</button>"
+  ++ "</div>"
+  ++ "<input id=\"fs-fb-title\" aria-label=\"Feedback title\" placeholder=\"Short title (optional)\">"
+  ++ "<textarea id=\"fs-fb-notes\" aria-label=\"Feedback notes\" rows=\"4\" placeholder=\"Type what you noticed, liked, or want changed (Ctrl+Enter to save)...\"></textarea>"
+  ++ "<div class=\"fs-fb-acts\">"
+  ++ "<select id=\"fs-fb-sev\" aria-label=\"Severity\" style=\"width:auto\"><option value=\"medium\">medium</option><option value=\"high\">high</option><option value=\"blocker\">blocker</option><option value=\"low\">low</option><option value=\"nit\">nit</option></select>"
+  ++ "<button type=\"button\" id=\"fs-fb-send\">Save Feedback</button>"
+  ++ "</div>"
+  ++ "<div id=\"fs-fb-status\" style=\"font-size:.78rem\"></div>"
+  ++ "</div>"
+  ++ "<div><div style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:.35rem\"><strong style=\"font-size:.82rem\">Notes on this app</strong><a href=\"/feedback\" style=\"font-size:.78rem\">All Feedback →</a></div>"
+  ++ "<div id=\"fs-rv-notes-list\"></div></div>"
+  ++ "</aside></div>"
+  ++ "<script id=\"fs-showcase-data\" type=\"application/json\">" ++ safe_payload ++ "</script>"
+  ++ "<script src=\"/static/filmstrip.js\" defer></script>"
+  ++ "</body></html>"
+
+-- ============================================================================
+-- 7. Unified JSON-RPC 2.0 Agent API (`/rpc`)
+-- ============================================================================
+
+def pp_os_rpc_ok id_val res =
+  jobj [<"jsonrpc", jstr "2.0">; <"id", id_val>; <"result", res>]
+
+def pp_os_rpc_err id_val code msg =
+  jobj [<"jsonrpc", jstr "2.0">; <"id", id_val>; <"error", jobj [<"code", jint code>; <"message", jstr msg>]>]
+
+def pp_os_rpc_image_call id_val params ident =
+  if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+  else
+    let def_name = pp_os_str_or "def" params "" in
+    let arg_raw = match jget_str "arg" params with | <"some" | s> -> s | _ -> "" in
+    let arg_mode = pp_os_str_or "arg_mode" params "raw" in
+    let fuel = match jget_int "fuel" params with | <"some" | n> -> n | _ -> pp_os_default_fuel in
+    match pp_os_invoke_image_def ident def_name arg_raw arg_mode fuel with
+    | <"ok" | val, trace> ->
+        pp_os_rpc_ok id_val (jobj [
+          <"def", jstr def_name>;
+          <"value", jstr (pp_os_display_val val)>;
+          <"json", pp_os_val_to_json 6 val>;
+          <"effects", jarr (list_map jstr trace)>
+        ])
+    | <"err" | reason, _trace> -> pp_os_rpc_err id_val (-32000) reason
+
+def pp_os_rpc_tuna_eval id_val params ident =
+  if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+  else
+    let src = pp_os_str_or "expr" params (pp_os_str_or "src" params "") in
+    let branch = pp_os_str_or "branch" params (ident.name ++ "/personal") in
+    let fuel = match jget_int "fuel" params with | <"some" | n> -> n | _ -> pp_os_default_fuel in
+    let persist = match jget_bool "persist" params with | <"some" | b> -> b | _ -> true in
+    match pp_os_eval_live ident branch src fuel persist with
+    | <"ok" | val, rendered, cas_hash, val_hash, syntax_mode, trace> ->
+        pp_os_rpc_ok id_val (jobj [
+          <"value", jstr rendered>;
+          <"json", pp_os_val_to_json 6 val>;
+          <"syntax", jstr syntax_mode>;
+          <"cas_hash", jstr cas_hash>;
+          <"val_hash", jstr val_hash>;
+          <"effects", jarr (list_map jstr trace)>
+        ])
+    | <"err" | reason, _trace> -> pp_os_rpc_err id_val (-32000) reason
+    | <"err" | reason> -> pp_os_rpc_err id_val (-32000) reason
+
+def pp_os_rpc_tuna_compile id_val params ident =
+  if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+  else
+    let src = pp_os_str_or "src" params "" in
+    match pp_os_compile_program ident src with
+    | <"ok" | idx_h, saved> ->
+        let mk = fn kv -> match kv with | <d, h> -> jobj [<"def", jstr d>; <"hash", jstr h>; <"url", jstr ("/live/" ++ ident.name ++ "/" ++ d)>] | _ -> jobj [] in
+        pp_os_rpc_ok id_val (jobj [<"index_hash", jstr idx_h>; <"defs", jarr (list_map mk saved)>])
+    | <"err" | reason> -> pp_os_rpc_err id_val (-32000) reason
+
+def pp_os_rpc_branch_put id_val params ident =
+  if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+  else
+    let bref = pp_os_parse_ref (pp_os_str_or "branch" params (ident.name ++ "/personal")) (<"ref" | ident.name, "personal">) in
+    let prev = pp_os_str_or "prev" params "" in
+    let entry = { kind = pp_os_str_or "kind" params "def"; key = pp_os_str_or "key" params ""; value = pp_os_str_or "value" params "" } in
+    match tcvm_pricklypear_branch_put_override ident bref prev entry with
+    | <"ok" | h> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"hash", jstr h>])
+    | <"err" | tag> -> pp_os_rpc_err id_val (-32000) tag
+
+def pp_os_rpc_branch_lookup id_val params ident =
+  if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+  else
+    let bref = pp_os_parse_ref (pp_os_str_or "branch" params (ident.name ++ "/personal")) (<"ref" | ident.name, "personal">) in
+    let kind = pp_os_str_or "kind" params "def" in
+    let key = pp_os_str_or "key" params "" in
+    match tcvm_pricklypear_branch_lookup ident bref kind key with
+    | <"some" | <v, origin>> -> pp_os_rpc_ok id_val (jobj [<"found", jbool true>; <"value", jstr v>; <"origin", jstr origin>])
+    | <"none" |> -> pp_os_rpc_ok id_val (jobj [<"found", jbool false>])
+    | <"err" | tag> -> pp_os_rpc_err id_val (-32000) tag
+
+def pp_os_rpc_dispatch id_val method params ident =
+  match method with
+  | "health" ->
+      let defs = prim("image.defs", <>) in
+      pp_os_rpc_ok id_val (jobj [
+        <"ok", jbool true>;
+        <"runtime", jstr "pricklypear-os">;
+        <"version", jstr pp_os_version>;
+        <"loaded_defs", jint (list_len defs)>;
+        <"system_main", jstr (pp_os_store_root_hex "system/main")>
+      ])
+  | "image.defs" ->
+      let defs = sort_bytes (dedup (prim("image.defs", <>))) in
+      pp_os_rpc_ok id_val (jobj [<"count", jint (list_len defs)>; <"defs", jarr (list_map jstr defs)>])
+  | "image.packages" ->
+      let groups = pp_os_group_defs (prim("image.defs", <>)) in
+      let mk = fn g -> match g with | <p, xs> -> jobj [<"package", jstr p>; <"count", jint (list_len xs)>] | _ -> jobj [] in
+      pp_os_rpc_ok id_val (jobj [<"packages", jarr (list_map mk groups)>])
+  | "image.call" -> pp_os_rpc_image_call id_val params ident
+  | "tuna.eval" | "eval" -> pp_os_rpc_tuna_eval id_val params ident
+  | "tuna.compile" -> pp_os_rpc_tuna_compile id_val params ident
+  | "live.list" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else
+        let owner = pp_os_str_or "user" params ident.name in
+        let entries = pp_os_live_list owner in
+        let mk = fn kv -> match kv with | <d, h> -> jobj [<"def", jstr d>; <"hash", jstr h>; <"url", jstr ("/live/" ++ owner ++ "/" ++ d)>] | _ -> jobj [] in
+        pp_os_rpc_ok id_val (jobj [<"user", jstr owner>; <"defs", jarr (list_map mk entries)>])
+  | "erde.thread" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
+  | "erde.post" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else
+        let prompt = bytes_trim (pp_os_str_or "prompt" params "") in
+        if bytes_len prompt == 0 then pp_os_rpc_err id_val (-32602) "empty prompt"
+        else
+          let _ = erde_thread_post_user (pp_os_erde_ns ident) ident.name prompt in
+          pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
+  | "erde.clear" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else
+        let _ = erde_thread_clear (pp_os_erde_ns ident) ident.name in
+        pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
+  | "branch.put" -> pp_os_rpc_branch_put id_val params ident
+  | "branch.lookup" -> pp_os_rpc_branch_lookup id_val params ident
+  | "bugs.submit" | "feedback.submit" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else
+        let app = pp_os_str_or "app" params "pricklypear-os" in
+        let title = pp_os_str_or "title" params "" in
+        let notes = pp_os_str_or "notes" params (pp_os_str_or "summary" params (pp_os_str_or "actual" params "")) in
+        let verdict = pp_os_str_or "verdict" params "bug" in
+        let severity = pp_os_str_or "severity" params "medium" in
+        let category = pp_os_str_or "category" params "functional" in
+        let route = pp_os_str_or "route" params "/" in
+        let url = pp_os_str_or "url" params "" in
+        let viewport = pp_os_str_or "viewport" params "desktop" in
+        let batch = pp_os_str_or "batch" params "batch-1" in
+        (match pp_os_fb_create ident app title notes verdict severity category route url viewport batch with
+         | <"ok" | item> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"item", pp_os_fb_to_json item>])
+         | <"err" | e> -> pp_os_rpc_err id_val (-32000) e)
+  | "bugs.list" | "feedback.list" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else
+        let app_f = pp_os_str_or "app" params "" in
+        let status_f = pp_os_str_or "status" params "" in
+        let verdict_f = pp_os_str_or "verdict" params "" in
+        let items = pp_os_fb_filter (pp_os_fb_load <>) app_f status_f verdict_f in
+        pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"count", jint (list_len items)>; <"items", jarr (list_map pp_os_fb_to_json items)>])
+  | "bugs.status" | "feedback.status" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else
+        let fid = pp_os_str_or "id" params "" in
+        let st = pp_os_str_or "status" params "open" in
+        let note = pp_os_str_or "note" params "" in
+        (match pp_os_fb_set_status fid st note with
+         | <"ok" | item> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"item", pp_os_fb_to_json item>])
+         | <"err" | e> -> pp_os_rpc_err id_val (-32000) e)
+  | "review.save_batch" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else
+        (match pp_os_parse_batch_json params with
+         | <"err" | e> -> pp_os_rpc_err id_val (-32602) e
+         | <"ok" | b> ->
+             (match pp_os_save_batch b with
+              | <"ok" | h> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"hash", jstr h>; <"batch", pp_os_batch_to_json b>])
+              | <"err" | e> -> pp_os_rpc_err id_val (-32000) e))
+  | _ -> pp_os_rpc_err id_val (-32601) ("Method not found: " ++ method)
+
+def pp_os_handle_rpc req ident =
+  if not (tcvm_pricklypear_valid_utf8 req.body) then
+    tcvm_pricklypear_error_to_http "tcvm_pricklypear_invalid_utf8" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> ->
+        tcvm_pricklypear_resp_json 200 (json_encode (pp_os_rpc_err jnull (-32700) "Parse error"))
+    | <"ok" | doc> ->
+        let id_val = match json_get "id" doc with | <"some" | v> -> v | _ -> jnull in
+        (match jget_str "method" doc with
+         | <"none" |> ->
+             tcvm_pricklypear_resp_json 200 (json_encode (pp_os_rpc_err id_val (-32600) "Invalid Request"))
+         | <"some" | m> ->
+             let params = match json_get "params" doc with
+               | <"some" | p> -> p
+               | _ -> jobj []
+             in
+             tcvm_pricklypear_resp_json 200 (json_encode (pp_os_rpc_dispatch id_val m params ident)))
+
+-- ============================================================================
+-- 8. Top-Level HTTP Router & Linear TCP Connection Handler (`tcvm serve`)
+-- ============================================================================
+
+def pp_os_dispatch_native_habitat req ident meta_csrf =
+  if ident.id == "" then
+    tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false req.htmx.is_hx
+  else if req.method == "POST" && not (pp_os_csrf_ok req meta_csrf) then
+    tcvm_pricklypear_error_to_http "tcvm_pricklypear_csrf_invalid" false req.htmx.is_hx
+  else
+    let bref = <"ref" | ident.name, "personal"> in
+    let eff = if req.method == "HEAD" then "GET" else req.method in
+    match tcvm_pricklypear_route_build_table bref with
+    | <"ok" | table> ->
+        (match tcvm_pricklypear_route_match table eff req.path with
+         | <"ok" | <entry, params>> ->
+             let req_native = pp_os_req_strip_cookie req in
+             let resp0 = tcvm_pricklypear_route_render req_native ident entry params in
+             let resp1 = pp_os_relax_sameorigin_frame_hdrs resp0 in
+             let body1 = pp_os_inject_csrf meta_csrf resp1.body in
+             if bytes_contains body1 "</head>" && bytes_contains body1 "<body>" then
+               { status = resp1.status; headers = resp1.headers; body = pp_os_decorate_html ident req.path body1 }
+             else { status = resp1.status; headers = resp1.headers; body = body1 }
+         | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false req.htmx.is_hx)
+    | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_internal" false req.htmx.is_hx
+
+def pp_os_dispatch_req req raw_req =
+  let <ident, meta_csrf> = pp_os_auth_ident_full req in
+  let meth = req.method in
+  let path = req.path in
+  cond
+  | path == "/favicon.ico" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_new 200 [<"Content-Type", "image/svg+xml">; <"Cache-Control", "public, max-age=86400">] pp_os_favicon_svg
+  | path == "/static/feedback.js" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_with_cors req (tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_feedback_widget_js)
+  | path == "/static/filmstrip.js" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_filmstrip_showcase_js
+  | path == "/api/auth/check" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_auth_check req ident
+  | (path == "/api/feedback" || path == "/api/feedback/status") && meth == "OPTIONS" ->
+      pp_os_with_cors req (tcvm_pricklypear_resp_new 204 [] "")
+  | path == "/api/feedback" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_feedback_get req ident
+  | path == "/api/feedback" && meth == "POST" ->
+      pp_os_handle_api_feedback_post req ident
+  | path == "/api/feedback/status" && meth == "POST" ->
+      pp_os_handle_api_feedback_status req ident
+  | path == "/api/review/batches" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_batches_get req ident
+  | path == "/api/review/batches" && meth == "POST" ->
+      pp_os_handle_api_batches_post req ident
+  | path == "/feedback" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_html 200 (pp_os_render_feedback_page req ident "")
+  | path == "/feedback" && meth == "POST" ->
+      pp_os_handle_feedback_form req ident
+  | path == "/feedback/status" && meth == "POST" ->
+      pp_os_handle_feedback_status_form req ident
+  | path == "/review" && (meth == "GET" || meth == "HEAD") ->
+      if ident.id == "" then tcvm_pricklypear_resp_redirect "/login"
+      else tcvm_pricklypear_resp_html 200 (pp_os_render_filmstrip_showcase req ident)
+  | path == "/" && (meth == "GET" || meth == "HEAD") && ident.id != "" && not req.htmx.is_hx ->
+      tcvm_pricklypear_resp_html 200 (pp_os_render_filmstrip_showcase req ident)
+  | path == "/.well-known/agent.json" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_json 200 (pp_os_agent_manifest <>)
+  | path == "/os" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_html 200 (pp_os_render_dashboard ident "")
+  | path == "/packages" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_html 200 (pp_os_render_packages_page ident "")
+  | path == "/api/packages" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_packages <>
+  | path == "/packages/run" && meth == "POST" ->
+      pp_os_handle_packages_run req ident
+  | path == "/repl" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_html 200
+        (pp_os_render_repl_page ident "" "let rec fact n = if n <= 1 then 1 else n * fact (n - 1) in fact 10")
+  | path == "/api/eval" && meth == "POST" ->
+      pp_os_handle_api_eval req ident
+  | path == "/api/repl" && meth == "POST" ->
+      pp_os_handle_api_repl req ident
+  | path == "/api/compile" && meth == "POST" ->
+      pp_os_handle_api_compile req ident
+  | path == "/api/call" && meth == "POST" ->
+      pp_os_handle_api_call req ident
+  | path == "/profile" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_html 200 (pp_os_render_profile_page ident "")
+  | path == "/profile/keys" && meth == "POST" ->
+      pp_os_handle_profile_put req ident false
+  | path == "/profile/keys/delete" && meth == "POST" ->
+      pp_os_handle_profile_delete req ident false
+  | path == "/profile/keys/use" && meth == "POST" ->
+      pp_os_handle_profile_use req ident
+  | path == "/api/profile/keys" && (meth == "GET" || meth == "HEAD") ->
+      if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+      else tcvm_pricklypear_resp_json 200 (json_encode (pp_os_vault_list_json ident))
+  | path == "/api/profile/keys" && meth == "POST" ->
+      pp_os_handle_profile_put req ident true
+  | path == "/api/profile/keys/delete" && meth == "POST" ->
+      pp_os_handle_profile_delete req ident true
+  | bytes_starts_with "/api/sync/" path && (bytes_contains (pp_os_query_get req.query "roots") "vault/" || bytes_contains (pp_os_query_get req.query "root") "vault/") ->
+      tcvm_pricklypear_resp_json 403 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "vault_sync_forbidden">]))
+  | path == "/erde" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_html 200 (pp_os_render_erde_page ident "")
+  | path == "/erde/post" && meth == "POST" ->
+      pp_os_handle_erde_post req ident false
+  | path == "/erde/clear" && meth == "POST" ->
+      pp_os_handle_erde_clear req ident false
+  | path == "/erde/config" && meth == "POST" ->
+      pp_os_handle_erde_config req ident false
+  | path == "/api/erde/thread" && (meth == "GET" || meth == "HEAD") ->
+      if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+      else tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+  | path == "/api/erde/post" && meth == "POST" ->
+      pp_os_handle_erde_post req ident true
+  | path == "/api/erde/clear" && meth == "POST" ->
+      pp_os_handle_erde_clear req ident true
+  | path == "/api/erde/config" && meth == "POST" ->
+      pp_os_handle_erde_config req ident true
+  | path == "/rpc" && meth == "POST" ->
+      pp_os_handle_rpc req ident
+  | bytes_starts_with "/live/" path ->
+      pp_os_handle_live_route req ident
+  | bytes_starts_with "/apps/" path ->
+      pp_os_handle_dynamic_app req ident
+  | pp_os_is_native_habitat_path path ->
+      pp_os_dispatch_native_habitat req ident meta_csrf
+  | _ ->
+      (match pp_os_run_trusted_with_clock tcvm_pricklypear_handle_request raw_req with
+       | <"ok" | resp> ->
+           let resp1 = pp_os_relax_sameorigin_frame_hdrs resp in
+           if bytes_contains resp1.body "</head>" && bytes_contains resp1.body "<body>" then
+             { status = resp1.status; headers = resp1.headers; body = pp_os_decorate_html ident path resp1.body }
+           else resp1
+       | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_internal" false false)
+
+export def pp_os_handle_raw raw_req =
+  match tcvm_pricklypear_parse_http_request raw_req with
+  | <"err" | tag> -> tcvm_pricklypear_error_to_http tag false false
+  | <"ok" | req> ->
+      let resp0 = pp_os_dispatch_req req raw_req in
+      let host = pp_os_req_host req in
+      let eff_dom = pp_os_effective_domain host in
+      let resp1 =
+        if eff_dom != "" && pp_os_matches_domain eff_dom host then
+          pp_os_scope_domain_cookies ("." ++ eff_dom) resp0
+        else resp0
+      in
+      if pp_os_is_https req then pp_os_upgrade_secure_cookies resp1 else resp1
+
+-- Linear O(N) TCP HTTP/1.1 reader (zero QUAD-CONCAT)
+def pp_os_header_clen head =
+  let lines = bytes_split "\r\n" head in
+  let rec scan xs =
+    match xs with
+    | [] -> 0
+    | ln :: rest ->
+        (match bytes_split_once ":" ln with
+         | <"some" | k, v> ->
+             if ascii_lower (bytes_trim k) == "content-length" then
+               (match bytes_to_int (bytes_trim v) with | <"some" | n> when n > 0 -> n | _ -> 0)
+             else scan rest
+         | _ -> scan rest)
+  in
+  scan lines
+
+def rec pp_os_read_body fd want have acc rounds =
+  if have >= want || rounds <= 0 then bytes_join "" (list_rev acc)
+  else
+    let c = prim("tcp.read", fd, 65536) in
+    let n = bytes_len c in
+    if n == 0 then bytes_join "" (list_rev acc)
+    else pp_os_read_body fd want (have + n) (c :: acc) (rounds - 1)
+
+def rec pp_os_read_hdr fd tail3 acc rounds =
+  if rounds <= 0 then bytes_join "" (list_rev acc)
+  else
+    let c = prim("tcp.read", fd, 65536) in
+    let n = bytes_len c in
+    if n == 0 then bytes_join "" (list_rev acc)
+    else
+      let probe = tail3 ++ c in
+      let acc2 = c :: acc in
+      let sep = bytes_find probe "\r\n\r\n" in
+      if sep >= 0 then
+        let full = bytes_join "" (list_rev acc2) in
+        let fsep = bytes_find full "\r\n\r\n" in
+        let clen = if fsep >= 0 then pp_os_header_clen (bytes_slice full 0 fsep) else 0 in
+        let have = if fsep >= 0 then bytes_len full - (fsep + 4) else 0 in
+        if have >= clen then full
+        else pp_os_read_body fd clen have [full] 256
+      else
+        let next_tail = if n >= 3 then bytes_slice c (n - 3) 3 else bytes_slice probe (bytes_len probe - 3) 3 in
+        pp_os_read_hdr fd next_tail acc2 (rounds - 1)
+
+def pp_os_read_http fd =
+  let c0 = prim("tcp.read", fd, 65536) in
+  let n0 = bytes_len c0 in
+  if n0 == 0 then ""
+  else
+    let sep = bytes_find c0 "\r\n\r\n" in
+    if sep >= 0 then
+      let clen = pp_os_header_clen (bytes_slice c0 0 sep) in
+      let have = n0 - (sep + 4) in
+      if have >= clen then c0
+      else pp_os_read_body fd clen have [c0] 256
+    else
+      let tail3 = if n0 >= 3 then bytes_slice c0 (n0 - 3) 3 else c0 in
+      pp_os_read_hdr fd tail3 [c0] 32
+
+def pp_os_write_all fd out =
+  let total = bytes_len out in
+  let rec go off =
+    if off >= total then <>
+    else
+      let rem = total - off in
+      let n = if rem < 65536 then rem else 65536 in
+      let _ = prim("tcp.write", fd, bytes_slice out off n) in
+      go (off + n)
+  in
+  go 0
+
+def pp_os_serve_fd fd =
+  let raw = pp_os_read_http fd in
+  let _ =
+    if raw == "" then <>
+    else
+      let resp = pp_os_handle_raw raw in
+      pp_os_write_all fd (tcvm_pricklypear_resp_to_http resp)
+  in
+  let _c = prim("tcp.close", fd) in
+  <"ok" | "served">
+
+-- Native `tcvm serve` connection entrypoints (public & data authority)
+export def handle_conn cid = pp_os_serve_fd cid
+export def handle_data_conn cid = pp_os_serve_fd cid
+
+-- ============================================================================
+-- 9. Admin Bootstrap Helper (`tcvm call <store> --authority data pp_os_boot_admin ...`)
+-- ============================================================================
+
+def pp_os_ensure_branch owner name kind parent =
+  let root = "branch/" ++ owner ++ "/" ++ name in
+  match prim("store.get_root", root) with
+  | <true, h> -> <"ok" | h>
+  | _ ->
+      let m = { owner = owner; name = name; kind = kind; parent = parent; seq = 0;
+                defs = []; routes = []; templates = []; base_hash = "" } in
+      let h = prim("store.put", m) in
+      if prim("store.cas_root", root, <>, h) then <"ok" | h>
+      else <"ok" | pp_os_store_root_hex root>
+
+def pp_os_seed_admin user pass tok =
+  if user == "" then <"ok" | "skipped">
+  else if user != "root" && user != "admin" && not (tcvm_pricklypear_username_valid user) then <"err" | "bad_username">
+  else if pass != "" && bytes_len pass < 8 then <"err" | "password_too_short">
+  else
+    let prev = prim("store.get_root", "os/identities") in
+    let existing = match prev with
+      | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+      | _ -> []
+    in
+    let rec has_u xs =
+      match xs with
+      | [] -> false
+      | hd :: tl -> if hd.name == user then true else has_u tl
+    in
+    if has_u existing then <"ok" | "exists">
+    else
+      let salt = bytes_slice (bytes_sha256 (prim("host.random_bytes", 16))) 0 32 in
+      let pw_hash = bytes_sha256 (salt ++ ":" ++ pass) in
+      let tok_hash = if tok == "" then "" else bytes_sha256 tok in
+      let new_id = { id = user; name = user; is_admin = true; salt = salt;
+                     pw_hash = pw_hash; token_hash = tok_hash } in
+      let h = prim("store.put", list_rev (new_id :: list_rev existing)) in
+      if prim("store.cas_root", "os/identities", prev, h) then
+        let _p = pp_os_ensure_branch user "personal" "empty_child" (<"ref" | "system", "main">) in
+        <"ok" | "seeded">
+      else <"err" | "cas_conflict">
+
+export def pp_os_boot_admin json_arg =
+  match json_parse json_arg with
+  | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
+  | <"ok" | doc> ->
+      let user = pp_os_str_or "user" doc "admin" in
+      let pass = pp_os_str_or "password" doc "" in
+      let tok = pp_os_str_or "token" doc "" in
+      let _br = pp_os_ensure_branch "system" "main" "root" (<"none" |>) in
+      (match pp_os_seed_admin user pass tok with
+       | <"ok" | st> ->
+           json_encode (jobj [
+             <"ok", jbool true>;
+             <"admin", jstr user>;
+             <"status", jstr st>;
+             <"system_main", jstr (pp_os_store_root_hex "branch/system/main")>
+           ])
+       | <"err" | tag> ->
+           json_encode (jobj [<"ok", jbool false>; <"error", jstr tag>]))
+
+export def pp_os_set_domain dom_str =
+  let clean = pp_os_bare_host (ascii_lower (bytes_trim dom_str)) in
+  match pp_os_store_save pp_os_domain_config_root clean with
+  | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"domain", jstr clean>; <"hash", jstr h>])
+  | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_os_vault_set_pubkey pub_hex =
+  let clean = ascii_lower (bytes_trim pub_hex) in
+  if bytes_len clean != 64 then
+    json_encode (jobj [<"ok", jbool false>; <"error", jstr "pubkey_must_be_64_hex">])
+  else
+    match tcvm_crypto_aead_hex_decode clean with
+    | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_hex">])
+    | <"ok" | raw32> ->
+        if tcvm_crypto_aead_is_low_order_u raw32 then
+          json_encode (jobj [<"ok", jbool false>; <"error", jstr "low_order_pubkey">])
+        else
+          (match pp_os_store_save pp_os_vault_pubkey_root clean with
+           | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"pubkey", jstr clean>; <"hash", jstr h>])
+           | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+
+export def pp_os_vault_get_sealed spec_str =
+  match bytes_split_once ":" (bytes_trim spec_str) with
+  | <"some" | user, slot> ->
+      let clean_slot = ascii_lower (bytes_trim slot) in
+      (match pp_os_store_load (pp_os_vault_slot_root user clean_slot) with
+       | <"some" | _h, <"sealed_key" | ver, sl, prov, masked, fp, host_pub, eph_pub, nonce, ct>> ->
+           json_encode (jobj [
+             <"ok", jbool true>;
+             <"version", jstr ver>;
+             <"user", jstr user>;
+             <"slot", jstr sl>;
+             <"provider", jstr prov>;
+             <"masked", jstr masked>;
+             <"fingerprint", jstr fp>;
+             <"aad", jstr (pp_os_vault_aad user sl)>;
+             <"host_pub_hex", jstr host_pub>;
+             <"eph_pub_hex", jstr eph_pub>;
+             <"nonce_hex", jstr nonce>;
+             <"ct_hex", jstr ct>
+           ])
+       | _ -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "not_found">]))
+  | _ -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "expected_user_colon_slot">])
+
+export def pp_os_vault_list_users _ =
+  let ids = match prim("store.get_root", "os/identities") with
+    | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+    | _ -> []
+  in
+  let mk = fn id_rec ->
+    let u = id_rec.name in
+    let ns = "erde/u/" ++ u in
+    let pend = erde_thread_list_pending ns in
+    let key_env = match erde_thread_get_llm_cfg ns with
+      | <"llm_cfg" | _, _, _, ke, _> -> ke
+      | _ -> ""
+    in
+    jobj [
+      <"user", jstr u>;
+      <"pending_count", jint (list_len pend)>;
+      <"key_env", jstr key_env>
+    ]
+  in
+  json_encode (jobj [<"ok", jbool true>; <"users", jarr (list_map mk ids)>])
+
+-- ============================================================================
+-- 10. Pure Specs
+-- ============================================================================
+
+spec pp_os_vault_slot_valid
+  "Validates key slot names, masks secrets, and seals/opens X25519+ChaCha20-Poly1305 envelopes with AAD binding."
+  status implemented
+  caps []
+  accept "accepts clean slots and rejects path traversal or uppercase" =
+    pp_os_vault_slot_valid "openai"
+    && pp_os_vault_slot_valid "my-key_1"
+    && not (pp_os_vault_slot_valid "")
+    && not (pp_os_vault_slot_valid "../bad")
+  accept "masks secrets without leaking middle bytes" =
+    pp_os_vault_mask_secret "sk-ant-1234567890abcd" == "sk-a••••abcd"
+    && pp_os_vault_mask_secret "short" == "••••••••"
+  accept "ChaCha20-Poly1305 KDF envelope decrypts with matching user AAD and rejects wrong user AAD" =
+    let shared_hex = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742" in
+    let nonce_hex  = "070000004041424344454647" in
+    match <tcvm_crypto_aead_hex_decode shared_hex, tcvm_crypto_aead_hex_decode nonce_hex> with
+    | << "ok" | shared>, <"ok" | nonce>> ->
+        let aad_alice = pp_os_vault_aad "alice" "openai" in
+        let aad_bob   = pp_os_vault_aad "bob" "openai" in
+        (match tcvm_crypto_aead_hex_decode (bytes_sha256 ("pp-sealed-key:v1:" ++ shared)) with
+         | <"ok" | key32> ->
+             (match tcvm_crypto_aead_aead_encrypt key32 nonce aad_alice "sk-secret-value-42" with
+              | <"ok" | ct> ->
+                  tcvm_crypto_aead_aead_decrypt ct key32 nonce aad_alice == <"ok" | "sk-secret-value-42">
+                  && (match tcvm_crypto_aead_aead_decrypt ct key32 nonce aad_bob with | <"err" | _> -> true | _ -> false)
+              | _ -> false)
+         | _ -> false)
+    | _ -> false
+
+spec pp_os_pkg_prefix
+  "Groups exported image definition names cleanly by package prefix."
+  status implemented
+  caps []
+  accept "groups tcvm_pp_notes defs" =
+    pp_os_pkg_prefix "tcvm_pp_notes_doc_get" == "tcvm_pp_notes"
+  accept "groups tcvm_lang_forth defs" =
+    pp_os_pkg_prefix "tcvm_lang_forth_run_output" == "tcvm_lang_forth"
+  accept "groups pp_app_ dynamic web apps" =
+    pp_os_pkg_prefix "pp_app_inspector" == "pp_app_inspector"
+  accept "discovers dynamic web app names" =
+    pp_os_find_apps ["pp_app_inspector"; "tcvm_utf8_length"; "pp_app_calc"] == ["calc"; "inspector"]
+  accept "merges non-consecutive defs into single package buckets" =
+    let groups = pp_os_group_defs ["abstract_foo"; "bytes_len"; "compile_bar"; "list_map"] in
+    list_len groups == 2
+
+spec pp_os_fmt_val
+  "Safely formats arbitrary Tuna values (ints, bytes, lists, rose trees, leaves) without trapping."
+  status implemented
+  caps []
+  accept "formats int and bytes safely" =
+    pp_os_display_val 42 == "42" && pp_os_display_val "hello" == "hello"
+  accept "formats rose tree and list safely" =
+    pp_os_fmt_val 4 (<"ok" | 1, "two">) == "<\"ok\" | 1, \"two\">"
+    && pp_os_fmt_val 4 [1; 2; 3] == "[1; 2; 3]"
+  accept "upgrades Set-Cookie with Secure when behind HTTPS proxy" =
+    let r = tcvm_pricklypear_resp_header "Set-Cookie" "pp_sid=abc; Path=/; HttpOnly" (tcvm_pricklypear_resp_text 200 "ok") in
+    let r2 = pp_os_upgrade_secure_cookies r in
+    match kv_get "Set-Cookie" r2.headers with
+    | <"some" | v> -> bytes_contains v "; Secure"
+    | _ -> false
+  accept "scopes Set-Cookie Domain=.pricklypear.rocks for subdomains and normalizes feedback verdicts" =
+    let r = tcvm_pricklypear_resp_header "Set-Cookie" "pp_sid=abc; Path=/; HttpOnly" (tcvm_pricklypear_resp_text 200 "ok") in
+    let r2 = pp_os_scope_domain_cookies ".pricklypear.rocks" r in
+    let ok_dom = match kv_get "Set-Cookie" r2.headers with | <"some" | v> -> bytes_contains v "; Domain=.pricklypear.rocks" | _ -> false in
+    ok_dom
+    && pp_os_is_pricklypear_domain "pricklypear.rocks"
+    && pp_os_is_pricklypear_domain "office.pricklypear.rocks:443"
+    && pp_os_matches_domain "example.com" "office.example.com:443"
+    && not (pp_os_matches_domain "example.com" "127.0.0.1")
+    && pp_os_origin_host "https://office.example.com:8443/path" == "office.example.com"
+    && not (pp_os_is_pricklypear_domain "127.0.0.1")
+    && pp_os_norm_verdict "approve" == "on_track"
+    && pp_os_norm_verdict "needs_polish" == "needs_polish"
+    && pp_os_pad4 7 == "0007"

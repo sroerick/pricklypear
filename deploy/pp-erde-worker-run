@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""pp-erde-worker-run: Capability-separated Erde worker & X25519 sealed-box unsealer.
+
+Runs under dedicated Linux user `pricklypear-worker`, the SOLE owner of:
+  - /etc/pricklypear/vault.key (mode 0600, X25519 32-byte private key hex)
+  - /etc/pricklypear/llm.env   (mode 0600, optional host fallback API keys)
+
+The public web server (`pricklypear-os.service`, user `pricklypear`) holds ONLY
+the X25519 public key in CAS and can never decrypt any user's profile key.
+
+For each user with a pending Erde CAS thread:
+  - If `llm_cfg.key_env` is `USER:<slot>`, fetches ONLY the sealed ciphertext
+    envelope from CAS, unseals it in memory using `vault.key` (verifying
+    `AAD = "pp-key:v1:<user>:<slot>"`), and passes it strictly via child env
+    `TCVM_VAULT_USER_KEY=<secret>` into `tcvm call --authority worker`.
+  - Otherwise loads host fallback keys from `llm.env` as `TCVM_VAULT_*`.
+  - Inside `tcvm`, Law-2 `$VAULT` isolation ensures Tuna code and LLM prompts
+    never see the plaintext secret and `_scrub_vault` scrubs HTTP responses.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+
+TCVM = os.environ.get("PP_TCVM_BIN", "/usr/local/bin/tcvm")
+STORE = os.environ.get("PP_STORE_DIR", "/var/lib/pricklypear/store")
+VAULT_KEY_PATH = os.environ.get("PP_VAULT_KEY", "/etc/pricklypear/vault.key")
+LLM_ENV_PATH = os.environ.get("PP_LLM_ENV", "/etc/pricklypear/llm.env")
+
+
+def load_host_vault_env(path: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k.startswith("TCVM_VAULT_") and v:
+            out[k] = v
+    if not os.path.isfile(path):
+        return out
+    with open(path, "r", encoding="utf-8") as fp:
+        for raw in fp:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if not k or not v:
+                continue
+            if not k.startswith("TCVM_VAULT_"):
+                k = "TCVM_VAULT_" + k
+            out[k] = v
+    return out
+
+
+def unseal_envelope(priv_hex: str, env_doc: dict, expected_user: str, expected_slot: str) -> str:
+    priv = X25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex.strip()))
+    host_pub = priv.public_key().public_bytes_raw()
+    if env_doc.get("host_pub_hex", "").lower() != host_pub.hex():
+        raise ValueError("sealed envelope host_pub mismatch")
+    expected_aad = f"pp-key:v1:{expected_user}:{expected_slot}".encode("utf-8")
+    if env_doc.get("aad", "").encode("utf-8") != expected_aad:
+        raise ValueError("sealed envelope AAD mismatch")
+    eph_pub = bytes.fromhex(env_doc["eph_pub_hex"])
+    nonce = bytes.fromhex(env_doc["nonce_hex"])
+    ct = bytes.fromhex(env_doc["ct_hex"])
+    shared = priv.exchange(X25519PublicKey.from_public_bytes(eph_pub))
+    aead_key = hashlib.sha256(b"pp-sealed-key:v1:" + shared + eph_pub + host_pub).digest()
+    pt = ChaCha20Poly1305(aead_key).decrypt(nonce, ct, expected_aad)
+    return pt.decode("utf-8")
+
+
+def tcvm_call(authority: str, def_name: str, arg: str, extra_env: dict[str, str] | None = None) -> str:
+    env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
+    if extra_env:
+        env.update(extra_env)
+    res = subprocess.run(
+        [TCVM, "call", STORE, "--authority", authority, def_name, arg],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=120,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"tcvm call {def_name} failed ({res.returncode}): {res.stderr.strip()}")
+    return res.stdout.strip()
+
+
+def drain_user(user: str, key_env: str) -> str:
+    vault_env: dict[str, str] = {}
+    if key_env.startswith("USER:"):
+        slot = key_env[5:].strip().lower()
+        if not os.path.isfile(VAULT_KEY_PATH):
+            return f"err:{user}:missing_vault_key"
+        raw = tcvm_call("data", "pp_os_vault_get_sealed", f"{user}:{slot}")
+        doc = json.loads(raw)
+        if not doc.get("ok"):
+            return f"err:{user}:sealed_key_{doc.get('error', 'missing')}"
+        with open(VAULT_KEY_PATH, "r", encoding="utf-8") as fp:
+            priv_hex = fp.read().strip()
+        secret = unseal_envelope(priv_hex, doc, user, slot)
+        vault_env["TCVM_VAULT_USER_KEY"] = secret
+    else:
+        vault_env.update(load_host_vault_env(LLM_ENV_PATH))
+
+    try:
+        return tcvm_call("worker", "pp_os_erde_worker_tick", user, extra_env=vault_env)
+    finally:
+        vault_env.clear()
+
+
+def cmd_init_vault(key_path: str, pub_path: str) -> int:
+    if not os.path.isfile(key_path):
+        priv = X25519PrivateKey.generate()
+        priv_hex = priv.private_bytes_raw().hex()
+        pub_hex = priv.public_key().public_bytes_raw().hex()
+        os.makedirs(os.path.dirname(key_path) or ".", exist_ok=True)
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(priv_hex + "\n")
+        with open(pub_path, "w", encoding="utf-8") as fp:
+            fp.write(pub_hex + "\n")
+        os.chmod(pub_path, 0o644)
+    else:
+        with open(key_path, "r", encoding="utf-8") as fp:
+            priv_hex = fp.read().strip()
+        priv = X25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+        pub_hex = priv.public_key().public_bytes_raw().hex()
+        with open(pub_path, "w", encoding="utf-8") as fp:
+            fp.write(pub_hex + "\n")
+        os.chmod(pub_path, 0o644)
+
+    out = tcvm_call("data", "pp_os_vault_set_pubkey", pub_hex)
+    print(out)
+    return 0
+
+
+def cmd_unseal_test(user: str, slot: str) -> int:
+    raw = tcvm_call("data", "pp_os_vault_get_sealed", f"{user}:{slot}")
+    doc = json.loads(raw)
+    if not doc.get("ok"):
+        print(raw)
+        return 1
+    with open(VAULT_KEY_PATH, "r", encoding="utf-8") as fp:
+        priv_hex = fp.read().strip()
+    pt = unseal_envelope(priv_hex, doc, user, slot)
+    print(pt)
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--init-vault":
+        key_p = sys.argv[2] if len(sys.argv) >= 3 else VAULT_KEY_PATH
+        pub_p = sys.argv[3] if len(sys.argv) >= 4 else key_p.replace(".key", ".pub")
+        return cmd_init_vault(key_p, pub_p)
+    if len(sys.argv) >= 4 and sys.argv[1] == "--unseal-test":
+        return cmd_unseal_test(sys.argv[2], sys.argv[3])
+
+    raw = tcvm_call("data", "pp_os_vault_list_users", "")
+    doc = json.loads(raw)
+    users = doc.get("users", [])
+    ran = []
+    for u in users:
+        if int(u.get("pending_count", 0)) > 0:
+            res = drain_user(u["user"], u.get("key_env", ""))
+            ran.append(f"{u['user']}:{res}")
+    if ran:
+        print(" ".join(ran))
+    else:
+        print("idle")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,158 @@
+name: CI & Container Release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag containing pricklypear-os-release.tar.gz (e.g. v0.7.0)"
+        required: true
+        type: string
+
+env:
+  REGISTRY: ghcr.io
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check shell script syntax
+        run: |
+          bash -n scripts/pricklypear-os
+          bash -n scripts/build-release.sh
+          bash -n deploy/pp-os-ctl
+          bash -n deploy/provision-linux.sh
+          bash -n docker/entrypoint-web.sh
+          bash -n docker/entrypoint-worker.sh
+          bash -n docker/entrypoint-showcase.sh
+          bash -n docker/pp-docker-ctl
+
+      - name: Check Python script syntax
+        run: |
+          python3 -m py_compile deploy/pp-erde-worker-run deploy/seed-showcase.py scripts/test_pricklypear_os.py
+
+      - name: Validate compose.yml (default, tls, and showcase profiles)
+        run: |
+          cp .env.example .env
+          docker compose config --quiet
+          docker compose --profile tls config --quiet
+          docker compose --profile showcase config --quiet
+
+  publish-containers:
+    needs: validate
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and download release tarball
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          TAG="${{ github.event.release.tag_name || inputs.release_tag }}"
+          echo "owner=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          mkdir -p dist
+          gh release download "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern "pricklypear-os-release.tar.gz" \
+            --dir dist
+          ls -lh dist/pricklypear-os-release.tar.gz
+
+      - name: Build web, worker, and showcase container targets
+        run: |
+          docker build --platform linux/amd64 --target web -t pricklypear-web:test .
+          docker build --platform linux/amd64 --target worker -t pricklypear-worker:test .
+          docker build --platform linux/amd64 --target showcase -t pricklypear-showcase:test .
+
+      - name: Smoke test containerized web + isolated worker + showcase
+        run: |
+          docker network create pp-test-net
+          docker volume create pp-test-data
+          docker volume create pp-test-vault
+          docker volume create pp-test-suite
+
+          docker run -d --name pp-web --network pp-test-net \
+            -p 127.0.0.1:18080:18080 \
+            -e PP_ADMIN_USER=admin -e PP_ADMIN_PASS=smoke-pass-1234 -e PP_ADMIN_TOKEN=ci-tok-123 \
+            -v pp-test-data:/data \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            pricklypear-web:test
+
+          for i in $(seq 1 40); do
+            curl -fsS http://127.0.0.1:18080/api/health && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18080/.well-known/agent.json | grep -q "minimal-filmstrip-erde"
+
+          docker run -d --name pp-worker --network pp-test-net \
+            -v pp-test-data:/data \
+            -v pp-test-vault:/secrets \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            pricklypear-worker:test
+
+          for i in $(seq 1 20); do
+            docker logs pp-worker 2>&1 | grep -q "Erde worker running" && break
+            sleep 0.5
+          done
+          docker logs pp-worker 2>&1 | grep -q "Erde worker running"
+
+          # Verify cross-container X25519 seal (web) -> unseal (worker)
+          secret="sk-ci-sealed-secret-9999"
+          curl -fsS -H "Authorization: Bearer ci-tok-123" -H "Content-Type: application/json" \
+            -d "{\"slot\":\"openai\",\"provider\":\"openai\",\"api_key\":\"${secret}\"}" \
+            http://127.0.0.1:18080/api/profile/keys | grep -q "USER:openai"
+          unsealed="$(docker exec pp-worker python3 /usr/local/bin/pp-erde-worker-run --unseal-test admin openai)"
+          test "$unsealed" = "$secret"
+
+          # Verify opt-in showcase office container
+          docker run -d --name pp-office --network pp-test-net \
+            -p 127.0.0.1:18081:18081 \
+            -v pp-test-suite:/suite \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            pricklypear-showcase:test office
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:18081/ >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS -o /dev/null http://127.0.0.1:18081/
+
+          docker rm -f pp-web pp-worker pp-office
+          docker volume rm pp-test-data pp-test-vault pp-test-suite
+          docker network rm pp-test-net
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Push images to GHCR
+        run: |
+          OWNER="${{ steps.meta.outputs.owner }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          for target_pair in "web:pricklypear" "worker:pricklypear-worker" "showcase:pricklypear-showcase"; do
+            target="${target_pair%%:*}"
+            repo="${target_pair##*:}"
+            for t in "${TAG}" "latest"; do
+              img="${REGISTRY}/${OWNER}/${repo}:${t}"
+              docker tag "pricklypear-${target}:test" "$img"
+              docker push "$img"
+            done
+          done

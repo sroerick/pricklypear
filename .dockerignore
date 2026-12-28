@@ -1,0 +1,15 @@
+.git
+.tmp
+.env
+admin.credentials
+*.key
+__pycache__
+*.pyc
+packages/
+bundles/
+scripts/
+deploy/
+docs/
+README.md
+!dist/pricklypear-os-release.tar.gz
+!docker/**

@@ -1,0 +1,41 @@
+(pp_gated_app) {
+	encode gzip zstd
+	@shutdown path /shutdown /_shutdown
+	respond @shutdown 403
+	forward_auth pricklypear:18080 {
+		uri /api/auth/check
+		copy_headers X-Pricklypear-User X-Pricklypear-Admin
+	}
+	reverse_proxy {args.0} {
+		header_up X-Real-IP {remote_host}
+		header_down -X-Frame-Options
+	}
+}
+
+{$PP_CADDY_SITE::80} {
+	encode gzip zstd
+	reverse_proxy pricklypear:18080 {
+		header_up X-Real-IP {remote_host}
+	}
+}
+
+# Opt-in Showcase ports (auth-gated via pricklypear /api/auth/check)
+:8081 {
+	import pp_gated_app showcase-office:18081
+}
+
+:8082 {
+	import pp_gated_app showcase-forge:18082
+}
+
+:8083 {
+	import pp_gated_app showcase-mail:18083
+}
+
+:8084 {
+	import pp_gated_app showcase-music:18084
+}
+
+:8085 {
+	import pp_gated_app showcase-bt:18085
+}

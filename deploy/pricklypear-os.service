@@ -1,0 +1,23 @@
+[Unit]
+Description=Pricklypear OS (Live Tree-Calculus VM & Web Interpreter)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pricklypear
+Group=pricklypear
+UMask=0007
+WorkingDirectory=/var/lib/pricklypear
+ExecStart=/usr/local/bin/tcvm serve /var/lib/pricklypear/store --authority data --port 18080
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pricklypear/store
+
+[Install]
+WantedBy=multi-user.target

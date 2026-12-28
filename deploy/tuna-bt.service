@@ -1,0 +1,22 @@
+[Unit]
+Description=Tuna BitTorrent Web UI & JSON-RPC Server (Pricklypear Showcase)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pricklypear
+Group=pricklypear
+UMask=0007
+WorkingDirectory=/var/lib/pricklypear/suite
+ExecStart=/opt/pricklypear-os/suite/bin/tuna-bt --caps all ui --host 127.0.0.1 --port 18085 --dir /var/lib/pricklypear/suite/bt-downloads --torrents /var/lib/pricklypear/suite/bt-torrents
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pricklypear/suite
+
+[Install]
+WantedBy=multi-user.target

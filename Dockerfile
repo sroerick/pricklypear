@@ -1,0 +1,105 @@
+# syntax=docker/dockerfile:1.7
+# Pricklypear OS — Multi-target OCI image (web, worker, showcase)
+# Platform: linux/amd64 (static x86-64 Tree Calculus VM binaries)
+
+FROM alpine:3.21 AS extract
+ARG RELEASE_TAR=dist/pricklypear-os-release.tar.gz
+WORKDIR /stage
+COPY ${RELEASE_TAR} /tmp/pricklypear-os-release.tar.gz
+RUN mkdir -p /opt/pricklypear-os \
+ && tar -xzf /tmp/pricklypear-os-release.tar.gz -C /opt/pricklypear-os \
+ && rm -f /tmp/pricklypear-os-release.tar.gz
+
+# ---------------------------------------------------------------------------
+# 1. Web / Data Container (caps [store] only — NEVER sees vault.key or LLM keys)
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS web
+LABEL org.opencontainers.image.title="Pricklypear OS" \
+      org.opencontainers.image.description="Minimal Tree-Calculus OS, Filmstrip Shell & Erde Agent Habitat" \
+      org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
+
+RUN apk add --no-cache bash ca-certificates curl jq openssl socat \
+ && addgroup -g 1000 pricklypear \
+ && adduser -D -u 1000 -G pricklypear -h /data -s /sbin/nologin pricklypear \
+ && mkdir -p /opt/pricklypear-os /data/store /data/plugins \
+ && chown -R pricklypear:pricklypear /data \
+ && chmod 2770 /data /data/store /data/plugins
+
+COPY --from=extract /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
+COPY --from=extract /opt/pricklypear-os/tpacks /opt/pricklypear-os/tpacks
+COPY --from=extract /opt/pricklypear-os/catalog /opt/pricklypear-os/catalog
+COPY docker/entrypoint-web.sh /usr/local/bin/entrypoint-web.sh
+COPY docker/pp-docker-ctl /usr/local/bin/pp-ctl
+RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/entrypoint-web.sh /usr/local/bin/pp-ctl
+
+ENV PP_STORE_DIR=/data/store \
+    PP_PLUGINS_DIR=/data/plugins \
+    PP_PORT=18080
+
+EXPOSE 18080
+VOLUME ["/data"]
+USER pricklypear:pricklypear
+WORKDIR /data
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=5 \
+  CMD curl -fsS http://127.0.0.1:${PP_PORT}/api/health >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-web.sh"]
+
+# ---------------------------------------------------------------------------
+# 2. Isolated Erde Worker Container (SOLE holder of vault.key & LLM API keys)
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS worker
+LABEL org.opencontainers.image.title="Pricklypear OS Erde Worker" \
+      org.opencontainers.image.description="Capability-separated X25519 sealed-box unsealer & LLM runner" \
+      org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
+
+RUN apk add --no-cache bash ca-certificates python3 py3-cryptography \
+ && addgroup -g 1000 pricklypear \
+ && adduser -D -u 1001 -G pricklypear -H -s /sbin/nologin pricklypear-worker \
+ && mkdir -p /data/store /secrets \
+ && chown pricklypear-worker:pricklypear /secrets \
+ && chmod 0700 /secrets
+
+COPY --from=extract /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
+COPY --from=extract /opt/pricklypear-os/bin/pp-erde-worker-run /usr/local/bin/pp-erde-worker-run
+COPY docker/entrypoint-worker.sh /usr/local/bin/entrypoint-worker.sh
+RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-erde-worker-run /usr/local/bin/entrypoint-worker.sh
+
+ENV PP_TCVM_BIN=/usr/local/bin/tcvm \
+    PP_STORE_DIR=/data/store \
+    PP_VAULT_KEY=/secrets/vault.key \
+    PP_VAULT_PUB=/secrets/vault.pub \
+    PP_LLM_ENV=/secrets/llm.env \
+    PP_WORKER_INTERVAL=3
+
+VOLUME ["/secrets"]
+USER pricklypear-worker:pricklypear
+WORKDIR /data
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-worker.sh"]
+
+# ---------------------------------------------------------------------------
+# 3. Opt-In Showcase Apps Container (Office, Forge, Mail, Music, BitTorrent)
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS showcase
+LABEL org.opencontainers.image.title="Pricklypear OS Showcase Suite" \
+      org.opencontainers.image.description="Opt-in pure-Tuna showcase apps (Office, Git Forge, Webmail, Music, BitTorrent)" \
+      org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
+
+RUN apk add --no-cache bash ca-certificates curl git python3 \
+ && addgroup -g 1000 pricklypear \
+ && adduser -D -u 1000 -G pricklypear -h /suite -s /sbin/nologin pricklypear \
+ && mkdir -p /opt/pricklypear-os/suite/bin /suite \
+ && chown -R pricklypear:pricklypear /suite
+
+COPY --from=extract /opt/pricklypear-os/suite/bin /opt/pricklypear-os/suite/bin
+COPY --from=extract /opt/pricklypear-os/bin/seed-showcase.py /usr/local/bin/pp-seed-showcase
+COPY docker/entrypoint-showcase.sh /usr/local/bin/entrypoint-showcase.sh
+RUN chmod 0755 /opt/pricklypear-os/suite/bin/* /usr/local/bin/pp-seed-showcase /usr/local/bin/entrypoint-showcase.sh
+
+VOLUME ["/suite"]
+USER pricklypear:pricklypear
+WORKDIR /suite
+
+ENTRYPOINT ["/usr/local/bin/entrypoint-showcase.sh"]

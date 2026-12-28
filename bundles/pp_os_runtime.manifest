@@ -1,0 +1,8 @@
+(package
+  (name "pkg/pp_os_runtime")
+  (version "0.7.0")
+  (root_hash "cad54c2025f94f9b70cbe79cc5619e0ae91359a3f2a8a4e88166bc059b3e2db8")
+  (spec_hash "d1b8d1cc7aac333e32b0ea85b1137dc05921e98ceba5e9a07e9d1b6b8e00611e")
+  (tpack_bytes 6247070)
+  (deps ("core/json" "9a223c46db84d9554ca27e8c73a8dc6edf8baca6269350987523695df481f06f") ("core/std" "753fbaf3abf3b3600532de43916c9a8cdb3732755046b27e9de9700b95563f47") ("pkg/tcvm_crypto_aead" "9772cc4bf04ceeae0ea1300e45de88670a97c6bc1941b8a312d1d77de441cf1d") ("pkg/tcvm_erde_thread" "6b8742abb634d937b1f1ebeb88ee8c33a5559f00c5ef3393709c86088ab44d56") ("pkg/tcvm_pricklypear" "28b806707ecc04a9c0efc5192f717c9ce328abe606ce2805a1f793626e5099fe"))
+  (defs ("handle_conn" "2b9838347b970617cd7a274ec9ebc30afbd35f0c49e6e9b13282b5bb12062039") ("handle_data_conn" "2b9838347b970617cd7a274ec9ebc30afbd35f0c49e6e9b13282b5bb12062039") ("pp_os_boot_admin" "312c7932b6ec1bc045d6cc946c2a870bb78f5aab8a57d93069fe5c932c000c7a") ("pp_os_fmt_val" "379ebf9443a22ea168ff6d26b5cce59e5df9e06467f65227fe73f370bc01163e") ("pp_os_handle_raw" "d6fa164a842d7eb0273082a1a3ea858ad64742f3c009c65b3ef4f7817c28c0ed") ("pp_os_pkg_prefix" "db5e3495807b2ae71253860a556947b2e1f1965b25ff292baa91aa346d1f4c86") ("pp_os_set_domain" "9da31a6ca35c4eb40c96b235198d25ba4b9f720cc0a2b266b356a1738cdc8cc6") ("pp_os_vault_get_sealed" "abf4e5d1da6c77f786410b882600d9e840b6711ba4767a5b45a100909896d1d8") ("pp_os_vault_list_users" "8f98219586fc20775387b48d579620e6388f98a6148fdfffdb9d59ac198430a0") ("pp_os_vault_set_pubkey" "6377f1c56809c5ff9e11b82d1e952d3b4b828ef6fca0180745899fcc7c4abbef") ("pp_os_vault_slot_valid" "03f2ffdda39ff3d2bdfb056b5f226abcb23dc8ea330b32fb2badff326fd47dff")))

@@ -1,0 +1,22 @@
+[Unit]
+Description=Tuna Git Forge (Pricklypear Showcase)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pricklypear
+Group=pricklypear
+UMask=0007
+WorkingDirectory=/var/lib/pricklypear/suite
+ExecStart=/opt/pricklypear-os/suite/bin/tuna-git --store /var/lib/pricklypear/suite/git.store serve --host 127.0.0.1 --port 18082 --auto-create
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pricklypear/suite
+
+[Install]
+WantedBy=multi-user.target

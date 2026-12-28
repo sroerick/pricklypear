@@ -1,0 +1,22 @@
+[Unit]
+Description=Tuna Clay Webmail & JMAP Server (Pricklypear Showcase)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pricklypear
+Group=pricklypear
+UMask=0007
+WorkingDirectory=/var/lib/pricklypear/suite
+ExecStart=/opt/pricklypear-os/suite/bin/tuna-maild --store /var/lib/pricklypear/suite/mail.store --caps all serve --host 127.0.0.1 --http-port 18083 --smtp-port 12525 --imap-port -1 --pop3-port -1 --domain pricklypear.rocks --user admin --password pricklymail
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pricklypear/suite
+
+[Install]
+WantedBy=multi-user.target

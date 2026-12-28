@@ -1,0 +1,14 @@
+# Secrets & credentials — NEVER commit
+admin.credentials
+.env
+*.key
+llm.env
+
+# Runtime / build artifacts
+.tmp/
+.tuna-build/
+dist/
+store/
+data/
+__pycache__/
+*.pyc

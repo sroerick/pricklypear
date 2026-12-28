@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TCVM="/usr/local/bin/tcvm"
+BASE_DIR="/opt/pricklypear-os"
+CATALOG_DIR="/opt/pricklypear-os/catalog"
+STORE_DIR="/var/lib/pricklypear/store"
+PLUGINS_DIR="/var/lib/pricklypear/plugins"
+VAULT_KEY="/etc/pricklypear/vault.key"
+VAULT_PUB="/etc/pricklypear/vault.pub"
+
+fix_store_perms() {
+  chown -R pricklypear:pricklypear "$STORE_DIR" "$PLUGINS_DIR"
+  chmod 2770 "$STORE_DIR" "$PLUGINS_DIR"
+  find "$STORE_DIR" -type d -exec chmod 2770 {} + 2>/dev/null || true
+  find "$STORE_DIR" -type f -exec chmod 660 {} + 2>/dev/null || true
+}
+
+boot_image() {
+  mkdir -p "$STORE_DIR" "$PLUGINS_DIR"
+  local tpacks=(
+    "$BASE_DIR/tpacks/core_std.tpack"
+    "$BASE_DIR/tpacks/core_llm.tpack"
+    "$BASE_DIR/tpacks/compiler.tpack"
+    "$BASE_DIR/tpacks/compiler-package.tpack"
+    "$BASE_DIR/tpacks/tcvm_crypto_aead.tpack"
+    "$BASE_DIR/tpacks/tcvm_pricklypear.tpack"
+    "$BASE_DIR/tpacks/pp_os_runtime.tpack"
+    "$BASE_DIR/tpacks/core_journal.tpack"
+    "$BASE_DIR/tpacks/core_grants.tpack"
+    "$BASE_DIR/tpacks/tcvm_erde_prompt.tpack"
+    "$BASE_DIR/tpacks/tcvm_erde_turn.tpack"
+    "$BASE_DIR/tpacks/tcvm_erde_park.tpack"
+    "$BASE_DIR/tpacks/tcvm_erde_schedule.tpack"
+    "$BASE_DIR/tpacks/tcvm_erde_thread.tpack"
+    "$BASE_DIR/tpacks/tcvm_erde_runner.tpack"
+    "$BASE_DIR/tpacks/pp_os_erde_worker.tpack"
+  )
+  shopt -s nullglob
+  for p in "$PLUGINS_DIR"/*.tpack; do
+    tpacks+=("$p")
+  done
+  shopt -u nullglob
+
+  echo "Booting Pricklypear Minimal OS ($STORE_DIR) with ${#tpacks[@]} .tpack bundles..."
+  "$TCVM" boot "$STORE_DIR" "${tpacks[@]}"
+  fix_store_perms
+}
+
+init_vault() {
+  /usr/local/bin/pp-erde-worker-run --init-vault "$VAULT_KEY" "$VAULT_PUB"
+  chown pricklypear-worker:root "$VAULT_KEY"
+  chmod 600 "$VAULT_KEY"
+  chown root:root "$VAULT_PUB"
+  chmod 644 "$VAULT_PUB"
+  fix_store_perms
+}
+
+seed_admin() {
+  local user="${1:?usage: pp-os-ctl seed-admin <user> <pass> [token]}"
+  local pass="${2:?missing password}"
+  local tok="${3:-}"
+  local payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({"user":sys.argv[1],"password":sys.argv[2],"token":sys.argv[3]}))' "$user" "$pass" "$tok")"
+  "$TCVM" call "$STORE_DIR" --authority data pp_os_boot_admin "$payload"
+  fix_store_perms
+}
+
+set_domain() {
+  local dom="${1:-}"
+  "$TCVM" call "$STORE_DIR" --authority data pp_os_set_domain "$dom"
+  fix_store_perms
+}
+
+list_catalog() {
+  echo "=== Minimal Base Surface (always loaded) ==="
+  ls -1 "$BASE_DIR/tpacks"/*.tpack 2>/dev/null | xargs -r -n1 basename | sed 's/^/  [base] /'
+  echo "=== Installed Opt-In Packages ($PLUGINS_DIR) ==="
+  shopt -s nullglob
+  local installed=("$PLUGINS_DIR"/*.tpack)
+  shopt -u nullglob
+  if [[ ${#installed[@]} -eq 0 ]]; then
+    echo "  (none installed)"
+  else
+    for p in "${installed[@]}"; do echo "  [installed] $(basename "$p")"; done
+  fi
+  echo "=== Available Catalog Packages ($CATALOG_DIR) ==="
+  ls -1 "$CATALOG_DIR"/*.tpack 2>/dev/null | xargs -r -n1 basename | sed 's/\.tpack$//' | sed 's/^/  /'
+}
+
+resolve_pkg() {
+  local spec="$1"
+  if [[ -f "$spec" ]]; then
+    echo "$spec"
+  elif [[ -f "$CATALOG_DIR/$spec" ]]; then
+    echo "$CATALOG_DIR/$spec"
+  elif [[ -f "$CATALOG_DIR/${spec}.tpack" ]]; then
+    echo "$CATALOG_DIR/${spec}.tpack"
+  else
+    echo ""
+  fi
+}
+
+install_pkg() {
+  local spec="${1:?usage: pp-os-ctl install <catalog-name|file.tpack>}"
+  local pkg
+  pkg="$(resolve_pkg "$spec")"
+  [[ -n "$pkg" && -f "$pkg" ]] || { echo "Package not found in catalog or filesystem: $spec" >&2; exit 1; }
+  "$TCVM" verify "$pkg"
+  mkdir -p "$PLUGINS_DIR"
+  cp -f "$pkg" "$PLUGINS_DIR/$(basename "$pkg")"
+  boot_image
+  systemctl restart pricklypear-os
+  echo "Installed $(basename "$pkg") and restarted pricklypear-os."
+}
+
+remove_pkg() {
+  local name="${1:?usage: pp-os-ctl remove <pkg-name>}"
+  local base="${name%.tpack}.tpack"
+  local target="$PLUGINS_DIR/$base"
+  [[ -f "$target" ]] || { echo "Not installed: $base" >&2; exit 1; }
+  rm -f "$target"
+  boot_image
+  systemctl restart pricklypear-os
+  echo "Removed $base and restarted pricklypear-os."
+}
+
+erde_tick() {
+  su -s /bin/sh pricklypear-worker -c /usr/local/bin/pp-erde-worker-run
+}
+
+case "${1:-help}" in
+  boot)                boot_image ;;
+  init-vault)          init_vault ;;
+  seed-admin)          shift; seed_admin "$@" ;;
+  set-domain)          shift; set_domain "$@" ;;
+  catalog)             list_catalog ;;
+  install|install-pkg) shift; install_pkg "$@" ;;
+  remove|remove-pkg)   shift; remove_pkg "$@" ;;
+  erde-tick)           erde_tick ;;
+  status)              systemctl status --no-pager pricklypear-os pricklypear-erde-worker.timer caddy ;;
+  *)
+    echo "Usage: pp-os-ctl <boot|init-vault|seed-admin|set-domain <dom>|catalog|install <pkg>|remove <pkg>|erde-tick|status>"
+    ;;
+esac

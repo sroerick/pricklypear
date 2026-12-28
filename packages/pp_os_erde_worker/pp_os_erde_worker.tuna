@@ -1,0 +1,255 @@
+-- pkg/pp_os_erde_worker: Capability-separated Erde agent worker for Pricklypear OS.
+-- Runs ONLY under `tcvm call <store> --authority worker` (caps [store, http, compile, image]),
+-- keeping outbound LLM HTTP calls and `$VAULT` API keys strictly isolated from the public
+-- `tcvm serve --authority data` web process.
+
+import "core/std" [
+  list_len, list_rev, list_map, kv_get, kv_set,
+  bytes_len, bytes_slice, bytes_trim, bytes_join, bytes_starts_with,
+  int_to_bytes, dedup, sort_bytes
+]
+import "core/json" [
+  json_encode, jobj, jstr, jint, jbool, jarr, jget_str
+]
+import "pkg/tcvm_erde_thread" [
+  erde_thread_load,
+  erde_thread_list_pending,
+  erde_thread_claim_next,
+  erde_thread_get_llm_cfg,
+  erde_thread_get_policy,
+  erde_thread_set_status,
+  erde_thread_append_trace,
+  erde_thread_complete,
+  erde_thread_fail
+]
+import "pkg/tcvm_erde_runner" [
+  erde_run_turn_live,
+  erde_make_tool_grants
+]
+
+def ew_default_policy =
+  "You are Erde, the native agent runtime inside Pricklypear OS (a live Tree-Calculus VM). "
+  ++ "Use your tools to inspect loaded .tpack packages, invoke package exports, evaluate Tuna (ML or Lisp), "
+  ++ "and compile live CAS web handlers at /live/<user>/<def>. Keep replies concise and cite hashes."
+
+def ew_str_or k obj fallback =
+  match jget_str k obj with
+  | <"some" | s> -> if s == "" then fallback else s
+  | _ -> fallback
+
+def ew_probe_bytes v =
+  let f = fn x -> prim("bytes.len", x) in
+  match prim("tree.step", 64, <"vm" | "run", f, v, <>, <>>) with
+  | <"vm" | "normal", _, _, _, _> -> true
+  | _ -> false
+
+def ew_probe_int v =
+  let f = fn x -> prim("int.to_bytes", x) in
+  match prim("tree.step", 64, <"vm" | "run", f, v, <>, <>>) with
+  | <"vm" | "normal", s, _, _, _> -> <"some" | s>
+  | _ -> <"none" |>
+
+def ew_render_val v =
+  if ew_probe_bytes v then v
+  else
+    match ew_probe_int v with
+    | <"some" | s> -> s
+    | _ ->
+        if v == <> then "<>"
+        else if v == <<>> then "true"
+        else "<tree:" ++ bytes_slice (prim("tree.hash", v)) 0 12 ++ ">"
+
+def ew_store_save rname val =
+  let h = prim("store.put", val) in
+  let prev = prim("store.get_root", rname) in
+  if prim("store.cas_root", rname, prev, h) then <"ok" | h>
+  else <"err" | "cas_conflict">
+
+def ew_step_pure fn_val arg_val =
+  let init_vm = <"vm" | "run", fn_val, arg_val, <>, <>> in
+  let rec go rounds vm_st =
+    if rounds <= 0 then <"err" | "budget_exceeded">
+    else
+      match prim("tree.step", 5000000, vm_st) with
+      | <"vm" | "normal", val, _, _, _> -> <"ok" | val>
+      | <"vm" | "run", f, x, s, d> -> go (rounds - 1) (<"vm" | "run", f, x, s, d>)
+      | <"vm" | "pending", "image.defs", _, s, d> ->
+          go (rounds - 1) (<"vm" | "deliver", prim("image.defs", <>), <>, s, d>)
+      | <"vm" | "pending", "image.resolve", nm, s, d> when ew_probe_bytes nm ->
+          go (rounds - 1) (<"vm" | "deliver", prim("image.resolve", nm), <>, s, d>)
+      | <"vm" | "pending", op, _, _, _> -> <"err" | "capability_denied:" ++ op>
+      | <"vm" | "trapped", msg, _, _, _> ->
+          <"err" | "trapped:" ++ ew_render_val msg>
+      | _ -> <"err" | "vm_error">
+  in
+  go 12 init_vm
+
+def ew_tool_tuna_eval src =
+  let trimmed = bytes_trim src in
+  if bytes_len trimmed == 0 then <"err" | "empty expr">
+  else
+    let comp =
+      match prim("tuna.compile", "expr", trimmed) with
+      | <true, thunk> -> <"ok" | thunk>
+      | <false, _> when bytes_starts_with "(" trimmed ->
+          (match prim("tuna.compile", "program", "(export def _eval (_) " ++ trimmed ++ ")") with
+           | <true, defs> ->
+               (match kv_get "_eval" defs with | <"some" | th> -> <"ok" | th> | _ -> <"err" | "no_entry">)
+           | _ -> <"err" | "compile_error">)
+      | _ -> <"err" | "compile_error">
+    in
+    match comp with
+    | <"err" | e> -> <"err" | e>
+    | <"ok" | thunk> ->
+        (match ew_step_pure thunk <> with
+         | <"ok" | val> -> <"ok" | ew_render_val val>
+         | <"err" | e> -> <"err" | e>)
+
+def ew_tool_tuna_compile user src =
+  let trimmed = bytes_trim src in
+  match prim("tuna.compile", "program", trimmed) with
+  | <true, defs> ->
+      let idx_root = "live/" ++ user ++ "/index" in
+      let cur_idx = match prim("store.get_root", idx_root) with
+        | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+        | _ -> []
+      in
+      let rec save xs idx urls =
+        match xs with
+        | [] ->
+            let _ = ew_store_save idx_root idx in
+            <"ok" | "compiled: " ++ bytes_join ", " (list_rev urls)>
+        | <dname, fn_val> :: rest ->
+            let rec_obj = <"live_def" | dname, trimmed, fn_val> in
+            (match ew_store_save ("live/" ++ user ++ "/def/" ++ dname) rec_obj with
+             | <"ok" | dh> ->
+                 save rest (kv_set dname dh idx) (("/live/" ++ user ++ "/" ++ dname) :: urls)
+             | <"err" | e> -> <"err" | e>)
+        | _ :: rest -> save rest idx urls
+      in
+      save defs cur_idx []
+  | _ -> <"err" | "compile_error">
+
+export def pp_os_erde_tools =
+  let empty_schema = jobj [<"type", jstr "object">; <"properties", jobj []>] in
+  let call_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"def", jobj [<"type", jstr "string">; <"description", jstr "Exported def name in live image">]>;
+      <"arg", jobj [<"type", jstr "string">; <"description", jstr "String argument to pass">]>
+    ]>;
+    <"required", jarr [jstr "def"]>
+  ] in
+  let eval_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"expr", jobj [<"type", jstr "string">; <"description", jstr "Tuna ML or Lisp expression">]>
+    ]>;
+    <"required", jarr [jstr "expr"]>
+  ] in
+  let comp_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"src", jobj [<"type", jstr "string">; <"description", jstr "Tuna program with export def handlers">]>
+    ]>;
+    <"required", jarr [jstr "src"]>
+  ] in
+  let cas_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"root", jobj [<"type", jstr "string">; <"description", jstr "CAS root name to inspect">]>
+    ]>;
+    <"required", jarr [jstr "root"]>
+  ] in
+  [
+    <"tool_def" | "image_defs", "List exported definitions booted in the live Pricklypear OS image", empty_schema>;
+    <"tool_def" | "image_call", "Invoke an exported function from any booted .tpack package", call_schema>;
+    <"tool_def" | "tuna_eval", "Compile and evaluate a Tuna ML or Lisp expression in-VM", eval_schema>;
+    <"tool_def" | "tuna_compile", "Compile a Tuna program and mount live /live/<user>/<def> routes in CAS", comp_schema>;
+    <"tool_def" | "cas_get", "Read the current hash and value summary of a CAS root", cas_schema>
+  ]
+
+export def pp_os_erde_tool_names =
+  ["image_defs"; "image_call"; "tuna_eval"; "tuna_compile"; "cas_get"]
+
+export def pp_os_erde_exec_tool user tname tinp =
+  match tname with
+  | "image_defs" ->
+      let defs = sort_bytes (dedup (prim("image.defs", <>))) in
+      <"ok" | "count=" ++ int_to_bytes (list_len defs) ++ " defs=" ++ bytes_join "," defs>
+  | "image_call" ->
+      let def_name = ew_str_or "def" tinp "" in
+      let arg = ew_str_or "arg" tinp "" in
+      (match prim("image.resolve", def_name) with
+       | <true, fn_val> ->
+           (match ew_step_pure fn_val arg with
+            | <"ok" | val> -> <"ok" | ew_render_val val>
+            | <"err" | e> -> <"err" | e>)
+       | _ -> <"err" | "def_not_found:" ++ def_name>)
+  | "tuna_eval" ->
+      ew_tool_tuna_eval (ew_str_or "expr" tinp "")
+  | "tuna_compile" ->
+      ew_tool_tuna_compile user (ew_str_or "src" tinp "")
+  | "cas_get" ->
+      let root = ew_str_or "root" tinp "" in
+      (match prim("store.get_root", root) with
+       | <true, h> ->
+           (match prim("store.get", h) with
+            | <true, v> -> <"ok" | "hash=" ++ h ++ " val=" ++ ew_render_val v>
+            | _ -> <"ok" | "hash=" ++ h>)
+       | _ -> <"err" | "root_not_found:" ++ root>)
+  | _ -> <"err" | "unknown_tool:" ++ tname>
+
+def ew_runtime_llm_cfg cfg =
+  match cfg with
+  | <"llm_cfg" | wire, base_url, model, key_name, max_tok> ->
+      let eff_key =
+        if bytes_starts_with "USER:" key_name then "USER_KEY"
+        else key_name
+      in
+      <"llm_cfg" | wire, base_url, model, eff_key, max_tok>
+  | _ -> cfg
+
+def ew_split_last_user msgs =
+  match list_rev msgs with
+  | <"msg" | "user", prompt> :: prev_rev -> <"some" | list_rev prev_rev, prompt>
+  | _ -> <"none" |>
+
+export def pp_os_erde_worker_tick user =
+  let who = if bytes_trim user == "" then "admin" else bytes_trim user in
+  let ns = "erde/u/" ++ who in
+  match erde_thread_claim_next ns with
+  | <"none" |> -> "idle"
+  | <"some" | tid, th> ->
+      (match ew_split_last_user th.messages with
+       | <"none" |> ->
+           let _ = erde_thread_fail ns tid "no pending user message found" in
+           "err:" ++ tid
+       | <"some" | hist, prompt> ->
+           let llm_cfg = ew_runtime_llm_cfg (erde_thread_get_llm_cfg ns) in
+           let policy = erde_thread_get_policy ns ew_default_policy in
+           let actor = "assistant:" ++ tid in
+           let grants = erde_make_tool_grants actor "pricklypear-os" pp_os_erde_tool_names in
+           let on_llm = fn _cfg -> erde_thread_set_status ns tid "running" "Calling model..." in
+           let on_tool = fn tname summary -> erde_thread_append_trace ns tid "tool" ("Tool: " ++ tname) summary in
+           let exec_fn = fn tname tinp -> pp_os_erde_exec_tool who tname tinp in
+           (match erde_run_turn_live actor 6 32000 llm_cfg policy pp_os_erde_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
+            | <"ok" | reply> ->
+                let clean = if bytes_len reply == 0 then "(empty reply)" else reply in
+                let _ = erde_thread_complete ns tid clean in
+                "ok:" ++ tid
+            | <"err" | msg> ->
+                let _ = erde_thread_fail ns tid msg in
+                "err:" ++ tid))
+
+spec pp_os_erde_tools
+  "Exposes 5 OS tools and rewrites USER:<slot> profile key references to Law-2 USER_KEY."
+  status implemented
+  caps []
+  accept "tool list and tool names align" =
+    list_len pp_os_erde_tools == 5 && list_len pp_os_erde_tool_names == 5
+  accept "rewrites USER:<slot> to Law-2 USER_KEY while preserving host env names" =
+    ew_runtime_llm_cfg (<"llm_cfg" | "openai", "https://x", "m", "USER:openai", 4096>)
+      == <"llm_cfg" | "openai", "https://x", "m", "USER_KEY", 4096>
+    && ew_runtime_llm_cfg (<"llm_cfg" | "openai", "https://x", "m", "SYNTHETIC_API_KEY", 4096>)
+      == <"llm_cfg" | "openai", "https://x", "m", "SYNTHETIC_API_KEY", 4096>
