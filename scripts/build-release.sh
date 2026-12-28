@@ -9,6 +9,19 @@ ERDE_BUNDLES="$TPACK_REPOS/tcvm-erde/bundles"
 SEED="$TUNA_NATIVE/seed"
 LIBS="$TUNA_NATIVE/libraries"
 TSH_V0="$REPO_ROOT/tsh-v0"
+VENDOR="$ROOT/vendor"
+
+pick_file() {
+  local p
+  for p in "$@"; do
+    if [[ -n "$p" && -f "$p" ]]; then
+      echo "$p"
+      return 0
+    fi
+  done
+  echo "Missing required release input (tried: $*)" >&2
+  return 1
+}
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pp-release-XXXXXX")"
 chmod 755 "$STAGE"
@@ -17,7 +30,8 @@ trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/bin" "$STAGE/deploy" "$STAGE/tpacks" "$STAGE/catalog" "$STAGE/suite/bin"
 
 echo "==> Packaging core VM, controls, and scripts..."
-install -m 0755 "$TUNA_NATIVE/bin/tcvm" "$STAGE/bin/tcvm"
+TCVM_BIN="$(pick_file "$TUNA_NATIVE/bin/tcvm" "$VENDOR/bin/tcvm")"
+install -m 0755 "$TCVM_BIN" "$STAGE/bin/tcvm"
 install -m 0755 "$ROOT/deploy/pp-os-ctl" "$STAGE/bin/pp-os-ctl"
 install -m 0755 "$ROOT/deploy/pp-erde-worker-run" "$STAGE/bin/pp-erde-worker-run"
 install -m 0755 "$ROOT/deploy/seed-showcase.py" "$STAGE/bin/seed-showcase.py"
@@ -29,51 +43,56 @@ for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-erde-worker.ser
 done
 
 echo "==> Packaging 16 minimal base .tpack bundles..."
-for f in \
-  "$LIBS/core_std.tpack" \
-  "$LIBS/core_llm.tpack" \
-  "$SEED/compiler.tpack" \
-  "$SEED/compiler-package.tpack" \
-  "$ROOT/bundles/tcvm_crypto_aead.tpack" \
-  "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" \
-  "$ROOT/bundles/pp_os_runtime.tpack" \
-  "$ERDE_BUNDLES/core_journal.tpack" \
-  "$ERDE_BUNDLES/core_grants.tpack" \
-  "$ERDE_BUNDLES/tcvm_erde_prompt.tpack" \
-  "$ERDE_BUNDLES/tcvm_erde_turn.tpack" \
-  "$ERDE_BUNDLES/tcvm_erde_park.tpack" \
-  "$ERDE_BUNDLES/tcvm_erde_schedule.tpack" \
-  "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
-  "$ERDE_BUNDLES/tcvm_erde_runner.tpack" \
-  "$ROOT/bundles/pp_os_erde_worker.tpack"
-do
-  cp -f "$f" "$STAGE/tpacks/$(basename "$f")"
+copy_base() {
+  local name="$1"; shift
+  local src
+  src="$(pick_file "$@")"
+  cp -f "$src" "$STAGE/tpacks/$name"
+}
+
+copy_base core_std.tpack         "$LIBS/core_std.tpack"         "$VENDOR/tpacks/core_std.tpack"
+copy_base core_llm.tpack         "$LIBS/core_llm.tpack"         "$VENDOR/tpacks/core_llm.tpack"
+copy_base compiler.tpack         "$SEED/compiler.tpack"         "$VENDOR/tpacks/compiler.tpack"
+copy_base compiler-package.tpack "$SEED/compiler-package.tpack" "$VENDOR/tpacks/compiler-package.tpack"
+copy_base tcvm_crypto_aead.tpack "$ROOT/bundles/tcvm_crypto_aead.tpack"
+copy_base tcvm_pricklypear.tpack "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" "$VENDOR/tpacks/tcvm_pricklypear.tpack"
+copy_base pp_os_runtime.tpack    "$ROOT/bundles/pp_os_runtime.tpack"
+for ef in core_journal core_grants tcvm_erde_prompt tcvm_erde_turn tcvm_erde_park tcvm_erde_schedule tcvm_erde_thread tcvm_erde_runner; do
+  copy_base "${ef}.tpack" "$ERDE_BUNDLES/${ef}.tpack" "$VENDOR/tpacks/${ef}.tpack"
 done
+copy_base pp_os_erde_worker.tpack "$ROOT/bundles/pp_os_erde_worker.tpack"
 
 echo "==> Packaging opt-in catalog .tpack bundles..."
-for f in \
-  "$ROOT/bundles/pp_app_inspector.tpack" \
-  "$TSH_V0/plugins/demo_plugin.tpack" \
-  "$TPACK_REPOS/tcvm-lang-forth/bundles/tcvm_lang_forth.tpack" \
-  "$TPACK_REPOS/tcvm-utf8/bundles/tcvm_utf8.tpack" \
-  "$TPACK_REPOS/tcvm-doc-barcode/bundles/tcvm_doc_barcode.tpack" \
-  "$TPACK_REPOS/tcvm-crypto-hash/bundles/tcvm_crypto_hash.tpack" \
-  "$TPACK_REPOS/tcvm-gis-proj/bundles/tcvm_gis_proj.tpack" \
-  "$TPACK_REPOS/tcvm-gfx-polyclip/bundles/tcvm_gfx_polyclip.tpack" \
-  "$TPACK_REPOS/tcvm-lang-jq/bundles/tcvm_lang_jq.tpack" \
-  "$TPACK_REPOS/tcvm-sql-planner/bundles/tcvm_sql_planner.tpack"
+cp -f "$ROOT/bundles/pp_app_inspector.tpack" "$STAGE/catalog/pp_app_inspector.tpack"
+for pair in \
+  "demo_plugin.tpack:$TSH_V0/plugins/demo_plugin.tpack" \
+  "tcvm_lang_forth.tpack:$TPACK_REPOS/tcvm-lang-forth/bundles/tcvm_lang_forth.tpack" \
+  "tcvm_utf8.tpack:$TPACK_REPOS/tcvm-utf8/bundles/tcvm_utf8.tpack" \
+  "tcvm_doc_barcode.tpack:$TPACK_REPOS/tcvm-doc-barcode/bundles/tcvm_doc_barcode.tpack" \
+  "tcvm_crypto_hash.tpack:$TPACK_REPOS/tcvm-crypto-hash/bundles/tcvm_crypto_hash.tpack" \
+  "tcvm_gis_proj.tpack:$TPACK_REPOS/tcvm-gis-proj/bundles/tcvm_gis_proj.tpack" \
+  "tcvm_gfx_polyclip.tpack:$TPACK_REPOS/tcvm-gfx-polyclip/bundles/tcvm_gfx_polyclip.tpack" \
+  "tcvm_lang_jq.tpack:$TPACK_REPOS/tcvm-lang-jq/bundles/tcvm_lang_jq.tpack" \
+  "tcvm_sql_planner.tpack:$TPACK_REPOS/tcvm-sql-planner/bundles/tcvm_sql_planner.tpack"
 do
-  [[ -f "$f" ]] && cp -f "$f" "$STAGE/catalog/$(basename "$f")"
+  cname="${pair%%:*}"
+  csrc="${pair#*:}"
+  if [[ -f "$csrc" ]]; then
+    cp -f "$csrc" "$STAGE/catalog/$cname"
+  elif [[ -f "$VENDOR/catalog/$cname" ]]; then
+    cp -f "$VENDOR/catalog/$cname" "$STAGE/catalog/$cname"
+  fi
 done
 
-echo "==> Packaging Batch 1 showcase suite binaries (tuna-office, tuna-git, tuna-maild, tuna-music, tuna-bt)..."
-install -m 0755 "$REPO_ROOT/tuna-office/tuna-office" "$STAGE/suite/bin/tuna-office"
-install -m 0755 "$REPO_ROOT/tuna-git/tuna-git" "$STAGE/suite/bin/tuna-git"
-install -m 0755 "$TPACK_REPOS/tcvm-mail-mta/tuna-maild" "$STAGE/suite/bin/tuna-maild"
-install -m 0755 "$REPO_ROOT/tuna-music/tuna-music" "$STAGE/suite/bin/tuna-music"
-install -m 0755 "$TPACK_REPOS/tcvm-bt-client/tuna-bt" "$STAGE/suite/bin/tuna-bt"
+echo "==> Packaging opt-in showcase suite binaries (tuna-office, tuna-git, tuna-maild, tuna-music, tuna-bt)..."
+install -m 0755 "$(pick_file "$REPO_ROOT/tuna-office/tuna-office" "$VENDOR/suite/bin/tuna-office")" "$STAGE/suite/bin/tuna-office"
+install -m 0755 "$(pick_file "$REPO_ROOT/tuna-git/tuna-git" "$VENDOR/suite/bin/tuna-git")" "$STAGE/suite/bin/tuna-git"
+install -m 0755 "$(pick_file "$TPACK_REPOS/tcvm-mail-mta/tuna-maild" "$VENDOR/suite/bin/tuna-maild")" "$STAGE/suite/bin/tuna-maild"
+install -m 0755 "$(pick_file "$REPO_ROOT/tuna-music/tuna-music" "$VENDOR/suite/bin/tuna-music")" "$STAGE/suite/bin/tuna-music"
+install -m 0755 "$(pick_file "$TPACK_REPOS/tcvm-bt-client/tuna-bt" "$VENDOR/suite/bin/tuna-bt")" "$STAGE/suite/bin/tuna-bt"
 
 mkdir -p "$ROOT/dist"
 OUT="$ROOT/dist/pricklypear-os-release.tar.gz"
 tar -C "$STAGE" -czf "$OUT" .
-ls -lh "$OUT"
+(cd "$ROOT/dist" && sha256sum pricklypear-os-release.tar.gz > pricklypear-os-release.tar.gz.sha256)
+ls -lh "$OUT" "${OUT}.sha256"

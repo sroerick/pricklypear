@@ -3,22 +3,22 @@ name: CI & Container Release
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
-  release:
-    types: [published]
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: "GitHub Release tag containing pricklypear-os-release.tar.gz (e.g. v0.7.0)"
-        required: true
+      tag:
+        description: "Release tag to build & publish (e.g. v0.7.0)"
+        required: false
         type: string
 
 env:
   REGISTRY: ghcr.io
+  TUNA_REPO: sroerick/tuna
 
 permissions:
-  contents: read
+  contents: write
   packages: write
 
 jobs:
@@ -50,29 +50,40 @@ jobs:
           docker compose --profile tls config --quiet
           docker compose --profile showcase config --quiet
 
-  publish-containers:
+  build-and-publish:
     needs: validate
-    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve release tag and download release tarball
+      - name: Resolve release metadata & fetch Tuna SDK
         id: meta
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          TAG="${{ github.event.release.tag_name || inputs.release_tag }}"
+          TAG="${{ inputs.tag || github.ref_name }}"
           echo "owner=${OWNER_LOWER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          mkdir -p dist
-          gh release download "${TAG}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --pattern "pricklypear-os-release.tar.gz" \
-            --dir dist
-          ls -lh dist/pricklypear-os-release.tar.gz
+
+          mkdir -p /tmp/tuna-sdk
+          # Prefer latest published Tuna GitHub Release; fall back to tuna main checkout if none yet
+          TUNA_TAG="$(curl -fsSL "https://api.github.com/repos/${TUNA_REPO}/releases/latest" \
+            | sed -n 's/.*"tag_name":[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
+          if [ -n "$TUNA_TAG" ]; then
+            echo "==> Downloading Tuna SDK ${TUNA_TAG} from ${TUNA_REPO}..."
+            curl -fsSL "https://github.com/${TUNA_REPO}/releases/download/${TUNA_TAG}/tuna-${TUNA_TAG}-linux-x86_64.tar.gz" \
+              | tar -xz -C /tmp/tuna-sdk --strip-components=1
+          else
+            echo "==> No Tuna release yet; cloning ${TUNA_REPO} main..."
+            git clone --depth 1 "https://github.com/${TUNA_REPO}.git" /tmp/tuna-sdk
+          fi
+          ls -la /tmp/tuna-sdk/bin/tcvm /tmp/tuna-sdk/seed/compiler.tpack /tmp/tuna-sdk/libraries/core_std.tpack
+
+      - name: Assemble release tarball cleanly in CI
+        run: |
+          chmod +x scripts/build-release.sh
+          TUNA_NATIVE=/tmp/tuna-sdk ./scripts/build-release.sh
 
       - name: Build web, worker, and showcase container targets
         run: |
@@ -80,7 +91,7 @@ jobs:
           docker build --platform linux/amd64 --target worker -t pricklypear-worker:test .
           docker build --platform linux/amd64 --target showcase -t pricklypear-showcase:test .
 
-      - name: Smoke test containerized web + isolated worker + showcase
+      - name: Smoke test containerized Pi+Roam Studio, X25519 vault, Erde notes & showcase
         run: |
           docker network create pp-test-net
           docker volume create pp-test-data
@@ -98,7 +109,8 @@ jobs:
             curl -fsS http://127.0.0.1:18080/api/health && break
             sleep 0.5
           done
-          curl -fsS http://127.0.0.1:18080/.well-known/agent.json | grep -q "minimal-filmstrip-erde"
+          curl -fsS http://127.0.0.1:18080/ | grep -q "Welcome to Pricklypear"
+          curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/ | grep -q "What do you want to create?"
 
           docker run -d --name pp-worker --network pp-test-net \
             -v pp-test-data:/data \
@@ -119,6 +131,11 @@ jobs:
             http://127.0.0.1:18080/api/profile/keys | grep -q "USER:openai"
           unsealed="$(docker exec pp-worker python3 /usr/local/bin/pp-erde-worker-run --unseal-test admin openai)"
           test "$unsealed" = "$secret"
+
+          # Verify cross-container Erde notes_write -> web /notes
+          docker exec pp-worker /usr/local/bin/tcvm call /data/store --authority worker pp_os_erde_exec_tool_json \
+            '{"user":"admin","tool":"notes_write","input":{"doc_id":"ci-note","title":"CI Roam Note"}}' | grep -q '"ok":true'
+          curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/notes/ci-note | grep -q "CI Roam Note"
 
           # Verify opt-in showcase office container
           docker run -d --name pp-office --network pp-test-net \
@@ -156,3 +173,12 @@ jobs:
               docker push "$img"
             done
           done
+
+      - name: Publish GitHub Release with tarball & checksum
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/pricklypear-os-release.tar.gz
+            dist/pricklypear-os-release.tar.gz.sha256
