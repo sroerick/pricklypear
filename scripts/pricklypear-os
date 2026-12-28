@@ -65,9 +65,11 @@ cmd_build() {
   env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
     --dep "$LIBS/core_std.tpack" \
     --dep "$LIBS/core_json.tpack" \
+    --dep "$TPACK_REPOS/tcvm-pp-onetree/bundles/tcvm_pp_onetree.tpack" \
+    --dep "$TPACK_REPOS/tcvm-pp-notes/bundles/tcvm_pp_notes.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_runner.tpack" \
-    pkg/pp_os_erde_worker 0.6.0 \
+    pkg/pp_os_erde_worker 0.7.0 \
     "$ROOT/packages/pp_os_erde_worker/pp_os_erde_worker.tuna" \
     "$ROOT/bundles/pp_os_erde_worker.tpack" \
     > "$ROOT/bundles/pp_os_erde_worker.manifest"

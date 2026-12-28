@@ -28,9 +28,11 @@ import time
 import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+REPO_ROOT = os.path.dirname(ROOT)
 LAUNCHER = os.path.join(ROOT, "scripts", "pricklypear-os")
-TPACK_REPOS = "/home/roerick/repomaxx/tpack-repos"
-TSH_V0 = "/home/roerick/repomaxx/tsh-v0"
+TUNA_NATIVE = os.environ.get("TUNA_NATIVE", os.path.join(REPO_ROOT, "tuna-native"))
+TPACK_REPOS = os.environ.get("TPACK_REPOS", os.path.join(REPO_ROOT, "tpack-repos"))
+TSH_V0 = os.environ.get("TSH_V0", os.path.join(REPO_ROOT, "tsh-v0"))
 
 
 def free_port() -> int:
@@ -342,26 +344,34 @@ def main() -> int:
         st, _, _, _ = req(port2, "GET", "/api/auth/check", headers={"Accept": "application/json"})
         assert_eq(st, 401, "GET /api/auth/check unauthed JSON -> 401")
 
-        # Filmstrip Virtual Desktop Showcase at GET / and GET /review (same-origin paths, zero subdomains)
+        # Unauthenticated GET / and /welcome show the Pi + Roam onboarding page
+        st, _, _, body = req(port2, "GET", "/")
+        assert_eq(st, 200, "Unauthenticated GET / -> 200 Welcome")
+        assert_true("Welcome to Pricklypear" in body and "/invites/redeem" in body, "Welcome screen explains self-editing OS + invite redemption")
+
+        # Authenticated GET / renders Pi + Roam Studio (Notes canvas + Erde agent dialogue)
         st, _, _, body = req(
             port2,
             "GET",
             "/",
             headers={"Authorization": "Bearer tok-admin-secret", "Host": "pricklypear.rocks"},
         )
-        assert_eq(st, 200, "GET / Filmstrip Showcase -> 200")
-        assert_true("fs-showcase-data" in body and '"/office"' in body and '"/bt"' in body, "Filmstrip Showcase uses same-origin paths (/office, /bt)")
-        assert_true("desktop-habitat" in body and "desktop-os" in body, "Filmstrip includes Virtual Desktops (Showcase, Habitat, OS)")
-        assert_true("/static/filmstrip.js" in body, "Filmstrip Showcase loads /static/filmstrip.js")
+        assert_eq(st, 200, "GET / Pi + Roam Studio -> 200")
+        assert_true("pp-studio-cfg" in body and "/static/studio.js" in body, "Studio loads /static/studio.js and config")
+        assert_true('src="/notes"' in body and "What do you want to create?" in body, "Studio mounts /notes canvas + Erde creation dialogue")
 
+        st, _, _, body = req(port2, "GET", "/static/studio.js")
+        assert_eq(st, 200, "GET /static/studio.js -> 200")
+
+        # Filmstrip Virtual Desktop Showcase remains available at GET /review
         st, _, _, body = req(
             port2,
             "GET",
             "/review",
             headers={"Authorization": "Bearer tok-admin-secret"},
         )
-        assert_eq(st, 200, "GET /review alias -> 200")
-        assert_true('"/forge"' in body and '"/mail"' in body and '"/music"' in body, "/review renders all same-origin showcase paths")
+        assert_eq(st, 200, "GET /review Showcase -> 200")
+        assert_true("fs-showcase-data" in body and "/static/filmstrip.js" in body, "/review renders Filmstrip Showcase")
 
         # Static scripts & floating feedback widget injection on /finance + SAMEORIGIN iframe header
         st, _, _, body = req(port2, "GET", "/static/feedback.js")
@@ -442,7 +452,117 @@ def main() -> int:
         assert_eq(st, 200, "GET /feedback queue -> 200")
         assert_true("FB-0001" in body and "FB-0002" in body, "/feedback renders both CAS feedback items")
 
-        print("\nALL MINIMAL PRICKLYPEAR OS + FILMSTRIP SHOWCASE + FEEDBACK + ERDE + VAULT CHECKS PASSED!")
+        print("9. Testing Erde Roam Notes & Live App-Builder Tools (notes_write/read + tuna_compile/live_test)...")
+        def erde_tool(user, tool, inp):
+            r = subprocess.run(
+                [os.path.join(TUNA_NATIVE, "bin", "tcvm"), "call", store, "--authority", "worker",
+                 "pp_os_erde_exec_tool_json", json.dumps({"user": user, "tool": tool, "input": inp})],
+                capture_output=True, text=True, check=True,
+            )
+            return json.loads(r.stdout.strip())
+
+        nw1 = erde_tool("admin", "notes_write", {"doc_id": "daily-log", "title": "Daily Log"})
+        assert_true(nw1.get("ok"), "Erde notes_write creates Roam doc", str(nw1))
+        nw2 = erde_tool("admin", "notes_write", {
+            "doc_id": "daily-log", "title": "Ship Pricklypear Pi+Roam",
+            "body": "Notes + self-editing apps in CAS", "state": "todo", "tags": "launch,focus"
+        })
+        assert_true(nw2.get("ok"), "Erde notes_write appends outline node", str(nw2))
+        nl = erde_tool("admin", "notes_list", {})
+        assert_true(nl.get("ok") and "daily-log" in nl.get("output", ""), "Erde notes_list sees created doc", str(nl))
+        nr = erde_tool("admin", "notes_read", {"doc_id": "daily-log"})
+        assert_true(nr.get("ok") and "Ship Pricklypear Pi+Roam" in nr.get("output", ""), "Erde notes_read reads full outline", str(nr))
+
+        # Verify web /notes shows the exact note written by Erde!
+        st, _, _, body = req(port2, "GET", "/notes/daily-log", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "GET /notes/daily-log -> 200")
+        assert_true("Ship Pricklypear Pi+Roam" in body, "Web /notes renders Erde-written outline node")
+
+        # Erde compiles and self-tests a live stateful CAS counter app!
+        counter_src = (
+            'export def counter req =\n'
+            '  let key = "data/u/admin/counter" in\n'
+            '  let cur = match prim("store.get_root", key) with | <true, h> -> (match prim("store.get", h) with | <true, n> -> n | _ -> 0) | _ -> 0 in\n'
+            '  let next = if req.method == "POST" then cur + 1 else cur in\n'
+            '  let _ = if req.method == "POST" then let p = prim("store.get_root", key) in prim("store.cas_root", key, p, prim("store.put", next)) else false in\n'
+            '  "<div class=\\"card\\"><h1>Counter: " ++ prim("int.to_bytes", next) ++ "</h1></div>"'
+        )
+        tc = erde_tool("admin", "tuna_compile", {"src": counter_src})
+        assert_true(tc.get("ok") and "/live/admin/counter" in tc.get("output", ""), "Erde tuna_compile mounts /live/admin/counter", str(tc))
+        lt_get = erde_tool("admin", "live_test", {"def": "counter", "method": "GET"})
+        assert_true(lt_get.get("ok") and "Counter: 0" in lt_get.get("output", ""), "Erde live_test GET verified", str(lt_get))
+        lt_post = erde_tool("admin", "live_test", {"def": "counter", "method": "POST"})
+        assert_true(lt_post.get("ok") and "Counter: 1" in lt_post.get("output", ""), "Erde live_test POST persisted CAS state", str(lt_post))
+        ll = erde_tool("admin", "live_list", {})
+        assert_true(ll.get("ok") and "/live/admin/counter" in ll.get("output", ""), "Erde live_list lists compiled app", str(ll))
+
+        st, _, _, body = req(port2, "GET", "/api/live", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "GET /api/live -> 200")
+        assert_true("counter" in body, "/api/live exposes compiled app to Studio")
+
+        print("10. Testing Multi-User Invite -> Redeem -> Isolated Workspace & CAS Sandbox...")
+        st, _, _, body = req(port2, "GET", "/users", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "Admin GET /users -> 200")
+        assert_true("Mint One-Time Invite Link" in body, "/users renders invite UI")
+
+        st, _, _, body = req(
+            port2, "POST", "/users/invite",
+            urllib.parse.urlencode({"role": "member"}),
+            {"Authorization": "Bearer tok-admin-secret", "Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert_eq(st, 200, "Admin POST /users/invite -> 200")
+        import re
+        m_tok = re.search(r"/invites/redeem\?token=([A-Za-z0-9_-]+)", body)
+        assert_true(m_tok is not None, "Invite response includes pre-filled /invites/redeem?token= link", body[:400])
+        invite_tok = m_tok.group(1)
+
+        st, _, _, body = req(port2, "GET", f"/invites/redeem?token={invite_tok}")
+        assert_eq(st, 200, "GET /invites/redeem?token=... -> 200")
+        assert_true(invite_tok in body, "Redeem form pre-fills invite token")
+
+        st, _, sc_alice, _ = req(
+            port2, "POST", "/invites/redeem",
+            urllib.parse.urlencode({"token": invite_tok, "username": "alice", "password": "alicepass123"}),
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        )
+        assert_eq(st, 302, "POST /invites/redeem (alice) -> 302")
+        alice_cookie = next((c.split(";", 1)[0] for c in sc_alice if c.startswith("pp_sid=")), "")
+        assert_true(bool(alice_cookie), "alice received session cookie", str(sc_alice))
+        alice_hdr = {"Cookie": alice_cookie, "Content-Type": "application/json"}
+
+        # Alice lands in her own Studio, is denied admin /users, and is isolated from admin CAS roots!
+        st, _, _, body = req(port2, "GET", "/", headers={"Cookie": alice_cookie})
+        assert_eq(st, 200, "alice GET / Studio -> 200")
+        assert_true("/live/alice/" in body, "Studio personalizes /live/alice/ for alice")
+
+        st, _, _, _ = req(port2, "GET", "/users", headers={"Cookie": alice_cookie})
+        assert_eq(st, 403, "Non-admin alice GET /users -> 403")
+
+        st, _, _, body = req(
+            port2, "POST", "/api/eval",
+            json.dumps({"expr": 'prim("store.get_root", "os/identities")'}),
+            alice_hdr,
+        )
+        assert_eq(st, 403, "alice REPL store.get_root on os/identities denied (403)", body)
+
+        st, _, _, body = req(
+            port2, "POST", "/api/eval",
+            json.dumps({"expr": 'prim("store.get_root", "data/u/admin/counter")'}),
+            alice_hdr,
+        )
+        assert_eq(st, 403, "alice REPL store.get_root on admin data denied (403)", body)
+
+        alice_denied_cas = erde_tool("alice", "cas_get", {"root": "data/u/admin/counter"})
+        assert_true(not alice_denied_cas.get("ok"), "Erde cas_get blocks alice from reading admin CAS", str(alice_denied_cas))
+
+        # Alice can create her own isolated notes and compile her own live app!
+        anw = erde_tool("alice", "notes_write", {"doc_id": "alice-ideas", "title": "Alice Private Notes"})
+        assert_true(anw.get("ok"), "alice can write her own isolated notes", str(anw))
+        st, _, _, body = req(port2, "GET", "/notes", headers={"Cookie": alice_cookie})
+        assert_eq(st, 200, "alice GET /notes -> 200")
+        assert_true("alice-ideas" in body and "daily-log" not in body, "alice /notes shows only alice's docs (not admin's)")
+
+        print("\nALL PI+ROAM STUDIO + ERDE TOOLS + MULTI-USER + VAULT + SHOWCASE CHECKS PASSED!")
         return 0
     finally:
         if proc is not None:

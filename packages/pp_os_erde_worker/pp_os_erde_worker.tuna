@@ -4,12 +4,25 @@
 -- `tcvm serve --authority data` web process.
 
 import "core/std" [
-  list_len, list_rev, list_map, kv_get, kv_set,
-  bytes_len, bytes_slice, bytes_trim, bytes_join, bytes_starts_with,
-  int_to_bytes, dedup, sort_bytes
+  list_len, list_rev, list_map, list_filter, kv_get, kv_set,
+  bytes_len, bytes_slice, bytes_trim, bytes_join, bytes_split, bytes_starts_with,
+  bytes_sha256, int_to_bytes, dedup, sort_bytes
 ]
 import "core/json" [
-  json_encode, jobj, jstr, jint, jbool, jarr, jget_str
+  json_parse, json_encode, jobj, jstr, jint, jbool, jarr, jget_str, json_get
+]
+import "pkg/tcvm_pp_notes" [
+  tcvm_pp_notes_docs_list,
+  tcvm_pp_notes_doc_create,
+  tcvm_pp_notes_doc_get,
+  tcvm_pp_notes_doc_add_node,
+  tcvm_pp_notes_doc_root_of,
+  tcvm_pp_notes_node_id,
+  tcvm_pp_notes_node_title,
+  tcvm_pp_notes_node_body,
+  tcvm_pp_notes_node_state,
+  tcvm_pp_notes_node_tags,
+  tcvm_pp_notes_node_kids
 ]
 import "pkg/tcvm_erde_thread" [
   erde_thread_load,
@@ -27,10 +40,42 @@ import "pkg/tcvm_erde_runner" [
   erde_make_tool_grants
 ]
 
-def ew_default_policy =
-  "You are Erde, the native agent runtime inside Pricklypear OS (a live Tree-Calculus VM). "
-  ++ "Use your tools to inspect loaded .tpack packages, invoke package exports, evaluate Tuna (ML or Lisp), "
-  ++ "and compile live CAS web handlers at /live/<user>/<def>. Keep replies concise and cite hashes."
+def ew_default_policy_for user =
+  bytes_join "\n" [
+    "You are Erde, the self-extending AI agent inside Pricklypear OS — a self-hosted Pi + Roam workspace running on Barry Jay's Tree Calculus VM (tcvm).";
+    "You are acting for user: " ++ user ++ ".";
+    "";
+    "CORE CAPABILITIES:";
+    "1. Roam Knowledge Graph (/notes): Use notes_list, notes_read, and notes_write to create and extend structured rose-tree outlines in CAS (with TODO/DONE states and tags).";
+    "2. Live Self-Extending Apps (/live/" ++ user ++ "/<name>): Use tuna_compile, live_test, and live_list to build, verify, and iterate on real persistent web apps inside the user's running OS — zero restarts required.";
+    "3. Live Exploration: Use tuna_eval, image_defs, image_call, and cas_get to inspect packages and test logic.";
+    "";
+    "PROTOCOL FOR BUILDING A LIVE APP (follow every step so it works on the first try):";
+    "Step 1 — Design a small, self-contained Tuna program with `export def <app_name> req = ...`.";
+    "  - `req` is a record with fields: `req.method` (\"GET\" or \"POST\"), `req.path`, `req.query`, `req.body`, `req.user`, `req.is_admin`.";
+    "  - Return an HTML string starting with `<div`, `<h1`, `<section`, `<style`, or `<html` (auto-wrapped in Pricklypear's dark UI), OR `<\"html\" | \"...\">`, OR `<\"redirect\" | \"/live/" ++ user ++ "/<app_name>\">`.";
+    "  - TUNA SYNTAX RULES (important — do NOT write OCaml/JS syntax):";
+    "    * String concatenation is `++` (NOT `^` or `+`).";
+    "    * Equality is `==` and `!=` (NOT `=` or `<>`).";
+    "    * Unit / empty value is `<>`. Lists use semicolons: `[1; 2; 3]` and cons `x :: xs`.";
+    "    * Branching: `match expr with | pat -> body | _ -> fallback` or `if cond then a else b`.";
+    "    * Built-in primitives available without imports: `prim(\"bytes.len\", s)`, `prim(\"bytes.slice\", s, off, len)`, `prim(\"bytes.concat\", a, b)`, `prim(\"bytes.find\", hay, needle)`, `prim(\"int.to_bytes\", n)`, `prim(\"bytes.to_int\", s)`, `prim(\"store.get_root\", key)`, `prim(\"store.get\", hash)`, `prim(\"store.put\", val)`, `prim(\"store.cas_root\", key, prev, hash)`.";
+    "  - PERSISTING APP STATE IN CAS (always scope under `data/u/" ++ user ++ "/<app_name>`):";
+    "    * Load: `match prim(\"store.get_root\", \"data/u/" ++ user ++ "/<app>\") with | <true, h> -> (match prim(\"store.get\", h) with | <true, v> -> v | _ -> []) | _ -> []`";
+    "    * Save: `let prev = prim(\"store.get_root\", \"data/u/" ++ user ++ "/<app>\") in let h = prim(\"store.put\", next_val) in prim(\"store.cas_root\", \"data/u/" ++ user ++ "/<app>\", prev, h)`";
+    "  - MINIMAL WORKING EXAMPLE:";
+    "    ```tuna";
+    "    export def counter req =";
+    "      let key = \"data/u/" ++ user ++ "/counter\" in";
+    "      let cur = match prim(\"store.get_root\", key) with | <true, h> -> (match prim(\"store.get\", h) with | <true, n> -> n | _ -> 0) | _ -> 0 in";
+    "      let next = if req.method == \"POST\" then cur + 1 else cur in";
+    "      let _ = if req.method == \"POST\" then let p = prim(\"store.get_root\", key) in prim(\"store.cas_root\", key, p, prim(\"store.put\", next)) else false in";
+    "      \"<div class=\\\"card\\\"><h1>Counter: \" ++ prim(\"int.to_bytes\", next) ++ \"</h1><form method=\\\"post\\\" action=\\\"/live/" ++ user ++ "/counter\\\"><button type=\\\"submit\\\">+1</button></form></div>\"";
+    "    ```";
+    "Step 2 — Call `tuna_compile` with your Tuna source.";
+    "Step 3 — ALWAYS call `live_test` with `def=\"<app_name>\"` (and `method=\"GET\"`, plus `method=\"POST\"` if interactive) to verify the compiled handler executes cleanly without trapping or errors. If it fails, fix the source and recompile before replying.";
+    "Step 4 — Reply concisely with the live URL `/live/" ++ user ++ "/<app_name>` (or `/notes/<doc_id>` for notes) and a brief summary of what you created."
+  ]
 
 def ew_str_or k obj fallback =
   match jget_str k obj with
@@ -65,7 +110,16 @@ def ew_store_save rname val =
   if prim("store.cas_root", rname, prev, h) then <"ok" | h>
   else <"err" | "cas_conflict">
 
-def ew_step_pure fn_val arg_val =
+def ew_root_allowed_for user rname =
+  if bytes_starts_with "vault/" rname then false
+  else
+    bytes_starts_with ("data/u/" ++ user ++ "/") rname
+    || bytes_starts_with ("data.u." ++ user ++ ".") rname
+    || bytes_starts_with ("live/" ++ user ++ "/") rname
+    || bytes_starts_with ("branch/" ++ user ++ "/") rname
+    || bytes_starts_with ("erde/u/" ++ user ++ "/") rname
+
+def ew_step_sandbox user fn_val arg_val =
   let init_vm = <"vm" | "run", fn_val, arg_val, <>, <>> in
   let rec go rounds vm_st =
     if rounds <= 0 then <"err" | "budget_exceeded">
@@ -76,7 +130,23 @@ def ew_step_pure fn_val arg_val =
       | <"vm" | "pending", "image.defs", _, s, d> ->
           go (rounds - 1) (<"vm" | "deliver", prim("image.defs", <>), <>, s, d>)
       | <"vm" | "pending", "image.resolve", nm, s, d> when ew_probe_bytes nm ->
-          go (rounds - 1) (<"vm" | "deliver", prim("image.resolve", nm), <>, s, d>)
+          if bytes_starts_with "pp_os_vault_" nm then <"err" | "capability_denied:vault_export">
+          else go (rounds - 1) (<"vm" | "deliver", prim("image.resolve", nm), <>, s, d>)
+      | <"vm" | "pending", "store.get_root", rname, s, d> when ew_probe_bytes rname ->
+          if ew_root_allowed_for user rname then
+            go (rounds - 1) (<"vm" | "deliver", prim("store.get_root", rname), <>, s, d>)
+          else <"err" | "capability_denied:store.get_root:" ++ rname>
+      | <"vm" | "pending", "store.get", h, s, d> when ew_probe_bytes h ->
+          go (rounds - 1) (<"vm" | "deliver", prim("store.get", h), <>, s, d>)
+      | <"vm" | "pending", "store.put", v, s, d> ->
+          go (rounds - 1) (<"vm" | "deliver", prim("store.put", v), <>, s, d>)
+      | <"vm" | "pending", "store.cas_root", payload, s, d> ->
+          (match payload with
+           | <rname, <prev, next_h>> when ew_probe_bytes rname ->
+               if ew_root_allowed_for user rname then
+                 go (rounds - 1) (<"vm" | "deliver", prim("store.cas_root", rname, prev, next_h), <>, s, d>)
+               else <"err" | "capability_denied:store.cas_root:" ++ rname>
+           | _ -> <"err" | "bad_arg:store.cas_root">)
       | <"vm" | "pending", op, _, _, _> -> <"err" | "capability_denied:" ++ op>
       | <"vm" | "trapped", msg, _, _, _> ->
           <"err" | "trapped:" ++ ew_render_val msg>
@@ -84,7 +154,7 @@ def ew_step_pure fn_val arg_val =
   in
   go 12 init_vm
 
-def ew_tool_tuna_eval src =
+def ew_tool_tuna_eval user src =
   let trimmed = bytes_trim src in
   if bytes_len trimmed == 0 then <"err" | "empty expr">
   else
@@ -101,7 +171,7 @@ def ew_tool_tuna_eval src =
     match comp with
     | <"err" | e> -> <"err" | e>
     | <"ok" | thunk> ->
-        (match ew_step_pure thunk <> with
+        (match ew_step_sandbox user thunk <> with
          | <"ok" | val> -> <"ok" | ew_render_val val>
          | <"err" | e> -> <"err" | e>)
 
@@ -128,7 +198,148 @@ def ew_tool_tuna_compile user src =
         | _ :: rest -> save rest idx urls
       in
       save defs cur_idx []
+  | <false, err_msg> -> <"err" | "compile_error: " ++ ew_render_val err_msg>
   | _ -> <"err" | "compile_error">
+
+def ew_tool_live_list user =
+  let idx_root = "live/" ++ user ++ "/index" in
+  let items = match prim("store.get_root", idx_root) with
+    | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+    | _ -> []
+  in
+  let fmt = fn kv ->
+    match kv with
+    | <dname, _dh> ->
+        let src_info = match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname) with
+          | <true, dh2> ->
+              (match prim("store.get", dh2) with
+               | <true, <"live_def" | _n, src, _f>> ->
+                   let n = bytes_len src in
+                   if n > 240 then bytes_slice src 0 240 ++ "..." else src
+               | _ -> "")
+          | _ -> ""
+        in
+        "/live/" ++ user ++ "/" ++ dname ++ " :: " ++ src_info
+    | _ -> ""
+  in
+  if items == [] then <"ok" | "no live apps compiled yet for " ++ user>
+  else <"ok" | bytes_join "\n" (list_map fmt items)>
+
+def ew_tool_live_test user tinp =
+  let dname = bytes_trim (ew_str_or "def" tinp "") in
+  let meth = ew_str_or "method" tinp "GET" in
+  let query = ew_str_or "query" tinp "" in
+  let body = ew_str_or "body" tinp "" in
+  if dname == "" then <"err" | "missing def name">
+  else
+    match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname) with
+    | <true, dh> ->
+        (match prim("store.get", dh) with
+         | <true, <"live_def" | _n, _src, fn_val>> ->
+             let req_rec = { method = meth; path = "/live/" ++ user ++ "/" ++ dname;
+                             query = query; body = body; user = user; is_admin = false } in
+             (match ew_step_sandbox user fn_val req_rec with
+              | <"ok" | val> ->
+                  let out = match val with
+                    | <"html" | s> when ew_probe_bytes s -> "html: " ++ s
+                    | <"json" | s> when ew_probe_bytes s -> "json: " ++ s
+                    | <"text" | s> when ew_probe_bytes s -> "text: " ++ s
+                    | <"redirect" | loc> when ew_probe_bytes loc -> "redirect: " ++ loc
+                    | _ -> ew_render_val val
+                  in
+                  let clipped = if bytes_len out > 600 then bytes_slice out 0 600 ++ "..." else out in
+                  <"ok" | "PASS " ++ meth ++ " /live/" ++ user ++ "/" ++ dname ++ " -> " ++ clipped>
+              | <"err" | e> -> <"err" | "runtime_error: " ++ e>)
+         | _ -> <"err" | "corrupt_live_def:" ++ dname>)
+    | _ -> <"err" | "live_def_not_found:" ++ dname>
+
+def ew_indent n =
+  let rec go k acc = if k <= 0 then acc else go (k - 1) ("  " ++ acc) in
+  go n ""
+
+def ew_body_text b =
+  match b with
+  | <"inline" | s> -> s
+  | <"sha256" | h> -> "sha256:" ++ h
+  | _ -> ""
+
+def rec ew_fmt_note_node depth node =
+  let nid = tcvm_pp_notes_node_id node in
+  let title = tcvm_pp_notes_node_title node in
+  let body = ew_body_text (tcvm_pp_notes_node_body node) in
+  let st = tcvm_pp_notes_node_state node in
+  let tags = tcvm_pp_notes_node_tags node in
+  let kids = tcvm_pp_notes_node_kids node in
+  let st_pfx = if st == "" || st == "none" then "" else "[" ++ st ++ "] " in
+  let tag_sfx = if tags == [] then "" else " #" ++ bytes_join " #" tags in
+  let body_sfx = if body == "" then "" else " — " ++ body in
+  let line = ew_indent depth ++ "- (" ++ nid ++ ") " ++ st_pfx ++ title ++ tag_sfx ++ body_sfx in
+  let kid_lines = list_map (fn k -> ew_fmt_note_node (depth + 1) k) kids in
+  if kid_lines == [] then line else line ++ "\n" ++ bytes_join "\n" kid_lines
+
+def ew_tool_notes_list user =
+  match tcvm_pp_notes_docs_list user with
+  | <"ok" | docs> ->
+      if docs == [] then <"ok" | "no notes yet (call notes_write with doc_id and title to create one)">
+      else
+        let fmt = fn d ->
+          match tcvm_pp_notes_doc_get user d with
+          | <"ok" | doc> ->
+              let t = tcvm_pp_notes_node_title (tcvm_pp_notes_doc_root_of doc) in
+              d ++ " (/notes/" ++ d ++ "): " ++ t
+          | _ -> d ++ " (/notes/" ++ d ++ ")"
+        in
+        <"ok" | bytes_join "\n" (list_map fmt docs)>
+  | _ -> <"err" | "notes_list_failed">
+
+def ew_tool_notes_read user doc_id =
+  let d = bytes_trim doc_id in
+  if d == "" then <"err" | "missing doc_id">
+  else
+    match tcvm_pp_notes_doc_get user d with
+    | <"ok" | doc> ->
+        let root = tcvm_pp_notes_doc_root_of doc in
+        <"ok" | "doc=/notes/" ++ d ++ "\n" ++ ew_fmt_note_node 0 root>
+    | _ -> <"err" | "note_not_found:" ++ d>
+
+def ew_csv_tags s =
+  let raw = bytes_split "," s in
+  list_filter (fn t -> t != "") (list_map bytes_trim raw)
+
+def ew_tool_notes_write user tinp =
+  let doc_id = bytes_trim (ew_str_or "doc_id" tinp "") in
+  let title = bytes_trim (ew_str_or "title" tinp "") in
+  let node_id = bytes_trim (ew_str_or "node_id" tinp "") in
+  let parent_id = ew_str_or "parent_id" tinp "root" in
+  let body = ew_str_or "body" tinp "" in
+  let state = ew_str_or "state" tinp "none" in
+  let tags = ew_csv_tags (ew_str_or "tags" tinp "") in
+  if doc_id == "" || title == "" then <"err" | "doc_id and title are required">
+  else
+    let ensured =
+      match tcvm_pp_notes_doc_get user doc_id with
+      | <"ok" | _> -> <"ok" | "exists">
+      | _ ->
+          (match tcvm_pp_notes_doc_create user doc_id title with
+           | <"ok" | _> -> <"ok" | "created">
+           | _ -> <"err" | "create_failed">)
+    in
+    match ensured with
+    | <"err" | e> -> <"err" | e>
+    | <"ok" | st_tag> ->
+        if node_id == "" && st_tag == "created" && body == "" then
+          <"ok" | "created note /notes/" ++ doc_id ++ " (" ++ title ++ ")">
+        else
+          let eff_nid =
+            if node_id != "" then node_id
+            else "n-" ++ bytes_slice (bytes_sha256 (doc_id ++ ":" ++ title ++ ":" ++ body)) 0 8
+          in
+          (match tcvm_pp_notes_doc_add_node user doc_id parent_id eff_nid title body state tags with
+           | <"ok" | _> ->
+               <"ok" | "wrote node " ++ eff_nid ++ " to /notes/" ++ doc_id>
+           | <"err" | tag, _> -> <"err" | "notes_add_failed:" ++ tag>
+           | <"err" | tag> -> <"err" | "notes_add_failed:" ++ tag>
+           | _ -> <"err" | "notes_add_failed">)
 
 export def pp_os_erde_tools =
   let empty_schema = jobj [<"type", jstr "object">; <"properties", jobj []>] in
@@ -150,55 +361,120 @@ export def pp_os_erde_tools =
   let comp_schema = jobj [
     <"type", jstr "object">;
     <"properties", jobj [
-      <"src", jobj [<"type", jstr "string">; <"description", jstr "Tuna program with export def handlers">]>
+      <"src", jobj [<"type", jstr "string">; <"description", jstr "Complete Tuna program with export def <app_name> req = ...">]>
     ]>;
     <"required", jarr [jstr "src"]>
+  ] in
+  let test_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"def", jobj [<"type", jstr "string">; <"description", jstr "Live app def name to test">]>;
+      <"method", jobj [<"type", jstr "string">; <"description", jstr "HTTP method (GET or POST)">]>;
+      <"query", jobj [<"type", jstr "string">; <"description", jstr "Optional URL query string">]>;
+      <"body", jobj [<"type", jstr "string">; <"description", jstr "Optional POST form body">]>
+    ]>;
+    <"required", jarr [jstr "def"]>
+  ] in
+  let notes_read_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"doc_id", jobj [<"type", jstr "string">; <"description", jstr "Note document slug (e.g. daily-2026-12-28)">]>
+    ]>;
+    <"required", jarr [jstr "doc_id"]>
+  ] in
+  let notes_write_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"doc_id", jobj [<"type", jstr "string">; <"description", jstr "Note document slug (a-z, 0-9, -, _; created if missing)">]>;
+      <"title", jobj [<"type", jstr "string">; <"description", jstr "Document title (if new) or outline node heading">]>;
+      <"node_id", jobj [<"type", jstr "string">; <"description", jstr "Optional child node ID; leave empty to auto-generate or only create doc">]>;
+      <"parent_id", jobj [<"type", jstr "string">; <"description", jstr "Parent node ID (defaults to root)">]>;
+      <"body", jobj [<"type", jstr "string">; <"description", jstr "Optional node body text">]>;
+      <"state", jobj [<"type", jstr "string">; <"description", jstr "Optional state: none, todo, or done">]>;
+      <"tags", jobj [<"type", jstr "string">; <"description", jstr "Optional comma-separated tags (e.g. project,focus)">]>
+    ]>;
+    <"required", jarr [jstr "doc_id"; jstr "title"]>
   ] in
   let cas_schema = jobj [
     <"type", jstr "object">;
     <"properties", jobj [
-      <"root", jobj [<"type", jstr "string">; <"description", jstr "CAS root name to inspect">]>
+      <"root", jobj [<"type", jstr "string">; <"description", jstr "User-scoped CAS root name to inspect">]>
     ]>;
     <"required", jarr [jstr "root"]>
   ] in
   [
+    <"tool_def" | "notes_list", "List all Roam note documents in /notes for the current user", empty_schema>;
+    <"tool_def" | "notes_read", "Read the full outline tree of a Roam note document in /notes", notes_read_schema>;
+    <"tool_def" | "notes_write", "Create a Roam note document or append an outline node (with optional body, todo/done state, tags) in /notes", notes_write_schema>;
+    <"tool_def" | "tuna_compile", "Compile a Tuna program and mount live /live/<user>/<def> web app routes in CAS", comp_schema>;
+    <"tool_def" | "live_test", "Execute a compiled /live/<user>/<def> handler with a simulated GET/POST request to verify it works", test_schema>;
+    <"tool_def" | "live_list", "List all compiled /live/<user>/* apps and preview their Tuna source code", empty_schema>;
+    <"tool_def" | "tuna_eval", "Compile and evaluate a Tuna ML or Lisp expression in-VM", eval_schema>;
     <"tool_def" | "image_defs", "List exported definitions booted in the live Pricklypear OS image", empty_schema>;
     <"tool_def" | "image_call", "Invoke an exported function from any booted .tpack package", call_schema>;
-    <"tool_def" | "tuna_eval", "Compile and evaluate a Tuna ML or Lisp expression in-VM", eval_schema>;
-    <"tool_def" | "tuna_compile", "Compile a Tuna program and mount live /live/<user>/<def> routes in CAS", comp_schema>;
-    <"tool_def" | "cas_get", "Read the current hash and value summary of a CAS root", cas_schema>
+    <"tool_def" | "cas_get", "Read the current hash and value summary of a user-scoped CAS root", cas_schema>
   ]
 
 export def pp_os_erde_tool_names =
-  ["image_defs"; "image_call"; "tuna_eval"; "tuna_compile"; "cas_get"]
+  [
+    "notes_list"; "notes_read"; "notes_write";
+    "tuna_compile"; "live_test"; "live_list";
+    "tuna_eval"; "image_defs"; "image_call"; "cas_get"
+  ]
 
 export def pp_os_erde_exec_tool user tname tinp =
   match tname with
+  | "notes_list" ->
+      ew_tool_notes_list user
+  | "notes_read" ->
+      ew_tool_notes_read user (ew_str_or "doc_id" tinp "")
+  | "notes_write" ->
+      ew_tool_notes_write user tinp
+  | "tuna_compile" ->
+      ew_tool_tuna_compile user (ew_str_or "src" tinp "")
+  | "live_test" ->
+      ew_tool_live_test user tinp
+  | "live_list" ->
+      ew_tool_live_list user
+  | "tuna_eval" ->
+      ew_tool_tuna_eval user (ew_str_or "expr" tinp "")
   | "image_defs" ->
       let defs = sort_bytes (dedup (prim("image.defs", <>))) in
       <"ok" | "count=" ++ int_to_bytes (list_len defs) ++ " defs=" ++ bytes_join "," defs>
   | "image_call" ->
       let def_name = ew_str_or "def" tinp "" in
       let arg = ew_str_or "arg" tinp "" in
-      (match prim("image.resolve", def_name) with
-       | <true, fn_val> ->
-           (match ew_step_pure fn_val arg with
-            | <"ok" | val> -> <"ok" | ew_render_val val>
-            | <"err" | e> -> <"err" | e>)
-       | _ -> <"err" | "def_not_found:" ++ def_name>)
-  | "tuna_eval" ->
-      ew_tool_tuna_eval (ew_str_or "expr" tinp "")
-  | "tuna_compile" ->
-      ew_tool_tuna_compile user (ew_str_or "src" tinp "")
+      if bytes_starts_with "pp_os_vault_" def_name then <"err" | "capability_denied:vault_export">
+      else
+        (match prim("image.resolve", def_name) with
+         | <true, fn_val> ->
+             (match ew_step_sandbox user fn_val arg with
+              | <"ok" | val> -> <"ok" | ew_render_val val>
+              | <"err" | e> -> <"err" | e>)
+         | _ -> <"err" | "def_not_found:" ++ def_name>)
   | "cas_get" ->
       let root = ew_str_or "root" tinp "" in
-      (match prim("store.get_root", root) with
-       | <true, h> ->
-           (match prim("store.get", h) with
-            | <true, v> -> <"ok" | "hash=" ++ h ++ " val=" ++ ew_render_val v>
-            | _ -> <"ok" | "hash=" ++ h>)
-       | _ -> <"err" | "root_not_found:" ++ root>)
+      if not (ew_root_allowed_for user root) then
+        <"err" | "capability_denied:cas_get:" ++ root>
+      else
+        (match prim("store.get_root", root) with
+         | <true, h> ->
+             (match prim("store.get", h) with
+              | <true, v> -> <"ok" | "hash=" ++ h ++ " val=" ++ ew_render_val v>
+              | _ -> <"ok" | "hash=" ++ h>)
+         | _ -> <"err" | "root_not_found:" ++ root>)
   | _ -> <"err" | "unknown_tool:" ++ tname>
+
+export def pp_os_erde_exec_tool_json json_arg =
+  match json_parse json_arg with
+  | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
+  | <"ok" | doc> ->
+      let user = ew_str_or "user" doc "admin" in
+      let tname = ew_str_or "tool" doc "" in
+      let tinp = match json_get "input" doc with | <"some" | v> -> v | _ -> jobj [] in
+      (match pp_os_erde_exec_tool user tname tinp with
+       | <"ok" | out> -> json_encode (jobj [<"ok", jbool true>; <"output", jstr out>])
+       | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
 
 def ew_runtime_llm_cfg cfg =
   match cfg with
@@ -227,13 +503,13 @@ export def pp_os_erde_worker_tick user =
            "err:" ++ tid
        | <"some" | hist, prompt> ->
            let llm_cfg = ew_runtime_llm_cfg (erde_thread_get_llm_cfg ns) in
-           let policy = erde_thread_get_policy ns ew_default_policy in
+           let policy = erde_thread_get_policy ns (ew_default_policy_for who) in
            let actor = "assistant:" ++ tid in
            let grants = erde_make_tool_grants actor "pricklypear-os" pp_os_erde_tool_names in
            let on_llm = fn _cfg -> erde_thread_set_status ns tid "running" "Calling model..." in
            let on_tool = fn tname summary -> erde_thread_append_trace ns tid "tool" ("Tool: " ++ tname) summary in
            let exec_fn = fn tname tinp -> pp_os_erde_exec_tool who tname tinp in
-           (match erde_run_turn_live actor 6 32000 llm_cfg policy pp_os_erde_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
+           (match erde_run_turn_live actor 10 32000 llm_cfg policy pp_os_erde_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
             | <"ok" | reply> ->
                 let clean = if bytes_len reply == 0 then "(empty reply)" else reply in
                 let _ = erde_thread_complete ns tid clean in
@@ -243,11 +519,17 @@ export def pp_os_erde_worker_tick user =
                 "err:" ++ tid))
 
 spec pp_os_erde_tools
-  "Exposes 5 OS tools and rewrites USER:<slot> profile key references to Law-2 USER_KEY."
+  "Exposes 10 OS/Roam/App-builder tools, enforces user CAS isolation, and rewrites USER:<slot> to Law-2 USER_KEY."
   status implemented
   caps []
   accept "tool list and tool names align" =
-    list_len pp_os_erde_tools == 5 && list_len pp_os_erde_tool_names == 5
+    list_len pp_os_erde_tools == 10 && list_len pp_os_erde_tool_names == 10
+  accept "enforces per-user CAS root isolation" =
+    ew_root_allowed_for "alice" "data/u/alice/habits"
+    && ew_root_allowed_for "alice" "data.u.alice.notes.docs"
+    && not (ew_root_allowed_for "alice" "vault/system/pubkey")
+    && not (ew_root_allowed_for "alice" "data/u/admin/secret")
+    && not (ew_root_allowed_for "alice" "os/identities")
   accept "rewrites USER:<slot> to Law-2 USER_KEY while preserving host env names" =
     ew_runtime_llm_cfg (<"llm_cfg" | "openai", "https://x", "m", "USER:openai", 4096>)
       == <"llm_cfg" | "openai", "https://x", "m", "USER_KEY", 4096>

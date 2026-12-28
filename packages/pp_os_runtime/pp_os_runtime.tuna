@@ -366,11 +366,29 @@ def pp_os_store_write_allowed ident root_name =
   else if ident.is_admin then true
   else
     let pfx1 = "data/u/" ++ ident.name ++ "/" in
-    let pfx2 = "branch/" ++ ident.name ++ "/" in
-    let pfx3 = "live/" ++ ident.name ++ "/" in
+    let pfx2 = "data.u." ++ ident.name ++ "." in
+    let pfx3 = "branch/" ++ ident.name ++ "/" in
+    let pfx4 = "live/" ++ ident.name ++ "/" in
     bytes_starts_with pfx1 root_name
     || bytes_starts_with pfx2 root_name
     || bytes_starts_with pfx3 root_name
+    || bytes_starts_with pfx4 root_name
+
+def pp_os_store_read_allowed ident root_name =
+  if bytes_starts_with "vault/" root_name then false
+  else if ident.is_admin then true
+  else
+    let pfx1 = "data/u/" ++ ident.name ++ "/" in
+    let pfx2 = "data.u." ++ ident.name ++ "." in
+    let pfx3 = "branch/" ++ ident.name ++ "/" in
+    let pfx4 = "live/" ++ ident.name ++ "/" in
+    let pfx5 = "erde/u/" ++ ident.name ++ "/" in
+    bytes_starts_with pfx1 root_name
+    || bytes_starts_with pfx2 root_name
+    || bytes_starts_with pfx3 root_name
+    || bytes_starts_with pfx4 root_name
+    || bytes_starts_with pfx5 root_name
+    || bytes_starts_with "branch/system/" root_name
 
 def pp_os_handle_effect ident op payload =
   match op with
@@ -388,7 +406,9 @@ def pp_os_handle_effect ident op payload =
   | "store.get_root" ->
       if pp_os_probe_bytes payload then
         if bytes_starts_with "vault/" payload then <"err" | "capability_denied:vault">
-        else <"ok" | prim("store.get_root", payload), "store.get_root:" ++ payload>
+        else if pp_os_store_read_allowed ident payload then
+          <"ok" | prim("store.get_root", payload), "store.get_root:" ++ payload>
+        else <"err" | "capability_denied:store.get_root:" ++ payload>
       else <"err" | "bad_arg:store.get_root">
   | "store.put" ->
       <"ok" | prim("store.put", payload), "store.put">
@@ -621,17 +641,18 @@ def pp_os_header ident active_path =
     else
       "<form method=\"post\" action=\"/logout\" class=\"pp-inline-form\"><button type=\"submit\" class=\"pp-btn-ghost\">Sign out</button></form>"
   in
+  let admin_link = if ident.is_admin then pp_os_nav_link active_path "/users" "Users" else "" in
   "<header class=\"pp-os-bar\">"
-  ++ "<a class=\"brand\" href=\"/os\">Pricklypear OS v" ++ pp_os_version ++ "</a>"
-  ++ pp_os_nav_link active_path "/" "Filmstrip"
-  ++ pp_os_nav_link active_path "/feedback" "Feedback"
-  ++ pp_os_nav_link active_path "/erde" "Erde Agent"
-  ++ pp_os_nav_link active_path "/profile" "Profile &amp; Keys"
-  ++ pp_os_nav_link active_path "/repl" "Live Interpreter"
-  ++ pp_os_nav_link active_path "/os" "OS Console"
+  ++ "<a class=\"brand\" href=\"/\">Pricklypear</a>"
+  ++ pp_os_nav_link active_path "/" "Studio"
+  ++ pp_os_nav_link active_path "/notes" "Notes"
+  ++ pp_os_nav_link active_path "/pads" "Pads"
+  ++ pp_os_nav_link active_path "/erde" "Erde"
+  ++ pp_os_nav_link active_path "/repl" "REPL"
   ++ pp_os_nav_link active_path "/packages" "Packages"
-  ++ pp_os_nav_link active_path "/code" "Code"
-  ++ "<span class=\"pp-acct\"><span class=\"badge\">user: " ++ pp_os_html_esc who ++ "</span>" ++ acct_action ++ "</span>"
+  ++ pp_os_nav_link active_path "/profile" "Keys"
+  ++ admin_link
+  ++ "<span class=\"pp-acct\"><span class=\"badge\">" ++ pp_os_html_esc who ++ "</span>" ++ acct_action ++ "</span>"
   ++ "</header>"
 
 def pp_os_feedback_widget_tag ident active_path =
@@ -1272,15 +1293,21 @@ def pp_os_result_to_http ident active_path val =
       tcvm_pricklypear_resp_html 200 (pp_os_decorate_html ident active_path body)
   | <"json" | body> when pp_os_probe_bytes body -> tcvm_pricklypear_resp_json 200 body
   | <"text" | body> when pp_os_probe_bytes body -> tcvm_pricklypear_resp_text 200 body
+  | <"redirect" | loc> when pp_os_probe_bytes loc -> tcvm_pricklypear_resp_redirect loc
   | <"resp" | status, ctype, body> when pp_os_probe_bytes ctype && pp_os_probe_bytes body ->
       tcvm_pricklypear_resp_new status [<"Content-Type", ctype>] body
   | _ ->
       let s = pp_os_display_val val in
-      if bytes_starts_with "<!doctype" (ascii_lower (bytes_trim s))
-         || bytes_starts_with "<html" (ascii_lower (bytes_trim s))
-         || bytes_starts_with "<h1" (ascii_lower (bytes_trim s))
-         || bytes_starts_with "<div" (ascii_lower (bytes_trim s)) then
-        tcvm_pricklypear_resp_html 200 (pp_os_page_at active_path "Live Handler" ident s)
+      let low = ascii_lower (bytes_trim s) in
+      if bytes_starts_with "<!doctype" low
+         || bytes_starts_with "<html" low
+         || bytes_starts_with "<h1" low
+         || bytes_starts_with "<div" low
+         || bytes_starts_with "<section" low
+         || bytes_starts_with "<main" low
+         || bytes_starts_with "<style" low
+         || bytes_starts_with "<form" low then
+        tcvm_pricklypear_resp_html 200 (pp_os_page_at active_path "Live App" ident s)
       else tcvm_pricklypear_resp_text 200 s
 
 def pp_os_make_req_record req ident =
@@ -1379,7 +1406,7 @@ def pp_os_render_erde_page ident notice_html =
     let th = erde_thread_load ns ident.name in
     let pend = erde_thread_list_pending ns in
     let cfg = erde_thread_get_llm_cfg ns in
-    let pol = erde_thread_get_policy ns pp_os_erde_default_policy in
+    let pol = erde_thread_get_policy ns "" in
     let <wire, base_url, model, key_name, max_tok> =
       match cfg with
       | <"llm_cfg" | w, bu, m, kn, mt> -> <w, bu, m, kn, mt>
@@ -1430,7 +1457,7 @@ def pp_os_render_erde_page ident notice_html =
       ++ "<label>Model<input name=\"model\" value=\"" ++ pp_os_html_esc model ++ "\"></label>"
       ++ "<label>Vault Key Env Name<input name=\"key_env\" value=\"" ++ pp_os_html_esc key_name ++ "\"></label>"
       ++ "<label>Max Tokens<input name=\"max_tokens\" value=\"" ++ int_to_bytes max_tok ++ "\"></label>"
-      ++ "<label>System Policy<textarea name=\"policy\" rows=\"2\">" ++ pp_os_html_esc pol ++ "</textarea></label>"
+      ++ "<label>Custom System Policy Override (optional)<textarea name=\"policy\" rows=\"2\" placeholder=\"Leave blank to use built-in Pi + Roam App-Builder &amp; Notes protocol\">" ++ pp_os_html_esc pol ++ "</textarea></label>"
       ++ "<button type=\"submit\">Save Config</button></form></div>"
       ++ "</div>"
       ++ "<h2>Conversation</h2>" ++ msgs_html
@@ -1671,6 +1698,19 @@ def pp_os_render_profile_page ident notice_html =
     in
     pp_os_page_at "/profile" "Profile & Keys" ident body
 
+def pp_os_activate_provider_key ident slot prov =
+  let ns = pp_os_erde_ns ident in
+  let clean_slot = ascii_lower (bytes_trim slot) in
+  let clean_prov = ascii_lower (bytes_trim prov) in
+  let <wire, base_url, model> =
+    match clean_prov with
+    | "anthropic" -> <"anthropic", "https://api.anthropic.com", "claude-sonnet-4-20250514">
+    | "openai" -> <"openai", "https://api.openai.com", "gpt-4o">
+    | "openrouter" -> <"openai", "https://openrouter.ai/api", "anthropic/claude-sonnet-4">
+    | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text">
+  in
+  erde_thread_set_llm_cfg ns wire base_url model ("USER:" ++ clean_slot) 4096
+
 def pp_os_handle_profile_put req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json false
   else
@@ -1685,6 +1725,13 @@ def pp_os_handle_profile_put req ident is_json =
     in
     match pp_os_vault_put_key ident.name slot prov secret with
     | <"ok" | meta> ->
+        let cur_cfg = erde_thread_get_llm_cfg (pp_os_erde_ns ident) in
+        let cur_ke = match cur_cfg with | <"llm_cfg" | _, _, _, ke, _> -> ke | _ -> "" in
+        let _ =
+          if not (bytes_starts_with "USER:" cur_ke) then
+            pp_os_activate_provider_key ident slot prov
+          else true
+        in
         if is_json then
           tcvm_pricklypear_resp_json 200 (json_encode (jobj [
             <"ok", jbool true>;
@@ -2657,6 +2704,348 @@ def pp_os_render_filmstrip_showcase req ident =
   ++ "</body></html>"
 
 -- ============================================================================
+-- 6d. Pi + Roam Studio Home (`/`), New-User Welcome (`/welcome`), Live Apps API
+--     (`/api/live`), and Multi-User Admin & Invites UI (`/users`, `/invites/redeem`)
+-- ============================================================================
+
+def pp_os_handle_api_live ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let idx = pp_os_live_list ident.name in
+    let mk = fn kv ->
+      match kv with
+      | <dname, dh> ->
+          jobj [
+            <"name", jstr dname>;
+            <"url", jstr ("/live/" ++ ident.name ++ "/" ++ dname)>;
+            <"hash", jstr (pp_os_short12 dh)>
+          ]
+      | _ -> jobj []
+    in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+      <"ok", jbool true>;
+      <"user", jstr ident.name>;
+      <"apps", jarr (list_map mk idx)>
+    ]))
+
+def pp_os_render_welcome_page ident =
+  let body =
+    "<div style=\"max-width:780px;margin:1.5rem auto\">"
+    ++ "<div class=\"card\" style=\"padding:1.75rem;margin-bottom:1.25rem;border-color:#264f78\">"
+    ++ "<p><span class=\"badge\" style=\"color:#7ee787;border-color:#238636\">Tree Calculus VM · Pi + Roam</span></p>"
+    ++ "<h1 style=\"font-size:1.85rem;margin-bottom:.6rem\">Welcome to Pricklypear</h1>"
+    ++ "<p style=\"font-size:1.02rem;color:#c9d1d9;margin-top:0\">A self-hosted knowledge workspace and agentic OS that can <strong>edit itself</strong>. "
+    ++ "Your outlines, live Tuna web apps, and AI agent threads all live in one content-addressed tree store — with capability-separated keys and zero restarts.</p>"
+    ++ "<div class=\"grid\" style=\"margin-top:1rem\">"
+    ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Roam Outliner</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Rose-tree notes, folding, TODOs, tags, and immutable CAS history.</p></div>"
+    ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Self-Extending Apps</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Ask Erde to build a live app or write Tuna in the REPL — mounted instantly at <code>/live/&lt;you&gt;/&lt;app&gt;</code>.</p></div>"
+    ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Sealed Vault</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">API keys are encrypted with X25519; the web tier holds only the public key.</p></div>"
+    ++ "</div></div>"
+    ++ "<div class=\"grid\">"
+    ++ "<div class=\"card\"><h2>Sign In</h2>"
+    ++ "<form method=\"post\" action=\"/login\">"
+    ++ "<label>Username<input name=\"username\" autocomplete=\"username\" required placeholder=\"admin\"></label>"
+    ++ "<label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>"
+    ++ "<button type=\"submit\">Enter Studio</button></form></div>"
+    ++ "<div class=\"card\"><h2>Have an Invitation?</h2>"
+    ++ "<p class=\"muted\">Each member gets their own isolated personal notes graph, code branch, sealed API key vault, and live app namespace.</p>"
+    ++ "<p><a class=\"badge\" style=\"padding:.45rem .85rem;background:#1f6feb;color:#fff;border-color:#388bfd\" href=\"/invites/redeem\">Redeem Invite Token →</a></p>"
+    ++ "</div></div></div>"
+  in
+  pp_os_page_at "/welcome" "Welcome" ident body
+
+def pp_os_studio_css =
+  "<style>"
+  ++ "body{padding:.65rem 1rem 0;height:100vh;display:flex;flex-direction:column;overflow:hidden}"
+  ++ ".pp-os-bar{margin-bottom:.6rem;padding-bottom:.5rem;flex:0 0 auto}"
+  ++ ".st-wrap{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(0,1.25fr) minmax(320px,.9fr);gap:.75rem;padding-bottom:.65rem}"
+  ++ ".st-pane{display:flex;flex-direction:column;min-height:0;background:#161b22;border:1px solid #30363d;border-radius:10px;overflow:hidden}"
+  ++ ".st-bar{display:flex;align-items:center;gap:.35rem;flex-wrap:wrap;padding:.45rem .65rem;background:#0d1117;border-bottom:1px solid #21262d;flex:0 0 auto}"
+  ++ ".st-tab{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:.24rem .6rem;font-size:.8rem;cursor:pointer;font-family:inherit;font-weight:600}"
+  ++ ".st-tab:hover{background:#30363d;color:#fff}"
+  ++ ".st-tab.active{background:#1f6feb;border-color:#58a6ff;color:#fff}"
+  ++ ".st-bar-right{margin-left:auto;display:flex;align-items:center;gap:.4rem}"
+  ++ ".st-frame{flex:1 1 auto;width:100%;height:100%;border:0;background:#0f1117}"
+  ++ ".st-apps-list{display:none;padding:1rem;overflow-y:auto;flex:1 1 auto}"
+  ++ ".st-apps-list.open{display:block}"
+  ++ ".st-agent-head{padding:.75rem .9rem;background:linear-gradient(135deg,#0d1117,#132030);border-bottom:1px solid #21262d;flex:0 0 auto}"
+  ++ ".st-agent-head h1{font-size:1.05rem;margin:0 0 .2rem;color:#7ee787}"
+  ++ ".st-agent-head p{margin:0;font-size:.8rem;color:#8b949e}"
+  ++ ".st-banner{margin:.55rem .85rem 0;padding:.5rem .7rem;border-radius:8px;background:#1c2128;border:1px solid #d29922;font-size:.78rem;color:#e3b341;flex:0 0 auto}"
+  ++ ".st-chips{display:flex;flex-wrap:wrap;gap:.35rem;padding:.55rem .85rem;border-bottom:1px solid #21262d;flex:0 0 auto}"
+  ++ ".st-chip{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:999px;padding:.22rem .6rem;font-size:.75rem;cursor:pointer;font-family:inherit}"
+  ++ ".st-chip:hover{background:#30363d;border-color:#58a6ff;color:#fff}"
+  ++ ".st-chat{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.75rem .85rem;display:flex;flex-direction:column;gap:.55rem}"
+  ++ ".st-msg{padding:.6rem .75rem;border-radius:8px;border:1px solid #30363d;background:#0d1117;font-size:.84rem;white-space:pre-wrap;word-break:break-word}"
+  ++ ".st-msg.user{border-color:#1f6feb;background:#101d2e;align-self:flex-end;max-width:92%}"
+  ++ ".st-msg.assistant{border-color:#238636;background:#0e1b16;max-width:96%}"
+  ++ ".st-msg-role{font-size:.7rem;text-transform:uppercase;letter-spacing:.05em;color:#8b949e;margin-bottom:.25rem;display:block}"
+  ++ ".st-trace{font-size:.74rem;color:#8b949e;padding:.35rem .55rem;background:#0d1117;border-left:2px solid #388bfd;border-radius:4px}"
+  ++ ".st-compose{padding:.65rem .85rem;background:#0d1117;border-top:1px solid #21262d;flex:0 0 auto}"
+  ++ ".st-compose textarea{min-height:58px;margin:0 0 .45rem;font-size:.84rem}"
+  ++ ".st-compose-row{display:flex;align-items:center;justify-content:space-between;gap:.5rem}"
+  ++ ".st-status{font-size:.76rem;color:#8b949e}"
+  ++ "@media (max-width:900px){body{height:auto;overflow:auto}.st-wrap{grid-template-columns:1fr}.st-pane{min-height:520px}}"
+  ++ "</style>"
+
+def pp_os_studio_js =
+  bytes_join "\n" [
+    "(function(){";
+    "  var cfgEl = document.getElementById('pp-studio-cfg');";
+    "  if (!cfgEl) return;";
+    "  var cfg = JSON.parse(cfgEl.textContent || '{}');";
+    "  var frame = document.getElementById('st-frame');";
+    "  var appsBox = document.getElementById('st-apps-list');";
+    "  var extLink = document.getElementById('st-open-ext');";
+    "  var chatEl = document.getElementById('st-chat');";
+    "  var statusEl = document.getElementById('st-status');";
+    "  var promptEl = document.getElementById('st-prompt');";
+    "  var sendBtn = document.getElementById('st-send');";
+    "  var clearBtn = document.getElementById('st-clear');";
+    "  var pollTimer = null;";
+    "  function hideInnerBar(){";
+    "    try {";
+    "      var doc = frame.contentDocument;";
+    "      if (!doc || !doc.head) return;";
+    "      if (!doc.getElementById('pp-embed-hide')) {";
+    "        var s = doc.createElement('style'); s.id = 'pp-embed-hide';";
+    "        s.textContent = '.pp-os-bar,#pp-fb-btn,#pp-fb-box{display:none!important}body{padding:.85rem!important}';";
+    "        doc.head.appendChild(s);";
+    "      }";
+    "    } catch(e) {}";
+    "  }";
+    "  frame.addEventListener('load', hideInnerBar);";
+    "  function setTab(mode, url){";
+    "    document.querySelectorAll('.st-tab[data-tab]').forEach(function(b){ b.classList.toggle('active', b.getAttribute('data-tab') === mode); });";
+    "    if (mode === 'apps') {";
+    "      frame.style.display = 'none'; appsBox.classList.add('open'); loadApps();";
+    "    } else {";
+    "      appsBox.classList.remove('open'); frame.style.display = 'block';";
+    "      if (url) { frame.src = url; extLink.href = url; }";
+    "    }";
+    "  }";
+    "  function openInCanvas(url){";
+    "    appsBox.classList.remove('open'); frame.style.display = 'block';";
+    "    frame.src = url; extLink.href = url;";
+    "    document.querySelectorAll('.st-tab[data-tab]').forEach(function(b){ b.classList.remove('active'); });";
+    "  }";
+    "  document.querySelectorAll('.st-tab[data-tab]').forEach(function(b){";
+    "    b.addEventListener('click', function(){ setTab(b.getAttribute('data-tab'), b.getAttribute('data-url')); });";
+    "  });";
+    "  function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }";
+    "  function linkify(text){";
+    "    return esc(text).replace(/(\\/(?:live|notes|pads|apps)\\/[A-Za-z0-9_.\\/-]+)/g, function(m){";
+    "      return '<a href=\"' + m + '\" class=\"st-canvas-link\" data-href=\"' + m + '\">' + m + '</a>';";
+    "    });";
+    "  }";
+    "  async function loadApps(){";
+    "    try {";
+    "      var r = await fetch('/api/live'); var d = await r.json();";
+    "      var apps = (d && d.apps) || [];";
+    "      if (!apps.length) {";
+    "        appsBox.innerHTML = '<h2>Your Live Self-Built Apps</h2><p class=\"empty\">No live apps compiled yet. Ask Erde on the right to build one (for example: \"Build a habit tracker app\") and it will appear here immediately.</p>';";
+    "        return;";
+    "      }";
+    "      appsBox.innerHTML = '<h2>Your Live Self-Built Apps</h2><div class=\"grid\">' + apps.map(function(a){";
+    "        return '<div class=\"card\"><h3>' + esc(a.name) + '</h3><p class=\"muted\"><code>' + esc(a.url) + '</code> · hash ' + esc(a.hash) + '</p><p><button type=\"button\" class=\"st-open-app\" data-href=\"' + esc(a.url) + '\">Open in Canvas</button> <a class=\"pp-btn-ghost\" href=\"' + esc(a.url) + '\" target=\"_blank\">New Tab</a></p></div>';";
+    "      }).join('') + '</div>';";
+    "      appsBox.querySelectorAll('.st-open-app').forEach(function(b){ b.onclick = function(){ openInCanvas(b.getAttribute('data-href')); }; });";
+    "    } catch(e) { appsBox.innerHTML = '<p class=\"err\">Could not load live apps.</p>'; }";
+    "  }";
+    "  function renderThread(th){";
+    "    var msgs = (th && th.messages) || [];";
+    "    var trace = (th && th.trace) || [];";
+    "    var st = (th && th.status) || 'idle';";
+    "    var stText = (th && th.status_text) || '';";
+    "    statusEl.textContent = st === 'idle' ? 'Ready' : (st + (stText ? ' · ' + stText : ''));";
+    "    if (!msgs.length) {";
+    "      chatEl.innerHTML = '<div class=\"st-msg assistant\"><span class=\"st-msg-role\">erde</span>Welcome to Pricklypear — an OS that can edit itself.\\n\\nWhat do you want to create? I can write structured notes in /notes, or compile and verify a new live web app mounted right at /live/' + esc(cfg.user || 'admin') + '/&lt;app&gt;.</div>';";
+    "    } else {";
+    "      var html = msgs.map(function(m){";
+    "        var role = m.role === 'user' ? 'user' : 'assistant';";
+    "        return '<div class=\"st-msg ' + role + '\"><span class=\"st-msg-role\">' + esc(m.role) + '</span>' + linkify(m.text) + '</div>';";
+    "      }).join('');";
+    "      if (trace.length) {";
+    "        html += trace.slice(-4).map(function(t){";
+    "          return '<div class=\"st-trace\"><strong>' + esc(t.label) + '</strong>: ' + esc(t.detail) + '</div>';";
+    "        }).join('');";
+    "      }";
+    "      chatEl.innerHTML = html;";
+    "      chatEl.querySelectorAll('.st-canvas-link').forEach(function(a){";
+    "        a.onclick = function(ev){ ev.preventDefault(); openInCanvas(a.getAttribute('data-href')); };";
+    "      });";
+    "      chatEl.scrollTop = chatEl.scrollHeight;";
+    "    }";
+    "    if (st === 'pending' || st === 'running') {";
+    "      if (!pollTimer) pollTimer = setInterval(refreshThread, 1500);";
+    "    } else if (pollTimer) {";
+    "      clearInterval(pollTimer); pollTimer = null; loadApps();";
+    "    }";
+    "  }";
+    "  async function refreshThread(){";
+    "    try { var r = await fetch('/api/erde/thread'); if (r.ok) renderThread(await r.json()); } catch(e) {}";
+    "  }";
+    "  async function sendPrompt(){";
+    "    var txt = (promptEl.value || '').trim();";
+    "    if (!txt) return;";
+    "    sendBtn.disabled = true; statusEl.textContent = 'Queueing...';";
+    "    try {";
+    "      var r = await fetch('/api/erde/post', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({prompt: txt}) });";
+    "      var d = await r.json();";
+    "      if (r.ok) { promptEl.value = ''; renderThread(d); }";
+    "      else statusEl.textContent = 'Error: ' + (d.error || r.status);";
+    "    } catch(e) { statusEl.textContent = 'Network error'; }";
+    "    finally { sendBtn.disabled = false; }";
+    "  }";
+    "  sendBtn.addEventListener('click', sendPrompt);";
+    "  promptEl.addEventListener('keydown', function(e){ if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); sendPrompt(); } });";
+    "  clearBtn.addEventListener('click', async function(){";
+    "    await fetch('/api/erde/clear', { method:'POST', headers:{'Content-Type':'application/json'}, body:'{}' });";
+    "    refreshThread();";
+    "  });";
+    "  document.querySelectorAll('.st-chip').forEach(function(c){";
+    "    c.addEventListener('click', function(){ promptEl.value = c.getAttribute('data-prompt') || ''; promptEl.focus(); });";
+    "  });";
+    "  refreshThread();";
+    "})();"
+  ]
+
+def pp_os_render_studio_home ident =
+  let cfg_json = json_encode (jobj [<"user", jstr ident.name>; <"is_admin", jbool ident.is_admin>]) in
+  let safe_cfg = bytes_replace "</" "<\\/" cfg_json in
+  let vault_keys = pp_os_vault_load_index ident.name in
+  let erde_cfg = erde_thread_get_llm_cfg (pp_os_erde_ns ident) in
+  let cur_ke = match erde_cfg with | <"llm_cfg" | _, _, _, ke, _> -> ke | _ -> "" in
+  let key_banner =
+    if vault_keys == [] && not (bytes_starts_with "USER:" cur_ke) then
+      "<div class=\"st-banner\">No personal LLM key sealed yet — add one at <a href=\"/profile\">Profile &amp; Keys</a> (X25519 encrypted; web server never sees it), or configure <code>TCVM_VAULT_*</code> in <code>.env</code>.</div>"
+    else ""
+  in
+  "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+  ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+  ++ "<link rel=\"icon\" href=\"/favicon.ico\" type=\"image/svg+xml\">"
+  ++ "<title>Pricklypear Studio — Pi + Roam Workspace</title>"
+  ++ pp_os_style ++ pp_os_studio_css ++ "</head><body>"
+  ++ pp_os_header ident "/"
+  ++ "<div class=\"st-wrap\">"
+  ++ "<section class=\"st-pane\" aria-label=\"Roam Canvas and Live Apps\">"
+  ++ "<div class=\"st-bar\">"
+  ++ "<button type=\"button\" class=\"st-tab active\" data-tab=\"notes\" data-url=\"/notes\">Notes</button>"
+  ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"apps\">My Live Apps</button>"
+  ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"pads\" data-url=\"/pads\">Pads</button>"
+  ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"repl\" data-url=\"/repl\">REPL</button>"
+  ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"filmstrip\" data-url=\"/filmstrip\">Filmstrip</button>"
+  ++ "<div class=\"st-bar-right\"><a id=\"st-open-ext\" class=\"pp-btn-ghost\" href=\"/notes\" target=\"_blank\">Open ↗</a></div>"
+  ++ "</div>"
+  ++ "<iframe id=\"st-frame\" class=\"st-frame\" src=\"/notes\" title=\"Workspace Canvas\"></iframe>"
+  ++ "<div id=\"st-apps-list\" class=\"st-apps-list\"></div>"
+  ++ "</section>"
+  ++ "<aside class=\"st-pane\" aria-label=\"Erde Self-Editing Agent\">"
+  ++ "<div class=\"st-agent-head\">"
+  ++ "<h1>Erde · Self-Editing Workspace Agent</h1>"
+  ++ "<p>Ask Erde to organize your Roam notes or compile a new live web app at <code>/live/" ++ pp_os_html_esc ident.name ++ "/&lt;app&gt;</code>.</p>"
+  ++ "</div>"
+  ++ key_banner
+  ++ "<div class=\"st-chips\">"
+  ++ "<button type=\"button\" class=\"st-chip\" data-prompt=\"Build a personal habit tracker web app as a live route with CAS persistence so I can add habits and check them off.\">Habit tracker app</button>"
+  ++ "<button type=\"button\" class=\"st-chip\" data-prompt=\"Create a new Roam note in /notes for today with Focus, Ideas, and Tasks sections.\">Daily Roam note</button>"
+  ++ "<button type=\"button\" class=\"st-chip\" data-prompt=\"Build a clean Pomodoro focus timer web app as a live route.\">Pomodoro app</button>"
+  ++ "<button type=\"button\" class=\"st-chip\" data-prompt=\"List my notes and live apps, and explain what I can build next.\">What can I build?</button>"
+  ++ "</div>"
+  ++ "<div id=\"st-chat\" class=\"st-chat\"></div>"
+  ++ "<div class=\"st-compose\">"
+  ++ "<textarea id=\"st-prompt\" placeholder=\"What do you want to create? (Ctrl+Enter to send)\"></textarea>"
+  ++ "<div class=\"st-compose-row\">"
+  ++ "<span id=\"st-status\" class=\"st-status\">Ready</span>"
+  ++ "<div><button type=\"button\" id=\"st-clear\" class=\"pp-btn-ghost\">Clear</button> "
+  ++ "<button type=\"button\" id=\"st-send\">Send to Erde</button></div>"
+  ++ "</div></div>"
+  ++ "</aside>"
+  ++ "</div>"
+  ++ "<script id=\"pp-studio-cfg\" type=\"application/json\">" ++ safe_cfg ++ "</script>"
+  ++ "<script src=\"/static/studio.js\" defer></script>"
+  ++ "</body></html>"
+
+def pp_os_render_users_page ident meta_csrf notice_html =
+  if ident.id == "" then
+    tcvm_pricklypear_resp_redirect "/login"
+  else if not ident.is_admin then
+    tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" false false
+  else
+    let ids = match prim("store.get_root", "os/identities") with
+      | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+      | _ -> []
+    in
+    let mk_row = fn id_rec ->
+      "<tr><td><code>" ++ pp_os_html_esc id_rec.name ++ "</code></td>"
+      ++ "<td>" ++ (if id_rec.is_admin then "<span class=\"badge\" style=\"color:#7ee787\">admin</span>" else "<span class=\"badge\">member</span>") ++ "</td>"
+      ++ "<td><code>/live/" ++ pp_os_html_esc id_rec.name ++ "/</code></td></tr>"
+    in
+    let rows = bytes_join "" (list_map mk_row ids) in
+    let body =
+      "<h1>Users &amp; Invitations</h1>"
+      ++ "<p>Pricklypear is multi-user out of the box. Every user gets their own isolated <code>/notes</code> graph, <code>&lt;user&gt;/personal</code> code branch, <code>/live/&lt;user&gt;/*</code> apps, Erde thread, and X25519 sealed key vault.</p>"
+      ++ notice_html
+      ++ "<div class=\"grid\">"
+      ++ "<div class=\"card\"><h2>Mint One-Time Invite Link</h2>"
+      ++ "<p class=\"muted\">Generate a single-use invite token and send the link to a friend or teammate.</p>"
+      ++ "<form method=\"post\" action=\"/users/invite\">"
+      ++ "<label>Role<select name=\"role\"><option value=\"member\">member (isolated workspace)</option><option value=\"admin\">admin</option></select></label>"
+      ++ "<button type=\"submit\">Create Invite Link</button></form></div>"
+      ++ "<div class=\"card\"><h2>Create User Directly</h2>"
+      ++ "<form method=\"post\" action=\"/users\">"
+      ++ "<input type=\"hidden\" name=\"csrf\" value=\"" ++ pp_os_html_esc meta_csrf ++ "\">"
+      ++ "<label>Username (a-z, 0-9, -, _)<input name=\"username\" required placeholder=\"alice\"></label>"
+      ++ "<label>Password (min 8 chars)<input name=\"password\" type=\"password\" required></label>"
+      ++ "<label><input type=\"checkbox\" name=\"admin\" value=\"on\"> Grant admin privileges</label>"
+      ++ "<button type=\"submit\">Create Account</button></form></div>"
+      ++ "</div>"
+      ++ "<h2>Registered Users (" ++ int_to_bytes (list_len ids) ++ ")</h2>"
+      ++ "<table><thead><tr><th>Username</th><th>Role</th><th>Live Apps Namespace</th></tr></thead><tbody>" ++ rows ++ "</tbody></table>"
+    in
+    tcvm_pricklypear_resp_html 200 (pp_os_page_at "/users" "Users & Invitations" ident body)
+
+def pp_os_handle_users_invite req ident meta_csrf =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let role = match bytes_trim (pp_os_form_get form "role") with | "admin" -> "admin" | _ -> "member" in
+    match pp_os_run_trusted_with_clock (fn _ -> tcvm_pricklypear_auth_invite_mint ident role 0) <> with
+    | <"ok" | <"ok" | _rec_inv, raw_tok>> ->
+        let host = pp_os_req_host req in
+        let link_path = "/invites/redeem?token=" ++ raw_tok in
+        let full_link =
+          if host == "" then link_path
+          else (if pp_os_is_https req then "https://" else "http://") ++ host ++ link_path
+        in
+        let notice =
+          "<div class=\"card\" style=\"border-color:#238636;margin-bottom:1rem\">"
+          ++ "<h3 class=\"notice\" style=\"margin-top:0\">One-Time Invite Created (" ++ pp_os_html_esc role ++ ")</h3>"
+          ++ "<p>Share this link (shown once):</p>"
+          ++ "<pre><code>" ++ pp_os_html_esc full_link ++ "</code></pre>"
+          ++ "<p class=\"muted\">Token: <code>" ++ pp_os_html_esc raw_tok ++ "</code></p></div>"
+        in
+        pp_os_render_users_page ident meta_csrf notice
+    | _ ->
+        pp_os_render_users_page ident meta_csrf "<p class=\"err\">Could not mint invitation.</p>"
+
+def pp_os_render_redeem_page req ident =
+  let pre_tok = pp_os_query_get req.query "token" in
+  let body =
+    "<div style=\"max-width:480px;margin:2rem auto\"><div class=\"card\">"
+    ++ "<h1>Redeem Invitation</h1>"
+    ++ "<p class=\"muted\">Create your personal Pricklypear account with an isolated notes graph, live apps, and Erde agent.</p>"
+    ++ "<form method=\"post\" action=\"/invites/redeem\">"
+    ++ "<label>Invite Token<input name=\"token\" required value=\"" ++ pp_os_html_esc pre_tok ++ "\"></label>"
+    ++ "<label>Choose Username<input name=\"username\" required placeholder=\"alice\" autocomplete=\"username\"></label>"
+    ++ "<label>Choose Password (min 8 chars)<input name=\"password\" type=\"password\" required autocomplete=\"new-password\"></label>"
+    ++ "<button type=\"submit\">Create Account &amp; Enter Studio</button></form>"
+    ++ "</div></div>"
+  in
+  tcvm_pricklypear_resp_html 200 (pp_os_page_at "/invites/redeem" "Redeem Invitation" ident body)
+
+-- ============================================================================
 -- 7. Unified JSON-RPC 2.0 Agent API (`/rpc`)
 -- ============================================================================
 
@@ -2880,6 +3269,18 @@ def pp_os_dispatch_req req raw_req =
       pp_os_with_cors req (tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_feedback_widget_js)
   | path == "/static/filmstrip.js" && (meth == "GET" || meth == "HEAD") ->
       tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_filmstrip_showcase_js
+  | path == "/static/studio.js" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_studio_js
+  | path == "/welcome" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_html 200 (pp_os_render_welcome_page ident)
+  | path == "/users" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_render_users_page ident meta_csrf ""
+  | path == "/users/invite" && meth == "POST" ->
+      pp_os_handle_users_invite req ident meta_csrf
+  | path == "/invites/redeem" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_render_redeem_page req ident
+  | path == "/api/live" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_live ident
   | path == "/api/auth/check" && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_auth_check req ident
   | (path == "/api/feedback" || path == "/api/feedback/status") && meth == "OPTIONS" ->
@@ -2903,8 +3304,9 @@ def pp_os_dispatch_req req raw_req =
   | path == "/review" && (meth == "GET" || meth == "HEAD") ->
       if ident.id == "" then tcvm_pricklypear_resp_redirect "/login"
       else tcvm_pricklypear_resp_html 200 (pp_os_render_filmstrip_showcase req ident)
-  | path == "/" && (meth == "GET" || meth == "HEAD") && ident.id != "" && not req.htmx.is_hx ->
-      tcvm_pricklypear_resp_html 200 (pp_os_render_filmstrip_showcase req ident)
+  | path == "/" && (meth == "GET" || meth == "HEAD") && not req.htmx.is_hx ->
+      if ident.id == "" then tcvm_pricklypear_resp_html 200 (pp_os_render_welcome_page ident)
+      else tcvm_pricklypear_resp_html 200 (pp_os_render_studio_home ident)
   | path == "/.well-known/agent.json" && (meth == "GET" || meth == "HEAD") ->
       tcvm_pricklypear_resp_json 200 (pp_os_agent_manifest <>)
   | path == "/os" && (meth == "GET" || meth == "HEAD") ->
@@ -3283,3 +3685,15 @@ spec pp_os_fmt_val
     && pp_os_norm_verdict "approve" == "on_track"
     && pp_os_norm_verdict "needs_polish" == "needs_polish"
     && pp_os_pad4 7 == "0007"
+  accept "enforces strict multi-user CAS read/write isolation" =
+    let alice = { id = "alice"; name = "alice"; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
+    let admin = { id = "admin"; name = "admin"; is_admin = true; salt = ""; pw_hash = ""; token_hash = "" } in
+    pp_os_store_read_allowed alice "data/u/alice/habits"
+    && pp_os_store_read_allowed alice "data.u.alice.notes.docs"
+    && pp_os_store_write_allowed alice "data.u.alice.notes.docs"
+    && not (pp_os_store_read_allowed alice "os/identities")
+    && not (pp_os_store_read_allowed alice "vault/system/pubkey")
+    && not (pp_os_store_read_allowed alice "data/u/admin/secret")
+    && not (pp_os_store_write_allowed alice "data/u/admin/secret")
+    && not (pp_os_store_read_allowed admin "vault/system/pubkey")
+    && not (pp_os_store_write_allowed admin "vault/system/pubkey")
