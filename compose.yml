@@ -43,7 +43,7 @@ services:
       start_period: 15s
 
   erde-worker:
-    image: ${PP_IMAGE_WORKER:-ghcr.io/sroerick/pricklypear-worker:latest}
+    image: ${PP_IMAGE_WORKER:-ghcr.io/sroerick/pricklypear:worker}
     build:
       context: .
       dockerfile: Dockerfile
@@ -98,7 +98,7 @@ services:
   # Opt-in Pure-Tuna Showcase Apps (--profile showcase)
   # -------------------------------------------------------------------------
   showcase-office:
-    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     build:
       context: .
       dockerfile: Dockerfile
@@ -115,7 +115,7 @@ services:
       - no-new-privileges:true
 
   showcase-forge:
-    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped
@@ -128,7 +128,7 @@ services:
       - no-new-privileges:true
 
   showcase-mail:
-    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped
@@ -145,7 +145,7 @@ services:
       - no-new-privileges:true
 
   showcase-music:
-    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped
@@ -158,7 +158,7 @@ services:
       - no-new-privileges:true
 
   showcase-bt:
-    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear-showcase:latest}
+    image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped

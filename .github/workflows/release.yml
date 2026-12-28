@@ -164,14 +164,17 @@ jobs:
         run: |
           OWNER="${{ steps.meta.outputs.owner }}"
           TAG="${{ steps.meta.outputs.tag }}"
-          for target_pair in "web:pricklypear" "worker:pricklypear-worker" "showcase:pricklypear-showcase"; do
-            target="${target_pair%%:*}"
-            repo="${target_pair##*:}"
-            for t in "${TAG}" "latest"; do
-              img="${REGISTRY}/${OWNER}/${repo}:${t}"
-              docker tag "pricklypear-${target}:test" "$img"
-              docker push "$img"
-            done
+          REPO_IMG="${REGISTRY}/${OWNER}/pricklypear"
+          for pair in \
+            "web:${TAG}" "web:latest" \
+            "worker:worker-${TAG}" "worker:worker" \
+            "showcase:showcase-${TAG}" "showcase:showcase"
+          do
+            target="${pair%%:*}"
+            tag="${pair#*:}"
+            img="${REPO_IMG}:${tag}"
+            docker tag "pricklypear-${target}:test" "$img"
+            docker push "$img"
           done
 
       - name: Publish GitHub Release with tarball & checksum
