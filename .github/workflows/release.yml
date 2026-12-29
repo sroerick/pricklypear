@@ -143,10 +143,10 @@ jobs:
             pricklypear-worker:test
 
           for i in $(seq 1 20); do
-            docker logs pp-worker 2>&1 | grep -q "Erde worker running" && break
+            docker logs pp-worker 2>&1 | grep -Eq "Erde worker running|pp-erde-worker streaming server listening" && break
             sleep 0.5
           done
-          docker logs pp-worker 2>&1 | grep -q "Erde worker running"
+          docker logs pp-worker 2>&1 | grep -Eq "Erde worker running|pp-erde-worker streaming server listening"
 
           # Verify cross-container X25519 seal (web) -> unseal (worker)
           secret="sk-ci-sealed-secret-9999"
