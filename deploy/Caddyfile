@@ -1,10 +1,12 @@
-(pp_app_routes) {
+# Shared security headers, body limits, header stripping & shutdown guard
+(pp_security_common) {
 	encode gzip zstd
 	request_body {
 		max_size 25MB
 	}
 	request_header -X-Pricklypear-User
 	request_header -X-Pricklypear-Admin
+	request_header -X-PP-Branch
 	@shutdown path_regexp shutdown (?i)^/(_?shutdown)(/|$)
 	respond @shutdown 403
 	header {
@@ -15,8 +17,28 @@
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 		-Server
 	}
+}
 
-	# --- 1. Office (Tuna Docs & Motion Decks Studio) ---
+# Minimal Pricklypear OS (plain install: Filmstrip, Notes, Drive, Erde, Pads, REPL, .tpack plugins)
+# Does NOT pin X-PP-Branch so signed-in users land on <user>/personal (inheriting system/main)
+# and can preview untouched system/main or switch to system/showcase from the Filmstrip bar.
+(pp_minimal_routes) {
+	import pp_security_common
+
+	handle {
+		reverse_proxy 127.0.0.1:18080 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+}
+
+# Showcase branch routes (pins native CAS branch X-PP-Branch: system/showcase)
+# Legacy standalone showcase binary routes (/office, /forge, /mail, /music, /bt) live ONLY here
+# while being migrated to pure-CAS .tpack plugins + headless capability workers.
+(pp_showcase_routes) {
+	import pp_security_common
+
+	# --- Legacy 1. Office (Tuna Docs & Motion Decks Studio) ---
 	@office_root path /office /office/
 	handle @office_root {
 		forward_auth 127.0.0.1:18080 {
@@ -41,7 +63,7 @@
 		}
 	}
 
-	# --- 2. Forge (Tuna Git Forge & PRs) ---
+	# --- Legacy 2. Forge (Tuna Git Forge & PRs) ---
 	@forge_root path /forge /forge/
 	handle @forge_root {
 		forward_auth 127.0.0.1:18080 {
@@ -66,7 +88,7 @@
 		}
 	}
 
-	# --- 3. Mail (Tuna Clay Webmail & JMAP) ---
+	# --- Legacy 3. Mail (Tuna Clay Webmail & JMAP) ---
 	@mail_root path /mail /mail/
 	handle @mail_root {
 		forward_auth 127.0.0.1:18080 {
@@ -92,7 +114,7 @@
 		}
 	}
 
-	# --- 5. Music (Tuna Music Web Player & OpenSubsonic) ---
+	# --- Legacy 5. Music (Tuna Music Web Player & OpenSubsonic) ---
 	@music_root path /music /music/
 	handle @music_root {
 		forward_auth 127.0.0.1:18080 {
@@ -117,7 +139,7 @@
 		}
 	}
 
-	# --- 6. BitTorrent (Tuna BT Web UI & Stack Tools) ---
+	# --- Legacy 6. BitTorrent (Tuna BT Web UI & Stack Tools) ---
 	@bt_root path /bt /bt/
 	handle @bt_root {
 		forward_auth 127.0.0.1:18080 {
@@ -142,10 +164,11 @@
 		}
 	}
 
-	# --- Default: Pricklypear OS (Filmstrip, Finance, Habitat, Feedback, Erde, RPC) ---
+	# --- Pricklypear OS pinned to native CAS branch `system/showcase` ---
 	handle {
 		reverse_proxy 127.0.0.1:18080 {
 			header_up X-Real-IP {remote_host}
+			header_up X-PP-Branch system/showcase
 		}
 	}
 }
@@ -155,7 +178,12 @@
 	redir https://pricklypear.rocks{uri} 308
 }
 
-# Production HTTPS domain (single-origin, zero subdomains)
+# Production HTTPS domain — clean minimal OS (system/main + <user>/personal)
 pricklypear.rocks, www.pricklypear.rocks {
-	import pp_app_routes
+	import pp_minimal_routes
+}
+
+# Showcase HTTPS subdomain — native CAS branch `system/showcase`
+showcase.pricklypear.rocks {
+	import pp_showcase_routes
 }

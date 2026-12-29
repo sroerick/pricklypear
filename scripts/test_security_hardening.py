@@ -858,6 +858,98 @@ def main() -> int:
             )
         assert_true(canary.is_file() and canary.read_text(encoding="utf-8") == "do-not-delete", "outside canary file untouched by pp-docker-ctl traversal attempt")
 
+        # =====================================================================
+        # 10. Branch-Scoped App Install Hardening (IDOR, URL XSS, CSRF, CLI)
+        # =====================================================================
+        print("\n10. [Branch App Install] Testing parent-fork IDOR, URL XSS, CSRF & CLI validation...")
+        # Ensure bob/personal exists (visit / as bob)
+        st, _, _, _ = req(port, "GET", "/", headers={"Cookie": bob_cookie})
+        assert_eq(st, 200, "bob GET / creates bob/personal")
+
+        # Cross-tenant parent-fork IDOR: alice tries to fork alice/spy from bob/personal
+        st, _, _, raw = req(
+            port,
+            "POST",
+            "/api/branches/fork",
+            json.dumps({"branch": "alice/spy", "parent": "bob/personal"}),
+            alice_json,
+        )
+        assert_eq(st, 403, "alice cannot fork bob/personal as parent (403 IDOR blocked)", raw.decode("utf-8", errors="replace"))
+
+        # Malicious app URLs rejected on alice/personal & system/main
+        for bad_url, label in (
+            ("javascript:alert(1)", "javascript: URL"),
+            ("https://evil.example/phish", "external https URL"),
+            ("//evil.example/x", "protocol-relative URL"),
+            ("/live/bob/secret", "cross-tenant /live/bob/* URL on alice/personal"),
+        ):
+            st, _, _, raw = req(
+                port,
+                "POST",
+                "/api/apps/install",
+                json.dumps({"branch": "alice/personal", "slug": "badapp", "url": bad_url}),
+                alice_json,
+            )
+            assert_eq(st, 400, f"alice /api/apps/install rejects {label} (400)", raw.decode("utf-8", errors="replace"))
+
+        st, _, _, raw = req(
+            port,
+            "POST",
+            "/api/apps/install",
+            json.dumps({"branch": "system/main", "slug": "badlive", "url": "/live/alice/evil", "kind": "live"}),
+            admin_json,
+        )
+        assert_eq(st, 400, "system/main rejects /live/* app install (400)", raw.decode("utf-8", errors="replace"))
+
+        # CSRF enforced on cookie-authed POST /api/branches/switch (missing token -> 403, valid token -> 200 + HttpOnly)
+        st, _, _, raw = req(
+            port,
+            "POST",
+            "/api/branches/switch",
+            json.dumps({"branch": "system/main"}),
+            {"Cookie": alice_cookie, "Content-Type": "application/json"},
+        )
+        assert_eq(st, 403, "cookie POST /api/branches/switch without CSRF rejected (403)", raw.decode("utf-8", errors="replace"))
+
+        st, _, sc_sw, raw = req(
+            port,
+            "POST",
+            "/api/branches/switch",
+            json.dumps({"branch": "system/main"}),
+            alice_json,
+        )
+        assert_eq(st, 200, "cookie POST /api/branches/switch with valid CSRF succeeds (200)", raw.decode("utf-8", errors="replace"))
+        assert_true(
+            any("pp_branch=system/main" in c and "httponly" in c.lower() for c in sc_sw),
+            "pp_branch Set-Cookie includes HttpOnly",
+            str(sc_sw),
+        )
+
+        # CLI branch/slug traversal rejection in pp-os-ctl & pp-docker-ctl
+        for ctl_path, env_arg in ((PP_OS_CTL, os.environ), (PP_DOCKER_CTL, docker_env)):
+            res_br = subprocess.run(
+                ["bash", str(ctl_path), "branch", "fork", "../evil/main"],
+                env=env_arg,
+                capture_output=True,
+                text=True,
+            )
+            assert_true(
+                res_br.returncode != 0 and "Invalid branch ref" in (res_br.stderr + res_br.stdout),
+                f"{ctl_path.name} rejects traversal branch ref",
+                f"rc={res_br.returncode}, err={res_br.stderr!r}",
+            )
+            res_sl = subprocess.run(
+                ["bash", str(ctl_path), "app", "uninstall", "system/main", "../bad"],
+                env=env_arg,
+                capture_output=True,
+                text=True,
+            )
+            assert_true(
+                res_sl.returncode != 0 and "Invalid slug" in (res_sl.stderr + res_sl.stdout),
+                f"{ctl_path.name} rejects invalid app slug",
+                f"rc={res_sl.returncode}, err={res_sl.stderr!r}",
+            )
+
         print("\nALL LIVE ADVERSARIAL SECURITY HARDENING TESTS PASSED!")
         return 0
     finally:

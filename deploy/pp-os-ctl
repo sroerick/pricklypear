@@ -25,6 +25,22 @@ validate_pkg_name() {
   fi
 }
 
+validate_slug() {
+  local s="$1"
+  if [[ ! "$s" =~ ^[a-z0-9_-]{1,48}$ ]]; then
+    echo "Invalid slug/extension name: $s" >&2
+    return 1
+  fi
+}
+
+validate_branch_ref() {
+  local ref="$1"
+  if [[ ! "$ref" =~ ^[a-z0-9._-]+/[a-z0-9_-]{1,48}$ ]] || [[ "$ref" == *..* ]] || [[ "$ref" == .* ]]; then
+    echo "Invalid branch ref (expected owner/name): $ref" >&2
+    return 1
+  fi
+}
+
 fix_store_perms() {
   chown -R pricklypear:pricklypear "$STORE_DIR"
   chmod 2770 "$STORE_DIR"
@@ -43,6 +59,7 @@ boot_image() {
   local tpacks=(
     "$BASE_DIR/tpacks/core_std.tpack"
     "$BASE_DIR/tpacks/core_bytes.tpack"
+    "$BASE_DIR/tpacks/core_crypto.tpack"
     "$BASE_DIR/tpacks/core_llm.tpack"
     "$BASE_DIR/tpacks/compiler.tpack"
     "$BASE_DIR/tpacks/compiler-package.tpack"
@@ -216,6 +233,108 @@ remove_pkg() {
   echo "Removed $base and restarted pricklypear-os."
 }
 
+branch_cmd() {
+  local sub="${1:?usage: pp-os-ctl branch <fork|ext> ...}"
+  shift
+  case "$sub" in
+    fork)
+      local br="${1:?missing branch (owner/name)}"
+      local parent="${2:-system/main}"
+      validate_branch_ref "$br"
+      validate_branch_ref "$parent"
+      local payload
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"branch":sys.argv[1],"parent":sys.argv[2]}))' "$br" "$parent")"
+      run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_branch_fork_cli "$payload"
+      fix_store_perms
+      ;;
+    ext)
+      local br="${1:?missing branch (owner/name)}"
+      local ext="${2:?missing extension name}"
+      local val="${3:-on}"
+      validate_branch_ref "$br"
+      validate_slug "$ext"
+      if [[ "$val" =~ [$'\r'$'\n'] ]] || (( ${#val} > 256 )); then
+        echo "Invalid extension value" >&2
+        exit 1
+      fi
+      local payload
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"branch":sys.argv[1],"extension":sys.argv[2],"value":sys.argv[3]}))' "$br" "$ext" "$val")"
+      run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_branch_ext_cli "$payload"
+      fix_store_perms
+      ;;
+    *)
+      echo "Usage: pp-os-ctl branch <fork <owner/name> [parent]|ext <owner/name> <ext> <val>>" >&2
+      exit 1
+      ;;
+  esac
+}
+
+app_cmd() {
+  local sub="${1:?usage: pp-os-ctl app <list|install|uninstall|promote> ...}"
+  shift
+  case "$sub" in
+    list)
+      local br="${1:-system/main}"
+      validate_branch_ref "$br"
+      run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_app_list_cli "$br"
+      ;;
+    install)
+      local br="system/main"
+      if [[ "${1:-}" == "--branch" ]]; then
+        br="${2:?missing branch}"; shift 2
+      fi
+      validate_branch_ref "$br"
+      local spec="${1:?usage: pp-os-ctl app install [--branch system/main] <slug|manifest.json>}"
+      local payload
+      if [[ -f "$spec" ]]; then
+        payload="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[2],"r",encoding="utf-8")); d["branch"]=sys.argv[1]; print(json.dumps(d))' "$br" "$spec")"
+      else
+        validate_slug "$spec"
+        payload="$(python3 -c 'import json,sys; print(json.dumps({"branch":sys.argv[1],"slug":sys.argv[2]}))' "$br" "$spec")"
+      fi
+      run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_app_install_cli "$payload"
+      fix_store_perms
+      ;;
+    uninstall)
+      local br="system/main"
+      if [[ "${1:-}" == "--branch" ]]; then
+        br="${2:?missing branch}"; shift 2
+      fi
+      validate_branch_ref "$br"
+      local slug="${1:?usage: pp-os-ctl app uninstall [--branch system/main] <slug>}"
+      validate_slug "$slug"
+      local payload
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"branch":sys.argv[1],"slug":sys.argv[2]}))' "$br" "$slug")"
+      run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_app_uninstall_cli "$payload"
+      fix_store_perms
+      ;;
+    promote)
+      local slug="${1:?usage: pp-os-ctl app promote <slug> --from <src> [--to system/main]}"
+      shift
+      local src="" dst="system/main"
+      while [[ $# -gt 0 ]]; do
+        case "$1" in
+          --from) src="${2:?missing src}"; shift 2 ;;
+          --to)   dst="${2:?missing dst}"; shift 2 ;;
+          *)      if [[ -z "$src" ]]; then src="$1"; else dst="$1"; fi; shift ;;
+        esac
+      done
+      [[ -n "$src" ]] || { echo "Missing --from <src_branch>" >&2; exit 1; }
+      validate_slug "$slug"
+      validate_branch_ref "$src"
+      validate_branch_ref "$dst"
+      local payload
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"slug":sys.argv[1],"src":sys.argv[2],"dst":sys.argv[3]}))' "$slug" "$src" "$dst")"
+      run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_app_promote_cli "$payload"
+      fix_store_perms
+      ;;
+    *)
+      echo "Usage: pp-os-ctl app <list [branch]|install [--branch B] <slug|json>|uninstall [--branch B] <slug>|promote <slug> --from SRC [--to DST>>" >&2
+      exit 1
+      ;;
+  esac
+}
+
 erde_tick() {
   runuser -u pricklypear-worker -- env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/pp-erde-worker-run
 }
@@ -228,9 +347,11 @@ case "${1:-help}" in
   catalog)             list_catalog ;;
   install|install-pkg) shift; install_pkg "$@" ;;
   remove|remove-pkg)   shift; remove_pkg "$@" ;;
+  branch)              shift; branch_cmd "$@" ;;
+  app)                 shift; app_cmd "$@" ;;
   erde-tick)           erde_tick ;;
   status)              systemctl status --no-pager pricklypear-os pricklypear-erde-worker.timer caddy ;;
   *)
-    echo "Usage: pp-os-ctl <boot|init-vault|seed-admin|set-domain <dom>|catalog|install <pkg>|remove <pkg>|erde-tick|status>"
+    echo "Usage: pp-os-ctl <boot|init-vault|seed-admin|set-domain <dom>|catalog|install <pkg>|remove <pkg>|branch <fork|ext>|app <list|install|uninstall|promote>|erde-tick|status>"
     ;;
 esac

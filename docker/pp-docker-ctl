@@ -15,6 +15,22 @@ validate_pkg_name() {
   fi
 }
 
+validate_slug() {
+  local s="$1"
+  if [[ ! "$s" =~ ^[a-z0-9_-]{1,48}$ ]]; then
+    echo "Invalid slug/extension name: $s" >&2
+    return 1
+  fi
+}
+
+validate_branch_ref() {
+  local ref="$1"
+  if [[ ! "$ref" =~ ^[a-z0-9._-]+/[a-z0-9_-]{1,48}$ ]] || [[ "$ref" == *..* ]] || [[ "$ref" == .* ]]; then
+    echo "Invalid branch ref (expected owner/name): $ref" >&2
+    return 1
+  fi
+}
+
 case "${1:-help}" in
   catalog)
     shopt -s nullglob
@@ -77,7 +93,75 @@ case "${1:-help}" in
     dom="${2:-}"
     "$TCVM" call "$STORE_DIR" --authority data pp_os_set_domain "$dom"
     ;;
+  branch)
+    sub="${2:?usage: pp-ctl branch <fork|ext> ...}"
+    case "$sub" in
+      fork)
+        br="${3:?missing branch}"
+        parent="${4:-system/main}"
+        validate_branch_ref "$br"
+        validate_branch_ref "$parent"
+        payload="$(jq -cn --arg b "$br" --arg p "$parent" '{branch:$b, parent:$p}')"
+        "$TCVM" call "$STORE_DIR" --authority data pp_os_branch_fork_cli "$payload"
+        ;;
+      ext)
+        br="${3:?missing branch}"
+        ext="${4:?missing ext}"
+        val="${5:-on}"
+        validate_branch_ref "$br"
+        validate_slug "$ext"
+        if [[ "$val" =~ [$'\r'$'\n'] ]] || (( ${#val} > 256 )); then
+          echo "Invalid extension value" >&2
+          exit 1
+        fi
+        payload="$(jq -cn --arg b "$br" --arg e "$ext" --arg v "$val" '{branch:$b, extension:$e, value:$v}')"
+        "$TCVM" call "$STORE_DIR" --authority data pp_os_branch_ext_cli "$payload"
+        ;;
+      *) echo "Usage: pp-ctl branch <fork <branch> [parent]|ext <branch> <ext> <val>>" >&2; exit 1 ;;
+    esac
+    ;;
+  app)
+    sub="${2:?usage: pp-ctl app <list|install|uninstall|promote> ...}"
+    case "$sub" in
+      list)
+        br="${3:-system/main}"
+        validate_branch_ref "$br"
+        "$TCVM" call "$STORE_DIR" --authority data pp_os_app_list_cli "$br"
+        ;;
+      install)
+        br="${3:?missing branch}"
+        spec="${4:?missing slug or manifest.json}"
+        validate_branch_ref "$br"
+        if [[ -f "$spec" ]]; then
+          payload="$(jq -c --arg b "$br" '. + {branch:$b}' "$spec")"
+        else
+          validate_slug "$spec"
+          payload="$(jq -cn --arg b "$br" --arg s "$spec" '{branch:$b, slug:$s}')"
+        fi
+        "$TCVM" call "$STORE_DIR" --authority data pp_os_app_install_cli "$payload"
+        ;;
+      uninstall)
+        br="${3:?missing branch}"
+        slug="${4:?missing slug}"
+        validate_branch_ref "$br"
+        validate_slug "$slug"
+        payload="$(jq -cn --arg b "$br" --arg s "$slug" '{branch:$b, slug:$s}')"
+        "$TCVM" call "$STORE_DIR" --authority data pp_os_app_uninstall_cli "$payload"
+        ;;
+      promote)
+        slug="${3:?missing slug}"
+        src="${4:?missing src branch}"
+        dst="${5:-system/main}"
+        validate_slug "$slug"
+        validate_branch_ref "$src"
+        validate_branch_ref "$dst"
+        payload="$(jq -cn --arg s "$slug" --arg f "$src" --arg t "$dst" '{slug:$s, src:$f, dst:$t}')"
+        "$TCVM" call "$STORE_DIR" --authority data pp_os_app_promote_cli "$payload"
+        ;;
+      *) echo "Usage: pp-ctl app <list [branch]|install <branch> <slug|json>|uninstall <branch> <slug>|promote <slug> <src> [dst]>" >&2; exit 1 ;;
+    esac
+    ;;
   *)
-    echo "Usage: pp-ctl <catalog|install <pkg>|remove <pkg>|set-domain <domain>>"
+    echo "Usage: pp-ctl <catalog|install <pkg>|remove <pkg>|set-domain <domain>|branch <fork|ext>|app <list|install|uninstall|promote>>"
     ;;
 esac

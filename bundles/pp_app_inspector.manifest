@@ -1,8 +1,8 @@
 (package
   (name "pkg/pp_app_inspector")
   (version "0.1.0")
-  (root_hash "594ec77c7a16061993b95d0296efb9bc9c9d61e34651955c90695bbcfd95a3c0")
+  (root_hash "506082c97fd8f353461ae4f229d08dc35e2f03edca74839dba05adaf27bd4a21")
   (spec_hash "558e6a96c1dcc17981e6b47ca72369ecf3029feee4f26a7f1c09be0e9d19323e")
-  (tpack_bytes 13823)
+  (tpack_bytes 15092)
   (deps ("core/std" "499af014beff1c76a0cb20ef6480ab5f05f9e7002c191bda9b5fb488b1845e3b"))
-  (defs ("pp_app_inspector" "0075ad4468825346597ed0143ef0b6f65a6007196bdc138e997e7661b447cb0a")))
+  (defs ("pp_app_inspector" "0075ad4468825346597ed0143ef0b6f65a6007196bdc138e997e7661b447cb0a") ("pp_app_inspector_manifest" "7ad5f65dfd0b084fbd0a176ca616b78cbcdc90e4f86b505387464b616893ac5e")))
