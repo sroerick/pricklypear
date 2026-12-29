@@ -1224,7 +1224,6 @@ def pp_os_header ident active_path =
   ++ pp_os_nav_link active_path "/feedback" "Feedback"
   ++ pp_os_nav_link active_path "/notes" "Notes"
   ++ pp_os_nav_link active_path "/drive" "Drive"
-  ++ pp_os_nav_link active_path "/pads" "Pads"
   ++ pp_os_nav_link active_path "/erde" "Erde"
   ++ pp_os_nav_link active_path "/browser" "Browser"
   ++ pp_os_nav_link active_path "/repl" "REPL"
@@ -2752,7 +2751,7 @@ def pp_os_ensure_welcome_note user =
                "none" ["erde"] in
              let _ = tcvm_pp_notes_doc_add_node user "welcome" "root" "w-tips"
                "Quick tips"
-               "• Use the left rail to open Notes, Drive, Pads, REPL, or new virtual desktops.\n• Press Ctrl+K for the command palette.\n• Press Ctrl+Shift+F anytime to send feedback (with screenshots or Pick Element)."
+               "• Use the left rail to open Notes, Drive, Browser, REPL, or new virtual desktops.\n• Press Ctrl+K for the command palette.\n• Press Ctrl+Shift+F anytime to send feedback (with screenshots or Pick Element)."
                "none" ["tips"] in
              <>
          | _ -> <>)
@@ -3853,7 +3852,6 @@ def pp_os_default_main_apps =
     { slug = "notes"; name = "Notes"; subtitle = "Roam Outliner & CAS Markdown"; url = "/notes"; desktop = "Workspace"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "drive"; name = "Drive"; subtitle = "CAS Files & Sync"; url = "/drive"; desktop = "Workspace"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "erde"; name = "Erde"; subtitle = "Self-Editing Workspace Agent"; url = "/erde"; desktop = "Workspace"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" };
-    { slug = "pads"; name = "Pads"; subtitle = "Structured Scratchpads"; url = "/pads"; desktop = "Workspace"; order = 30; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "browser"; name = "Browser"; subtitle = "Smalltalk Image & Docs Browser"; url = "/browser"; desktop = "Workspace"; order = 35; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "repl"; name = "Live REPL"; subtitle = "In-VM Tuna Compiler"; url = "/repl"; desktop = "Workspace"; order = 40; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "os"; name = "OS Console"; subtitle = "Live VM & Loaded Packages"; url = "/os"; desktop = "System"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
@@ -6516,7 +6514,6 @@ def pp_os_render_studio_home ident =
   ++ "<div class=\"st-bar\">"
   ++ "<button type=\"button\" class=\"st-tab active\" data-tab=\"notes\" data-url=\"/notes\">Notes</button>"
   ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"apps\">My Live Apps</button>"
-  ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"pads\" data-url=\"/pads\">Pads</button>"
   ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"repl\" data-url=\"/repl\">REPL</button>"
   ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"filmstrip\" data-url=\"/filmstrip\">Filmstrip</button>"
   ++ "<div class=\"st-bar-right\"><a id=\"st-open-ext\" class=\"pp-btn-ghost\" href=\"/notes\" target=\"_blank\">Open ↗</a></div>"
