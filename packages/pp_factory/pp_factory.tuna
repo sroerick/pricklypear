@@ -1,0 +1,1155 @@
+-- pkg/pp_factory: CAS-Native Software Factory over Erde Lanes & Threads (caps [store]).
+-- Connects `pkg/pp_bugs` (work queue), `core/erde_schedule` (sliding-window multi-lane
+-- allocator + AIMD 429 backoff), and `pkg/tcvm_erde_thread` (persisted agent threads &
+-- traces under `erde/factory`) into a self-contained in-image bug-fixing factory:
+--   - `factory/src/meta` & `factory/src/file/<key>`: Git base SHA + `.tuna` source blobs
+--   - `factory/lanes`: Erde `pick_sliding_slot` / `aimd_update_one` scheduler state
+--   - `factory/candidate/<bug_id>`: immutable per-ticket edits, diff, PNGs, review verdict
+--   - `factory/checkpoints`: bundled release checkpoints & deployed ticket index
+--   - `erde/factory/thread/<tid>`: real Erde threads for every fixer & reviewer run
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold, list_mem,
+  bytes_len, bytes_at, bytes_slice, bytes_slice_from, bytes_join, bytes_trim,
+  bytes_starts_with, bytes_contains, int_to_bytes, ascii_lower
+]
+import "core/bytes" [byte_of, base64_decode]
+import "core/json" [
+  json_parse, json_encode, json_get, json_as_str, json_as_bool,
+  jobj, jstr, jint, jbool, jarr, jget_str, jget_int, jget_arr
+]
+import "core/erde_schedule" [
+  pick_sliding_slot,
+  aimd_update_one
+]
+import "pkg/tcvm_erde_thread" [
+  erde_thread_load,
+  erde_thread_post_user,
+  erde_thread_set_status,
+  erde_thread_append_trace,
+  erde_thread_complete,
+  erde_thread_fail
+]
+import "pkg/pp_bugs" [
+  pp_bugs_is_hex64,
+  pp_bugs_list_entries,
+  pp_bugs_get,
+  pp_bugs_create_from_json,
+  pp_bugs_set_status,
+  pp_bugs_add_comment
+]
+
+-- ============================================================================
+-- 1. Constants, Roots & Safe Helpers
+-- ============================================================================
+
+export def pp_factory_src_meta_root = "factory/src/meta"
+export def pp_factory_lanes_root = "factory/lanes"
+export def pp_factory_candidates_idx_root = "factory/candidates/index"
+export def pp_factory_checkpoints_root = "factory/checkpoints"
+export def pp_factory_erde_ns = "erde/factory"
+
+def pp_factory_clock_root = "os/clock_ns"
+def max_src_file_bytes = 2097152
+def max_diff_bytes = 262144
+def max_note_bytes = 16384
+
+def jstr_or key obj fallback =
+  match jget_str key obj with
+  | <"some" | s> -> s
+  | _ -> fallback
+
+def jint_or key obj fallback =
+  match jget_int key obj with
+  | <"some" | n> -> n
+  | _ -> fallback
+
+def jbool_or key obj fallback =
+  match json_get key obj with
+  | <"some" | v> ->
+      (match json_as_bool v with
+       | <"some" | b> -> b
+       | _ -> fallback)
+  | _ -> fallback
+
+def jstr_list key obj =
+  match jget_arr key obj with
+  | <"some" | xs> ->
+      list_filter (fn s -> s != "")
+        (list_map (fn el -> match json_as_str el with | <"some" | s> -> bytes_trim s | _ -> "") xs)
+  | _ -> []
+
+def non_empty_or s fallback =
+  let t = bytes_trim s in
+  if t == "" then fallback else t
+
+def is_safe_path_byte b =
+  (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+  || b == 45 || b == 46 || b == 47 || b == 95
+
+def safe_rel_path p =
+  let s = bytes_trim p in
+  let n = bytes_len s in
+  cond
+  | n == 0 || n > 200 -> false
+  | bytes_starts_with "/" s || bytes_contains s ".." -> false
+  | _ ->
+      let rec go i =
+        cond
+        | i >= n -> true
+        | is_safe_path_byte (bytes_at s i) -> go (i + 1)
+        | _ -> false
+      in
+      go 0
+
+def safe_bug_id s =
+  let t = bytes_trim s in
+  let n = bytes_len t in
+  cond
+  | n == 0 || n > 48 -> false
+  | bytes_contains t ".." || bytes_contains t "/" -> false
+  | _ ->
+      let rec go i =
+        cond
+        | i >= n -> true
+        | is_safe_path_byte (bytes_at t i) -> go (i + 1)
+        | _ -> false
+      in
+      go 0
+
+def src_file_root path =
+  "factory/src/file/" ++ path
+
+def candidate_root bug_id =
+  "factory/candidate/" ++ bug_id
+
+def next_clock_ns _ =
+  let base = 1798336000000000000 in
+  let rec retry n =
+    if n <= 0 then base
+    else
+      let prev = prim("store.get_root", pp_factory_clock_root) in
+      let cur = match prev with
+        | <true, h> -> (match prim("store.get", h) with | <true, v> -> v | _ -> base)
+        | _ -> base
+      in
+      let nxt = cur + 1000000000 in
+      let nh = prim("store.put", nxt) in
+      if prim("store.cas_root", pp_factory_clock_root, prev, nh) then nxt
+      else retry (n - 1)
+  in
+  retry 4
+
+def load_root_pair rname =
+  let prev = prim("store.get_root", rname) in
+  match prev with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, v> -> <prev, <"some" | v>>
+       | _ -> <prev, <"none" |>>)
+  | _ -> <<>, <"none" |>>
+
+def save_root_cas rname val =
+  let rec retry n =
+    if n <= 0 then <"err" | "cas_conflict">
+    else
+      let prev = prim("store.get_root", rname) in
+      let nh = prim("store.put", val) in
+      if prim("store.cas_root", rname, prev, nh) then <"ok" | nh>
+      else retry (n - 1)
+  in
+  retry 6
+
+def upsert_str_list xs item =
+  if list_mem item xs then xs else item :: xs
+
+def strip_b64_ws s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at s i in
+      if b == 32 || b == 9 || b == 10 || b == 13 then go (i + 1) acc
+      else go (i + 1) (byte_of b :: acc)
+  in
+  go 0 []
+
+def decode_file_content obj =
+  let raw = jstr_or "content" obj "" in
+  let b64 = jstr_or "content_b64" obj "" in
+  if b64 != "" then
+    match base64_decode (strip_b64_ws b64) with
+    | <"ok" | bs> -> <"ok" | bs>
+    | _ -> <"err" | "invalid_base64">
+  else <"ok" | raw>
+
+-- ============================================================================
+-- 2. In-Image Source Tree (`factory/src/meta` + `factory/src/file/<path>`)
+-- ============================================================================
+
+def empty_src_meta =
+  { git_sha = ""; branch = "main"; seeded_ns = 0; files = [] }
+
+export def pp_factory_get_src_meta _ =
+  match load_root_pair pp_factory_src_meta_root with
+  | <_, <"some" | m>> -> m
+  | _ -> empty_src_meta
+
+export def pp_factory_get_src_file path =
+  let p = bytes_trim path in
+  if not (safe_rel_path p) then <"err" | "invalid_path">
+  else
+    match load_root_pair (src_file_root p) with
+    | <_, <"some" | <"pp_src_file" | fp, content>>> ->
+        <"ok" | { path = fp; content = content }>
+    | _ -> <"err" | "not_found">
+
+export def pp_factory_get_src_blob hex_hash =
+  let h = bytes_trim hex_hash in
+  if not (pp_bugs_is_hex64 h) then <"err" | "bad_hash">
+  else
+    match prim("store.get", h) with
+    | <true, <"pp_src_file" | fp, content>> -> <"ok" | { path = fp; content = content }>
+    | _ -> <"err" | "not_found">
+
+def rec store_src_files_loop xs acc =
+  match xs with
+  | [] -> <"ok" | list_rev acc>
+  | fobj :: rest ->
+      let p = bytes_trim (jstr_or "path" fobj "") in
+      if not (safe_rel_path p) then <"err" | "invalid_path">
+      else
+        let? content = decode_file_content fobj in
+        let sz = bytes_len content in
+        if sz > max_src_file_bytes then <"err" | "file_too_large">
+        else
+          let? h = save_root_cas (src_file_root p) (<"pp_src_file" | p, content>) in
+          store_src_files_loop rest ({ path = p; hash = h; bytes = sz } :: acc)
+
+export def pp_factory_seed_src doc =
+  let sha = bytes_trim (jstr_or "git_sha" doc "") in
+  let br = non_empty_or (jstr_or "branch" doc "main") "main" in
+  let fobjs = match jget_arr "files" doc with | <"some" | xs> -> xs | _ -> [] in
+  if sha == "" then <"err" | "missing_git_sha">
+  else
+    let? stored = store_src_files_loop fobjs [] in
+    let prev_meta = pp_factory_get_src_meta <> in
+    let merge_mode = jbool_or "merge" doc false in
+    let merged_files =
+      if not merge_mode then stored
+      else
+        let new_paths = list_map (fn f -> f.path) stored in
+        let kept = list_filter (fn f -> not (list_mem f.path new_paths)) prev_meta.files in
+        list_append kept stored
+    in
+    let ts = next_clock_ns <> in
+    let meta = { git_sha = sha; branch = br; seeded_ns = ts; files = merged_files } in
+    let? _ = save_root_cas pp_factory_src_meta_root meta in
+    <"ok" | meta>
+
+-- ============================================================================
+-- 3. Erde Lane Scheduler State (`factory/lanes` over `core/erde_schedule`)
+-- ============================================================================
+
+def default_lanes_state =
+  {
+    max_par = 3;
+    rr_cursor = 0;
+    in_flight = [];
+    warmed_models = [];
+    lanes = [
+      <"lst" | "syn:large:text", 2, 2, 0, 0, 0>
+    ];
+    require_human_approval = false;
+    auto_approve_reporters = ["admin"; "roerick"];
+    max_attempts = 2
+  }
+
+export def pp_factory_lanes_get _ =
+  match load_root_pair pp_factory_lanes_root with
+  | <_, <"some" | st>> -> st
+  | _ -> default_lanes_state
+
+def parse_lane_spec obj =
+  let m = bytes_trim (jstr_or "model" obj "") in
+  if m == "" then <"none" |>
+  else
+    let mx = jint_or "max_cap" obj 2 in
+    let eff_mx = if mx <= 0 then 1 else if mx > 16 then 16 else mx in
+    <"some" | <"lst" | m, eff_mx, eff_mx, 0, 0, 0>>
+
+def find_existing_lane model old_lanes =
+  let rec go xs =
+    match xs with
+    | [] -> <"none" |>
+    | <"lst" | m, mx, cur, cd, ok_n, rl_n> :: rest ->
+        if m == model then <"some" | <"lst" | m, mx, cur, cd, ok_n, rl_n>>
+        else go rest
+    | _ :: rest -> go rest
+  in
+  go old_lanes
+
+def merge_lane_specs raw_specs old_lanes =
+  let rec go xs acc =
+    match xs with
+    | [] -> list_rev acc
+    | obj :: rest ->
+        (match parse_lane_spec obj with
+         | <"none" |> -> go rest acc
+         | <"some" | <"lst" | m, mx, _, _, _, _>> ->
+             let entry =
+               match find_existing_lane m old_lanes with
+               | <"some" | <"lst" | _, _, cur, cd, ok_n, rl_n>> ->
+                   let clamped = if cur > mx then mx else if cur < 1 then 1 else cur in
+                   <"lst" | m, mx, clamped, cd, ok_n, rl_n>
+               | _ -> <"lst" | m, mx, mx, 0, 0, 0>
+             in
+             go rest (entry :: acc)
+         | _ -> go rest acc)
+  in
+  go raw_specs []
+
+export def pp_factory_lanes_configure doc =
+  let rec loop tries =
+    if tries <= 0 then <"err" | "cas_conflict">
+    else
+      let <prev, st_opt> = load_root_pair pp_factory_lanes_root in
+      let cur = match st_opt with | <"some" | s> -> s | _ -> default_lanes_state in
+      let next_par = jint_or "max_par" doc cur.max_par in
+      let eff_par = if next_par <= 0 then 1 else if next_par > 32 then 32 else next_par in
+      let next_req_human = jbool_or "require_human_approval" doc cur.require_human_approval in
+      let next_auto_reps =
+        match jget_arr "auto_approve_reporters" doc with
+        | <"some" | _> -> jstr_list "auto_approve_reporters" doc
+        | _ -> cur.auto_approve_reporters
+      in
+      let next_max_att = jint_or "max_attempts" doc cur.max_attempts in
+      let eff_att = if next_max_att <= 0 then 1 else if next_max_att > 5 then 5 else next_max_att in
+      let next_lanes =
+        match jget_arr "lanes" doc with
+        | <"some" | xs> ->
+            let parsed = merge_lane_specs xs cur.lanes in
+            if parsed == [] then cur.lanes else parsed
+        | _ -> cur.lanes
+      in
+      let reset_inflight = jbool_or "reset_in_flight" doc false in
+      let next_st = {
+        max_par = eff_par;
+        rr_cursor = if reset_inflight then 0 else cur.rr_cursor;
+        in_flight = if reset_inflight then [] else cur.in_flight;
+        warmed_models = cur.warmed_models;
+        lanes = next_lanes;
+        require_human_approval = next_req_human;
+        auto_approve_reporters = next_auto_reps;
+        max_attempts = eff_att
+      } in
+      let nh = prim("store.put", next_st) in
+      if prim("store.cas_root", pp_factory_lanes_root, prev, nh) then <"ok" | next_st>
+      else loop (tries - 1)
+  in
+  loop 6
+
+-- ============================================================================
+-- 4. Candidate Storage (`factory/candidate/<bug_id>`)
+-- ============================================================================
+
+export def pp_factory_get_candidate bug_id =
+  let bid = bytes_trim bug_id in
+  if not (safe_bug_id bid) then <"err" | "invalid_bug_id">
+  else
+    match load_root_pair (candidate_root bid) with
+    | <_, <"some" | c>> -> <"ok" | c>
+    | _ -> <"err" | "not_found">
+
+def index_candidate_id bid =
+  let rec loop tries =
+    if tries <= 0 then false
+    else
+      let <prev, opt> = load_root_pair pp_factory_candidates_idx_root in
+      let cur = match opt with | <"some" | xs> -> xs | _ -> [] in
+      if list_mem bid cur then true
+      else
+        let nh = prim("store.put", bid :: cur) in
+        if prim("store.cas_root", pp_factory_candidates_idx_root, prev, nh) then true
+        else loop (tries - 1)
+  in
+  loop 6
+
+export def pp_factory_list_candidates _ =
+  let ids = match load_root_pair pp_factory_candidates_idx_root with
+    | <_, <"some" | xs>> -> xs
+    | _ -> []
+  in
+  let rec go xs acc =
+    match xs with
+    | [] -> list_rev acc
+    | bid :: rest ->
+        (match pp_factory_get_candidate bid with
+         | <"ok" | c> -> go rest (c :: acc)
+         | _ -> go rest acc)
+  in
+  go ids []
+
+def rec store_candidate_files xs acc =
+  match xs with
+  | [] -> <"ok" | list_rev acc>
+  | fobj :: rest ->
+      let p = bytes_trim (jstr_or "path" fobj "") in
+      if not (safe_rel_path p) then <"err" | "invalid_path">
+      else
+        let? content = decode_file_content fobj in
+        let sz = bytes_len content in
+        if sz > max_src_file_bytes then <"err" | "file_too_large">
+        else
+          let h = prim("store.put", <"pp_src_file" | p, content>) in
+          store_candidate_files rest ({ path = p; hash = h; bytes = sz } :: acc)
+
+def candidate_attempt_of bug_id =
+  match pp_factory_get_candidate bug_id with
+  | <"ok" | c> -> c.attempt
+  | _ -> 0
+
+def candidate_model_of bug_id =
+  match pp_factory_get_candidate bug_id with
+  | <"ok" | c> -> c.model
+  | _ -> ""
+
+export def pp_factory_put_candidate actor doc =
+  let bid = bytes_trim (jstr_or "bug_id" doc (jstr_or "id" doc "")) in
+  if not (safe_bug_id bid) then <"err" | "invalid_bug_id">
+  else
+    let meta = pp_factory_get_src_meta <> in
+    let base_sha = non_empty_or (jstr_or "base_sha" doc meta.git_sha) meta.git_sha in
+    let model = bytes_trim (jstr_or "model" doc "") in
+    let summary = bytes_trim (jstr_or "summary" doc "") in
+    let diff = jstr_or "diff" doc "" in
+    let before_png = bytes_trim (jstr_or "before_png" doc "") in
+    let after_png = bytes_trim (jstr_or "after_png" doc "") in
+    let fobjs = match jget_arr "files" doc with | <"some" | xs> -> xs | _ -> [] in
+    cond
+    | base_sha == "" -> <"err" | "missing_base_sha">
+    | bytes_len diff > max_diff_bytes -> <"err" | "diff_too_large">
+    | fobjs == [] -> <"err" | "missing_files">
+    | before_png != "" && not (pp_bugs_is_hex64 before_png) -> <"err" | "invalid_before_png">
+    | after_png != "" && not (pp_bugs_is_hex64 after_png) -> <"err" | "invalid_after_png">
+    | _ ->
+        let? stored_files = store_candidate_files fobjs [] in
+        let prev_att = candidate_attempt_of bid in
+        let ts = next_clock_ns <> in
+        let cand = {
+          bug_id = bid;
+          base_sha = base_sha;
+          model = model;
+          attempt = prev_att + 1;
+          summary = summary;
+          diff = diff;
+          files = stored_files;
+          before_png = before_png;
+          after_png = after_png;
+          review_verdict = "";
+          review_note = "";
+          review_model = "";
+          status = "in_review";
+          commit = "";
+          release_tag = "";
+          updated_ns = ts
+        } in
+        let? _ = save_root_cas (candidate_root bid) cand in
+        let _ = index_candidate_id bid in
+        let att_list =
+          if after_png != "" then
+            [{ name = bid ++ "-after.png"; mime = "image/png"; hash = after_png; bytes = 0 }]
+          else []
+        in
+        let note_txt =
+          "Factory candidate #" ++ int_to_bytes cand.attempt
+          ++ (if model != "" then " (" ++ model ++ ")" else "")
+          ++ ": " ++ (if summary != "" then summary else "ready for mandatory review")
+        in
+        let _ = pp_bugs_add_comment (non_empty_or actor "pp-factory") bid note_txt "" att_list in
+        let _ = pp_bugs_set_status (non_empty_or actor "pp-factory") bid "in_review" note_txt "" ("cand-" ++ int_to_bytes cand.attempt) in
+        <"ok" | cand>
+
+-- ============================================================================
+-- 5. Erde Lane Scheduling (`pick_sliding_slot` + `aimd_update_one` + Threads)
+-- ============================================================================
+
+def is_job_in_flight jid in_flight =
+  let rec go xs =
+    match xs with
+    | [] -> false
+    | <id, _> :: rest -> if id == jid then true else go rest
+  in
+  go in_flight
+
+def find_alt_model fixer_model lanes =
+  let rec go xs =
+    match xs with
+    | [] -> ""
+    | <"lst" | m, _, _, cd, _, _> :: rest ->
+        if m != fixer_model && cd <= 0 then m else go rest
+    | _ :: rest -> go rest
+  in
+  go lanes
+
+def is_fix_eligible it =
+  match it.status with
+  | "triaged" | "needs_rebase" -> true
+  | "open" -> it.verdict == "bug" || it.verdict == "needs_polish"
+  | _ -> false
+
+def collect_ready_jobs entries in_flight lanes =
+  -- Priority 1: mandatory review jobs (prefer a different model lane when available)
+  let rev_items = list_filter (fn it ->
+    it.status == "in_review" && not (is_job_in_flight ("review:" ++ it.id) in_flight)
+  ) entries in
+  let rev_pairs = list_map (fn it ->
+    let fixer_m = candidate_model_of it.id in
+    let alt_m = find_alt_model fixer_m lanes in
+    <"review:" ++ it.id, alt_m>
+  ) (list_rev rev_items) in
+  -- Priority 2: fix jobs (FIFO oldest first)
+  let fix_items = list_filter (fn it ->
+    is_fix_eligible it && not (is_job_in_flight ("fix:" ++ it.id) in_flight)
+  ) entries in
+  let fix_pairs = list_map (fn it ->
+    <"fix:" ++ it.id, "">
+  ) (list_rev fix_items) in
+  list_append rev_pairs fix_pairs
+
+def split_job_id jid =
+  if bytes_starts_with "review:" jid then
+    <"review", bytes_slice_from jid 7>
+  else if bytes_starts_with "fix:" jid then
+    <"fix", bytes_slice_from jid 4>
+  else
+    <"fix", jid>
+
+def thread_id_for_job jid =
+  let <role, bid> = split_job_id jid in
+  if role == "review" then bid ++ "-review" else bid
+
+export def pp_factory_schedule_next actor =
+  let entries = pp_bugs_list_entries <> in
+  let rec loop tries =
+    if tries <= 0 then <"err" | "cas_conflict">
+    else
+      let <prev, st_opt> = load_root_pair pp_factory_lanes_root in
+      let st = match st_opt with | <"some" | s> -> s | _ -> default_lanes_state in
+      let ready = collect_ready_jobs entries st.in_flight st.lanes in
+      match pick_sliding_slot st.max_par st.rr_cursor st.in_flight st.warmed_models st.lanes ready with
+      | <"none" |> -> <"ok" | <"idle" |>>
+      | <"some" | jid, model, next_cur> ->
+          let next_st = {
+            max_par = st.max_par;
+            rr_cursor = next_cur;
+            in_flight = <jid, model> :: st.in_flight;
+            warmed_models = st.warmed_models;
+            lanes = st.lanes;
+            require_human_approval = st.require_human_approval;
+            auto_approve_reporters = st.auto_approve_reporters;
+            max_attempts = st.max_attempts
+          } in
+          let nh = prim("store.put", next_st) in
+          if not (prim("store.cas_root", pp_factory_lanes_root, prev, nh)) then
+            loop (tries - 1)
+          else
+            let <role, bid> = split_job_id jid in
+            let tid = thread_id_for_job jid in
+            let act = non_empty_or actor "pp-factory" in
+            let prompt = role ++ " " ++ bid ++ " on lane " ++ model in
+            let _ = erde_thread_post_user pp_factory_erde_ns tid prompt in
+            let _ = erde_thread_set_status pp_factory_erde_ns tid "running" ("Running " ++ role ++ " on " ++ model) in
+            let _ =
+              if role == "fix" then
+                let _ = pp_bugs_set_status act bid "in_progress" ("Claimed by Erde lane " ++ model) "" jid in
+                <>
+              else <>
+            in
+            <"ok" | <"claimed" | {
+              job_id = jid;
+              role = role;
+              bug_id = bid;
+              model = model;
+              thread_id = tid
+            }>>
+      | _ -> <"ok" | <"idle" |>>
+  in
+  loop 6
+
+def drop_in_flight jid xs =
+  list_filter (fn p -> match p with | <id, _> -> id != jid) xs
+
+export def pp_factory_release_slot actor job_id model ok_b is_429 reply_text =
+  let jid = bytes_trim job_id in
+  let mdl = bytes_trim model in
+  if jid == "" then <"err" | "missing_job_id">
+  else
+    let rec loop tries =
+      if tries <= 0 then <"err" | "cas_conflict">
+      else
+        let <prev, st_opt> = load_root_pair pp_factory_lanes_root in
+        let st = match st_opt with | <"some" | s> -> s | _ -> default_lanes_state in
+        let next_inflight = drop_in_flight jid st.in_flight in
+        let next_lanes = aimd_update_one mdl ok_b is_429 st.lanes in
+        let next_warmed =
+          if ok_b && mdl != "" && not (list_mem mdl st.warmed_models) then
+            mdl :: st.warmed_models
+          else st.warmed_models
+        in
+        let next_st = {
+          max_par = st.max_par;
+          rr_cursor = st.rr_cursor;
+          in_flight = next_inflight;
+          warmed_models = next_warmed;
+          lanes = next_lanes;
+          require_human_approval = st.require_human_approval;
+          auto_approve_reporters = st.auto_approve_reporters;
+          max_attempts = st.max_attempts
+        } in
+        let nh = prim("store.put", next_st) in
+        if prim("store.cas_root", pp_factory_lanes_root, prev, nh) then
+          let tid = thread_id_for_job jid in
+          let txt = non_empty_or reply_text (if ok_b then "completed" else "failed") in
+          let _ =
+            if ok_b then erde_thread_complete pp_factory_erde_ns tid txt
+            else erde_thread_fail pp_factory_erde_ns tid txt
+          in
+          <"ok" | next_st>
+        else loop (tries - 1)
+    in
+    loop 6
+
+export def pp_factory_append_trace tid kind label detail =
+  let t = bytes_trim tid in
+  if t == "" then false
+  else erde_thread_append_trace pp_factory_erde_ns t (non_empty_or kind "tool") label detail
+
+export def pp_factory_get_thread tid =
+  erde_thread_load pp_factory_erde_ns (bytes_trim tid)
+
+-- ============================================================================
+-- 6. Mandatory Review, Human Approval, Landed & Needs-Rebase Transitions
+-- ============================================================================
+
+def update_candidate bid f =
+  let? c = pp_factory_get_candidate bid in
+  let c2 = f c in
+  let? _ = save_root_cas (candidate_root bid) c2 in
+  <"ok" | c2>
+
+export def pp_factory_record_review actor bug_id verdict note model =
+  let bid = bytes_trim bug_id in
+  let v = ascii_lower (bytes_trim verdict) in
+  let n = bytes_trim note in
+  let m = bytes_trim model in
+  let act = non_empty_or actor "pp-factory-reviewer" in
+  cond
+  | not (safe_bug_id bid) -> <"err" | "invalid_bug_id">
+  | bytes_len n > max_note_bytes -> <"err" | "note_too_long">
+  | v != "approve" && v != "request_changes" -> <"err" | "invalid_verdict">
+  | _ ->
+      let lanes_st = pp_factory_lanes_get <> in
+      let ts = next_clock_ns <> in
+      let? cand = pp_factory_get_candidate bid in
+      let reporter =
+        match pp_bugs_get bid with
+        | <"ok" | tk> -> ascii_lower (bytes_trim tk.entry.reporter)
+        | _ -> ""
+      in
+      let auto_reps = list_map (fn s -> ascii_lower (bytes_trim s)) lanes_st.auto_approve_reporters in
+      let reporter_trusted =
+        if auto_reps == [] then true
+        else reporter != "" && list_mem reporter auto_reps
+      in
+      let next_status =
+        if v == "approve" then
+          if lanes_st.require_human_approval || not reporter_trusted then "needs_approval" else "approved"
+        else if cand.attempt < lanes_st.max_attempts then "open"
+        else "needs_approval"
+      in
+      let cand_status =
+        if v == "approve" then next_status else "changes_requested"
+      in
+      let? updated = update_candidate bid (fn c -> {
+        bug_id = c.bug_id;
+        base_sha = c.base_sha;
+        model = c.model;
+        attempt = c.attempt;
+        summary = c.summary;
+        diff = c.diff;
+        files = c.files;
+        before_png = c.before_png;
+        after_png = c.after_png;
+        review_verdict = v;
+        review_note = n;
+        review_model = m;
+        status = cand_status;
+        commit = c.commit;
+        release_tag = c.release_tag;
+        updated_ns = ts
+      }) in
+      let msg =
+        "Mandatory review (" ++ v
+        ++ (if m != "" then " by " ++ m else "")
+        ++ "): " ++ non_empty_or n v
+      in
+      let _ = pp_bugs_add_comment act bid msg "" [] in
+      let _ = pp_bugs_set_status act bid next_status msg "" ("review-" ++ int_to_bytes updated.attempt) in
+      <"ok" | { candidate = updated; next_status = next_status }>
+
+export def pp_factory_human_decision actor bug_id decision note =
+  let bid = bytes_trim bug_id in
+  let dec = ascii_lower (bytes_trim decision) in
+  let n = bytes_trim note in
+  let act = non_empty_or actor "admin" in
+  cond
+  | not (safe_bug_id bid) -> <"err" | "invalid_bug_id">
+  | dec != "approve" && dec != "reject" && dec != "wontfix" -> <"err" | "invalid_decision">
+  | _ ->
+      let next_st =
+        match dec with
+        | "approve" -> "approved"
+        | "wontfix" -> "wontfix"
+        | _ -> "open"
+      in
+      let ts = next_clock_ns <> in
+      let _ = update_candidate bid (fn c -> {
+        bug_id = c.bug_id;
+        base_sha = c.base_sha;
+        model = c.model;
+        attempt = c.attempt;
+        summary = c.summary;
+        diff = c.diff;
+        files = c.files;
+        before_png = c.before_png;
+        after_png = c.after_png;
+        review_verdict = c.review_verdict;
+        review_note = if n != "" then n else c.review_note;
+        review_model = c.review_model;
+        status = if dec == "approve" then "approved" else "rejected";
+        commit = c.commit;
+        release_tag = c.release_tag;
+        updated_ns = ts
+      }) in
+      let msg = "Human review (" ++ dec ++ ")" ++ (if n != "" then ": " ++ n else "") in
+      let? entry = pp_bugs_set_status act bid next_st msg "" "" in
+      <"ok" | entry>
+
+export def pp_factory_mark_landed actor bug_id commit_sha note =
+  let bid = bytes_trim bug_id in
+  let sha = bytes_trim commit_sha in
+  let n = bytes_trim note in
+  let act = non_empty_or actor "pp-factory-release" in
+  if not (safe_bug_id bid) then <"err" | "invalid_bug_id">
+  else if sha == "" then <"err" | "missing_commit">
+  else
+    let ts = next_clock_ns <> in
+    let _ = update_candidate bid (fn c -> {
+      bug_id = c.bug_id;
+      base_sha = c.base_sha;
+      model = c.model;
+      attempt = c.attempt;
+      summary = c.summary;
+      diff = c.diff;
+      files = c.files;
+      before_png = c.before_png;
+      after_png = c.after_png;
+      review_verdict = c.review_verdict;
+      review_note = c.review_note;
+      review_model = c.review_model;
+      status = "landed";
+      commit = sha;
+      release_tag = c.release_tag;
+      updated_ns = ts
+    }) in
+    let msg = non_empty_or n ("Landed on main at " ++ sha) in
+    pp_bugs_set_status act bid "fixed" msg sha ""
+
+export def pp_factory_mark_needs_rebase actor bug_id note =
+  let bid = bytes_trim bug_id in
+  let n = bytes_trim note in
+  let act = non_empty_or actor "pp-factory-release" in
+  if not (safe_bug_id bid) then <"err" | "invalid_bug_id">
+  else
+    let ts = next_clock_ns <> in
+    let _ = update_candidate bid (fn c -> {
+      bug_id = c.bug_id;
+      base_sha = c.base_sha;
+      model = c.model;
+      attempt = c.attempt;
+      summary = c.summary;
+      diff = c.diff;
+      files = c.files;
+      before_png = c.before_png;
+      after_png = c.after_png;
+      review_verdict = c.review_verdict;
+      review_note = c.review_note;
+      review_model = c.review_model;
+      status = "needs_rebase";
+      commit = c.commit;
+      release_tag = c.release_tag;
+      updated_ns = ts
+    }) in
+    let msg = non_empty_or n "Rebase conflict against main; requeued for worker lane" in
+    let _ = pp_bugs_add_comment act bid msg "" [] in
+    pp_bugs_set_status act bid "needs_rebase" msg "" ""
+
+-- ============================================================================
+-- 7. Checkpoints & Bundled Releases (`factory/checkpoints`)
+-- ============================================================================
+
+export def pp_factory_list_checkpoints _ =
+  match load_root_pair pp_factory_checkpoints_root with
+  | <_, <"some" | xs>> -> xs
+  | _ -> []
+
+def rec mark_deployed_all act tag head_sha xs =
+  match xs with
+  | [] -> <>
+  | bid :: rest ->
+      let ts = next_clock_ns <> in
+      let _ = update_candidate bid (fn c -> {
+        bug_id = c.bug_id;
+        base_sha = c.base_sha;
+        model = c.model;
+        attempt = c.attempt;
+        summary = c.summary;
+        diff = c.diff;
+        files = c.files;
+        before_png = c.before_png;
+        after_png = c.after_png;
+        review_verdict = c.review_verdict;
+        review_note = c.review_note;
+        review_model = c.review_model;
+        status = "deployed";
+        commit = if c.commit == "" then head_sha else c.commit;
+        release_tag = tag;
+        updated_ns = ts
+      }) in
+      let _ = pp_bugs_set_status act bid "deployed" ("Bundled in checkpoint " ++ tag) head_sha tag in
+      mark_deployed_all act tag head_sha rest
+
+export def pp_factory_record_checkpoint actor doc =
+  let tag = bytes_trim (jstr_or "tag" doc "") in
+  let head_sha = bytes_trim (jstr_or "head_sha" doc "") in
+  let prev_sha = bytes_trim (jstr_or "prev_sha" doc "") in
+  let note = bytes_trim (jstr_or "note" doc "") in
+  let bug_ids = jstr_list "bug_ids" doc in
+  let act = non_empty_or actor "pp-factory-release" in
+  if tag == "" || head_sha == "" then <"err" | "missing_tag_or_head_sha">
+  else
+    let ts = next_clock_ns <> in
+    let rec loop tries =
+      if tries <= 0 then <"err" | "cas_conflict">
+      else
+        let <prev, opt> = load_root_pair pp_factory_checkpoints_root in
+        let cur = match opt with | <"some" | xs> -> xs | _ -> [] in
+        let cp = {
+          id = "CP-" ++ int_to_bytes (list_len cur + 1);
+          tag = tag;
+          head_sha = head_sha;
+          prev_sha = prev_sha;
+          bug_ids = bug_ids;
+          note = note;
+          created_ns = ts
+        } in
+        let nh = prim("store.put", cp :: cur) in
+        if prim("store.cas_root", pp_factory_checkpoints_root, prev, nh) then
+          let _ = mark_deployed_all act tag head_sha bug_ids in
+          <"ok" | cp>
+        else loop (tries - 1)
+    in
+    loop 6
+
+-- ============================================================================
+-- 8. JSON Encoders & Unified CLI/RPC Dispatcher
+-- ============================================================================
+
+def src_file_ref_to_json f =
+  jobj [
+    <"path", jstr f.path>;
+    <"hash", jstr f.hash>;
+    <"bytes", jint f.bytes>
+  ]
+
+export def pp_factory_src_meta_to_json m =
+  jobj [
+    <"git_sha", jstr m.git_sha>;
+    <"branch", jstr m.branch>;
+    <"seeded_ns", jint m.seeded_ns>;
+    <"files", jarr (list_map src_file_ref_to_json m.files)>
+  ]
+
+def lane_to_json ls =
+  match ls with
+  | <"lst" | m, mx, cur, cd, ok_n, rl_n> ->
+      jobj [
+        <"model", jstr m>;
+        <"max_cap", jint mx>;
+        <"cur_cap", jint cur>;
+        <"cooldown", jint cd>;
+        <"ok_count", jint ok_n>;
+        <"rate_limited", jint rl_n>
+      ]
+  | _ -> jobj []
+
+def inflight_to_json p =
+  match p with
+  | <jid, m> -> jobj [<"job_id", jstr jid>; <"model", jstr m>]
+
+export def pp_factory_lanes_to_json st =
+  jobj [
+    <"max_par", jint st.max_par>;
+    <"rr_cursor", jint st.rr_cursor>;
+    <"require_human_approval", jbool st.require_human_approval>;
+    <"auto_approve_reporters", jarr (list_map jstr st.auto_approve_reporters)>;
+    <"max_attempts", jint st.max_attempts>;
+    <"in_flight", jarr (list_map inflight_to_json st.in_flight)>;
+    <"warmed_models", jarr (list_map jstr st.warmed_models)>;
+    <"lanes", jarr (list_map lane_to_json st.lanes)>
+  ]
+
+export def pp_factory_candidate_to_json c =
+  jobj [
+    <"bug_id", jstr c.bug_id>;
+    <"base_sha", jstr c.base_sha>;
+    <"model", jstr c.model>;
+    <"attempt", jint c.attempt>;
+    <"summary", jstr c.summary>;
+    <"diff", jstr c.diff>;
+    <"files", jarr (list_map src_file_ref_to_json c.files)>;
+    <"before_png", jstr c.before_png>;
+    <"after_png", jstr c.after_png>;
+    <"review_verdict", jstr c.review_verdict>;
+    <"review_note", jstr c.review_note>;
+    <"review_model", jstr c.review_model>;
+    <"status", jstr c.status>;
+    <"commit", jstr c.commit>;
+    <"release_tag", jstr c.release_tag>;
+    <"updated_ns", jint c.updated_ns>
+  ]
+
+export def pp_factory_checkpoint_to_json cp =
+  jobj [
+    <"id", jstr cp.id>;
+    <"tag", jstr cp.tag>;
+    <"head_sha", jstr cp.head_sha>;
+    <"prev_sha", jstr cp.prev_sha>;
+    <"bug_ids", jarr (list_map jstr cp.bug_ids)>;
+    <"note", jstr cp.note>;
+    <"created_ns", jint cp.created_ns>
+  ]
+
+def thread_msg_to_json m =
+  match m with
+  | <"msg" | role, content> -> jobj [<"role", jstr role>; <"content", jstr content>]
+  | _ -> jobj []
+
+def thread_trace_to_json t =
+  match t with
+  | <"trace" | kind, label, detail> -> jobj [<"kind", jstr kind>; <"label", jstr label>; <"detail", jstr detail>]
+  | _ -> jobj []
+
+export def pp_factory_thread_to_json th =
+  jobj [
+    <"id", jstr th.id>;
+    <"status", jstr th.status>;
+    <"status_text", jstr th.status_text>;
+    <"seq", jint th.seq>;
+    <"messages", jarr (list_map thread_msg_to_json th.messages)>;
+    <"trace", jarr (list_map thread_trace_to_json th.trace)>
+  ]
+
+def cli_err e =
+  json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_factory_cli_call json_req =
+  match json_parse json_req with
+  | <"err" | _> -> cli_err "invalid_json"
+  | <"ok" | doc> ->
+      let op = ascii_lower (bytes_trim (jstr_or "op" doc "status")) in
+      let actor = jstr_or "actor" doc "pp-factory" in
+      let params = match json_get "params" doc with | <"some" | p> -> p | _ -> doc in
+      match op with
+      | "status" ->
+          json_encode (jobj [
+            <"ok", jbool true>;
+            <"src", pp_factory_src_meta_to_json (pp_factory_get_src_meta <>)>;
+            <"lanes", pp_factory_lanes_to_json (pp_factory_lanes_get <>)>;
+            <"checkpoints", jarr (list_map pp_factory_checkpoint_to_json (pp_factory_list_checkpoints <>))>
+          ])
+      | "seed_src" ->
+          (match pp_factory_seed_src params with
+           | <"ok" | m> -> json_encode (jobj [<"ok", jbool true>; <"src", pp_factory_src_meta_to_json m>])
+           | <"err" | e> -> cli_err e)
+      | "get_src" ->
+          let p = bytes_trim (jstr_or "path" params "") in
+          let bh = bytes_trim (jstr_or "hash" params "") in
+          if bh != "" then
+            (match pp_factory_get_src_blob bh with
+             | <"ok" | f> -> json_encode (jobj [<"ok", jbool true>; <"path", jstr f.path>; <"content", jstr f.content>])
+             | <"err" | e> -> cli_err e)
+          else if p != "" then
+            (match pp_factory_get_src_file p with
+             | <"ok" | f> -> json_encode (jobj [<"ok", jbool true>; <"path", jstr f.path>; <"content", jstr f.content>])
+             | <"err" | e> -> cli_err e)
+          else
+            json_encode (jobj [<"ok", jbool true>; <"src", pp_factory_src_meta_to_json (pp_factory_get_src_meta <>)>])
+      | "lanes_config" ->
+          (match pp_factory_lanes_configure params with
+           | <"ok" | st> -> json_encode (jobj [<"ok", jbool true>; <"lanes", pp_factory_lanes_to_json st>])
+           | <"err" | e> -> cli_err e)
+      | "schedule_next" ->
+          (match pp_factory_schedule_next actor with
+           | <"ok" | <"idle" |>> -> json_encode (jobj [<"ok", jbool true>; <"status", jstr "idle">])
+           | <"ok" | <"claimed" | job>> ->
+               json_encode (jobj [
+                 <"ok", jbool true>;
+                 <"status", jstr "claimed">;
+                 <"job_id", jstr job.job_id>;
+                 <"role", jstr job.role>;
+                 <"bug_id", jstr job.bug_id>;
+                 <"model", jstr job.model>;
+                 <"thread_id", jstr job.thread_id>
+               ])
+           | <"err" | e> -> cli_err e)
+      | "release_slot" ->
+          let jid = jstr_or "job_id" params "" in
+          let mdl = jstr_or "model" params "" in
+          let ok_b = jbool_or "ok" params true in
+          let is_rl = jbool_or "rate_limited" params false in
+          let rep = jstr_or "reply" params "" in
+          (match pp_factory_release_slot actor jid mdl ok_b is_rl rep with
+           | <"ok" | st> -> json_encode (jobj [<"ok", jbool true>; <"lanes", pp_factory_lanes_to_json st>])
+           | <"err" | e> -> cli_err e)
+      | "trace" ->
+          let tid = jstr_or "thread_id" params "" in
+          let kind = jstr_or "kind" params "tool" in
+          let lbl = jstr_or "label" params "" in
+          let det = jstr_or "detail" params "" in
+          json_encode (jobj [<"ok", jbool (pp_factory_append_trace tid kind lbl det)>])
+      | "thread" ->
+          let tid = jstr_or "thread_id" params "" in
+          json_encode (jobj [<"ok", jbool true>; <"thread", pp_factory_thread_to_json (pp_factory_get_thread tid)>])
+      | "put_candidate" ->
+          (match pp_factory_put_candidate actor params with
+           | <"ok" | c> -> json_encode (jobj [<"ok", jbool true>; <"candidate", pp_factory_candidate_to_json c>])
+           | <"err" | e> -> cli_err e)
+      | "get_candidate" ->
+          (match pp_factory_get_candidate (jstr_or "bug_id" params (jstr_or "id" params "")) with
+           | <"ok" | c> -> json_encode (jobj [<"ok", jbool true>; <"candidate", pp_factory_candidate_to_json c>])
+           | <"err" | e> -> cli_err e)
+      | "list_candidates" ->
+          let cs = pp_factory_list_candidates <> in
+          json_encode (jobj [<"ok", jbool true>; <"candidates", jarr (list_map pp_factory_candidate_to_json cs)>])
+      | "record_review" ->
+          let bid = jstr_or "bug_id" params (jstr_or "id" params "") in
+          let v = jstr_or "verdict" params "" in
+          let n = jstr_or "note" params "" in
+          let m = jstr_or "model" params "" in
+          (match pp_factory_record_review actor bid v n m with
+           | <"ok" | res> ->
+               json_encode (jobj [
+                 <"ok", jbool true>;
+                 <"next_status", jstr res.next_status>;
+                 <"candidate", pp_factory_candidate_to_json res.candidate>
+               ])
+           | <"err" | e> -> cli_err e)
+      | "human_decision" ->
+          let bid = jstr_or "bug_id" params (jstr_or "id" params "") in
+          let dec = jstr_or "decision" params "" in
+          let n = jstr_or "note" params "" in
+          (match pp_factory_human_decision actor bid dec n with
+           | <"ok" | _> -> json_encode (jobj [<"ok", jbool true>; <"bug_id", jstr bid>; <"decision", jstr dec>])
+           | <"err" | e> -> cli_err e)
+      | "mark_landed" ->
+          let bid = jstr_or "bug_id" params (jstr_or "id" params "") in
+          let sha = jstr_or "commit" params "" in
+          let n = jstr_or "note" params "" in
+          (match pp_factory_mark_landed actor bid sha n with
+           | <"ok" | _> -> json_encode (jobj [<"ok", jbool true>; <"bug_id", jstr bid>; <"commit", jstr sha>])
+           | <"err" | e> -> cli_err e)
+      | "mark_needs_rebase" ->
+          let bid = jstr_or "bug_id" params (jstr_or "id" params "") in
+          let n = jstr_or "note" params "" in
+          (match pp_factory_mark_needs_rebase actor bid n with
+           | <"ok" | _> -> json_encode (jobj [<"ok", jbool true>; <"bug_id", jstr bid>])
+           | <"err" | e> -> cli_err e)
+      | "record_checkpoint" ->
+          (match pp_factory_record_checkpoint actor params with
+           | <"ok" | cp> -> json_encode (jobj [<"ok", jbool true>; <"checkpoint", pp_factory_checkpoint_to_json cp>])
+           | <"err" | e> -> cli_err e)
+      | "list_checkpoints" ->
+          let cps = pp_factory_list_checkpoints <> in
+          json_encode (jobj [<"ok", jbool true>; <"checkpoints", jarr (list_map pp_factory_checkpoint_to_json cps)>])
+      | _ -> cli_err ("unknown_op:" ++ op)
+
+-- ============================================================================
+-- 9. Verification Specs (`tcvm verify`)
+-- ============================================================================
+
+def test_factory_lifecycle_step _ =
+  -- 1. Seed source snapshot in CAS
+  let? seed_doc = json_parse "{\"git_sha\":\"abc1234\",\"branch\":\"main\",\"files\":[{\"path\":\"packages/pp_bugs/pp_bugs.tuna\",\"content\":\"-- v1\"}]}" in
+  let? meta = pp_factory_seed_src seed_doc in
+  let? sf = pp_factory_get_src_file "packages/pp_bugs/pp_bugs.tuna" in
+  -- 2. Configure 2 Erde lanes (auto-approve after mandatory review)
+  let? lcfg_doc = json_parse "{\"max_par\":2,\"require_human_approval\":false,\"max_attempts\":2,\"lanes\":[{\"model\":\"lane-a\",\"max_cap\":2},{\"model\":\"lane-b\",\"max_cap\":2}]}" in
+  let? _lst = pp_factory_lanes_configure lcfg_doc in
+  -- 3. Create 2 bugs simultaneously and schedule both onto Erde lanes
+  let? b1_doc = json_parse "{\"app\":\"pricklypear-os\",\"title\":\"Bug one\",\"notes\":\"fix 1\",\"verdict\":\"bug\"}" in
+  let? b2_doc = json_parse "{\"app\":\"pricklypear-os\",\"title\":\"Bug two\",\"notes\":\"fix 2\",\"verdict\":\"bug\"}" in
+  let? e1 = pp_bugs_create_from_json "roerick" b1_doc in
+  let? e2 = pp_bugs_create_from_json "roerick" b2_doc in
+  let? s1 = pp_factory_schedule_next "worker-1" in
+  let? s2 = pp_factory_schedule_next "worker-2" in
+  match <s1, s2> with
+  | << "claimed" | j1>, <"claimed" | j2>> ->
+      -- Both claimed concurrently on distinct lanes (cold 1-slot warmup spreads across lane-a & lane-b!)
+      let ok_parallel = j1.bug_id != j2.bug_id && j1.model != j2.model in
+      -- 4. Put candidate for j1, release fixer slot, schedule mandatory review (prefers alt lane!)
+      let _ = pp_factory_append_trace j1.thread_id "tool" "patch_file" "edited pp_bugs.tuna" in
+      let? cand_doc = json_parse ("{\"bug_id\":\"" ++ j1.bug_id ++ "\",\"model\":\"" ++ j1.model ++ "\",\"summary\":\"Fixed bug one\",\"diff\":\"-v1\\n+v2\",\"files\":[{\"path\":\"packages/pp_bugs/pp_bugs.tuna\",\"content\":\"-- v2\"}]}") in
+      let? cand = pp_factory_put_candidate "worker-1" cand_doc in
+      let? _ = pp_factory_release_slot "worker-1" j1.job_id j1.model true false "candidate submitted" in
+      let? s_rev = pp_factory_schedule_next "worker-rev" in
+      (match s_rev with
+       | <"claimed" | jrev> ->
+           let ok_rev_job = jrev.role == "review" && jrev.bug_id == j1.bug_id in
+           let? rev_res = pp_factory_record_review "worker-rev" j1.bug_id "approve" "Looks clean" jrev.model in
+           let? _ = pp_factory_release_slot "worker-rev" jrev.job_id jrev.model true false "approved" in
+           let? _ = pp_factory_mark_landed "merger" j1.bug_id "def5678" "rebased cleanly" in
+           let? cp_doc = json_parse ("{\"tag\":\"v0.10.2\",\"head_sha\":\"def5678\",\"prev_sha\":\"abc1234\",\"bug_ids\":[\"" ++ j1.bug_id ++ "\"]}") in
+           let? cp = pp_factory_record_checkpoint "merger" cp_doc in
+           let? t1 = pp_bugs_get j1.bug_id in
+           let th1 = pp_factory_get_thread j1.thread_id in
+           let? _ = pp_factory_release_slot "worker-2" j2.job_id j2.model false true "429 backoff" in
+           let l_after = pp_factory_lanes_get <> in
+           let ok_all =
+             meta.git_sha == "abc1234"
+             && sf.content == "-- v1"
+             && ok_parallel
+             && cand.attempt == 1
+             && ok_rev_job
+             && rev_res.next_status == "approved"
+             && cp.tag == "v0.10.2"
+             && t1.entry.status == "deployed"
+             && list_len th1.trace == 1
+             && list_len l_after.in_flight == 0
+           in
+           <"ok" | ok_all>
+       | _ -> <"ok" | false>)
+  | _ -> <"ok" | false>
+
+def test_factory_lifecycle _ =
+  match test_factory_lifecycle_step <> with
+  | <"ok" | true> -> true
+  | _ -> false
+
+spec pp_factory_schedule_next
+  "Schedules concurrent bug fixes and mandatory reviews across Erde lanes via pick_sliding_slot + aimd_update_one + tcvm_erde_thread."
+  status implemented
+  caps [store]
+  accept [store] "seeds CAS source, spreads concurrent fixes across Erde lanes, runs mandatory review, lands, checkpoints, and applies 429 AIMD backoff" =
+    test_factory_lifecycle <>

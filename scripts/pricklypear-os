@@ -88,6 +88,19 @@ cmd_build() {
     --dep "$LIBS/core_std.tpack" \
     --dep "$LIBS/core_bytes.tpack" \
     --dep "$LIBS/core_json.tpack" \
+    --dep "$ERDE_BUNDLES/tcvm_erde_schedule.tpack" \
+    --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
+    --dep "$ROOT/bundles/pp_bugs.tpack" \
+    pkg/pp_factory 0.1.0 \
+    "$ROOT/packages/pp_factory/pp_factory.tuna" \
+    "$ROOT/bundles/pp_factory.tpack" \
+    > "$ROOT/bundles/pp_factory.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_factory.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    --dep "$LIBS/core_json.tpack" \
     pkg/pp_drive 0.1.0 \
     "$ROOT/packages/pp_drive/pp_drive.tuna" \
     "$ROOT/bundles/pp_drive.tpack" \
@@ -122,10 +135,11 @@ cmd_build() {
     --dep "$ROOT/bundles/tcvm_crypto_aead.tpack" \
     --dep "$ROOT/bundles/pp_cas_sync.tpack" \
     --dep "$ROOT/bundles/pp_bugs.tpack" \
+    --dep "$ROOT/bundles/pp_factory.tpack" \
     --dep "$ROOT/bundles/pp_drive.tpack" \
     --dep "$ROOT/bundles/pp_htmx.tpack" \
     --dep "$ROOT/bundles/pp_docs.tpack" \
-    pkg/pp_os_runtime 0.10.1 \
+    pkg/pp_os_runtime 0.10.2 \
     "$ROOT/packages/pp_os_runtime/pp_os_runtime.tuna" \
     "$ROOT/bundles/pp_os_runtime.tpack" \
     > "$ROOT/bundles/pp_os_runtime.manifest"
@@ -140,7 +154,7 @@ cmd_build() {
     --dep "$ERDE_BUNDLES/tcvm_erde_runner.tpack" \
     --dep "$ROOT/bundles/pp_bugs.tpack" \
     --dep "$ROOT/bundles/pp_docs.tpack" \
-    pkg/pp_os_erde_worker 0.10.1 \
+    pkg/pp_os_erde_worker 0.10.2 \
     "$ROOT/packages/pp_os_erde_worker/pp_os_erde_worker.tuna" \
     "$ROOT/bundles/pp_os_erde_worker.tpack" \
     > "$ROOT/bundles/pp_os_erde_worker.manifest"
@@ -158,6 +172,7 @@ minimal_base_tpacks() {
     "$ROOT/bundles/tcvm_crypto_aead.tpack"
     "$ROOT/bundles/pp_cas_sync.tpack"
     "$ROOT/bundles/pp_bugs.tpack"
+    "$ROOT/bundles/pp_factory.tpack"
     "$ROOT/bundles/pp_drive.tpack"
     "$ROOT/bundles/pp_htmx.tpack"
     "$ROOT/bundles/pp_docs.tpack"

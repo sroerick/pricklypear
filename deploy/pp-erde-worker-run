@@ -101,6 +101,7 @@ OPTIONAL_TRUSTED_PACKAGES: dict[str, str] = {
     "tcvm_crypto_aead.tpack": "pkg/tcvm_crypto_aead",
     "pp_cas_sync.tpack": "pkg/pp_cas_sync",
     "pp_bugs.tpack": "pkg/pp_bugs",
+    "pp_factory.tpack": "pkg/pp_factory",
     "pp_drive.tpack": "pkg/pp_drive",
     "pp_htmx.tpack": "pkg/pp_htmx",
     "pp_docs.tpack": "pkg/pp_docs",

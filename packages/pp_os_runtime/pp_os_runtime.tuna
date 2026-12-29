@@ -111,6 +111,14 @@ import "pkg/pp_bugs" [
   pp_bugs_entry_to_json,
   pp_bugs_ticket_to_json
 ]
+import "pkg/pp_factory" [
+  pp_factory_get_src_meta,
+  pp_factory_lanes_get,
+  pp_factory_get_candidate,
+  pp_factory_human_decision,
+  pp_factory_list_checkpoints,
+  pp_factory_cli_call
+]
 import "pkg/pp_drive" [
   pp_drive_root_for,
   pp_drive_norm_path,
@@ -145,7 +153,7 @@ import "pkg/pp_docs" [
   pp_docs_search
 ]
 
-def pp_os_version = "0.10.1"
+def pp_os_version = "0.10.2"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -4844,9 +4852,91 @@ def pp_os_render_feedback_atts item_id att_cnt =
         ++ "</div>"
     | _ -> ""
 
-def pp_os_render_feedback_row it =
+def pp_os_status_badge st =
+  match st with
+  | "in_progress" -> "<span class=\"badge\" style=\"background:#122d4f;border-color:#388bfd;color:#79c0ff\">in progress</span>"
+  | "in_review" -> "<span class=\"badge\" style=\"background:#2b194d;border-color:#8957e5;color:#d2a8ff\">in review</span>"
+  | "needs_approval" -> "<span class=\"badge\" style=\"background:#3d2b0a;border-color:#d29922;color:#f2cc60\">needs approval</span>"
+  | "approved" -> "<span class=\"badge\" style=\"background:#133a24;border-color:#2ea043;color:#7ee787\">approved</span>"
+  | "needs_rebase" -> "<span class=\"badge\" style=\"background:#44181a;border-color:#f85149;color:#ff7b72\">needs rebase</span>"
+  | "fixed" | "verified" -> "<span class=\"badge\" style=\"background:#133a24;border-color:#2ea043;color:#7ee787\">" ++ pp_os_html_esc st ++ "</span>"
+  | "deployed" -> "<span class=\"badge\" style=\"background:#0f3a36;border-color:#2dd4bf;color:#5eead4\">deployed</span>"
+  | _ -> "<span class=\"badge\">" ++ pp_os_html_esc st ++ "</span>"
+
+def pp_os_render_candidate_box ident it =
+  match pp_factory_get_candidate it.id with
+  | <"ok" | cand> ->
+      let rev_badge =
+        if cand.review_verdict == "approve" then
+          " <span class=\"badge\" style=\"background:#133a24;border-color:#2ea043;color:#7ee787\">review: approve</span>"
+        else if cand.review_verdict == "request_changes" then
+          " <span class=\"badge\" style=\"background:#44181a;border-color:#f85149;color:#ff7b72\">review: changes</span>"
+        else ""
+      in
+      let diff_html =
+        if cand.diff == "" then ""
+        else
+          "<details style=\"margin-top:.3rem\"><summary style=\"cursor:pointer;font-size:.78rem\" class=\"muted\">Candidate #"
+          ++ int_to_bytes cand.attempt ++ " diff (" ++ pp_os_html_esc (pp_os_short12 cand.base_sha) ++ " · " ++ pp_os_html_esc cand.model ++ ")</summary>"
+          ++ "<pre style=\"max-height:240px;overflow:auto;font-size:.74rem;margin-top:.25rem\"><code>" ++ pp_os_html_esc cand.diff ++ "</code></pre></details>"
+      in
+      let rev_note_html =
+        if cand.review_note == "" then ""
+        else "<div class=\"muted\" style=\"font-size:.78rem;margin-top:.2rem\">Reviewer" ++ (if cand.review_model != "" then " (" ++ pp_os_html_esc cand.review_model ++ ")" else "") ++ ": " ++ pp_os_html_esc cand.review_note ++ "</div>"
+      in
+      let actions_html =
+        if ident.is_admin && (it.status == "needs_approval" || it.status == "in_review") then
+          "<div style=\"display:flex;gap:.35rem;margin-top:.35rem;flex-wrap:wrap\">"
+          ++ "<form method=\"post\" action=\"/feedback/factory-decision\" hx-post=\"/feedback/factory-decision\" hx-target=\"#feedback-pane\" style=\"display:inline;padding:0;border:none;background:none\">"
+          ++ "<input type=\"hidden\" name=\"id\" value=\"" ++ pp_os_html_esc it.id ++ "\">"
+          ++ "<input type=\"hidden\" name=\"decision\" value=\"approve\">"
+          ++ "<button type=\"submit\" style=\"background:#238636;padding:.2rem .55rem;font-size:.78rem\">Approve &amp; Queue Merge</button></form>"
+          ++ "<form method=\"post\" action=\"/feedback/factory-decision\" hx-post=\"/feedback/factory-decision\" hx-target=\"#feedback-pane\" style=\"display:inline;padding:0;border:none;background:none\">"
+          ++ "<input type=\"hidden\" name=\"id\" value=\"" ++ pp_os_html_esc it.id ++ "\">"
+          ++ "<input type=\"hidden\" name=\"decision\" value=\"reject\">"
+          ++ "<button type=\"submit\" class=\"secondary\" style=\"padding:.2rem .55rem;font-size:.78rem\">Reject &amp; Retry</button></form>"
+          ++ "</div>"
+        else ""
+      in
+      "<div style=\"margin-top:.4rem;padding:.45rem .6rem;border:1px solid var(--pp-border,#30363d);border-radius:6px;background:rgba(56,139,253,.06)\">"
+      ++ "<div style=\"font-size:.8rem\"><strong>Factory Candidate #" ++ int_to_bytes cand.attempt ++ "</strong>"
+      ++ (if cand.model != "" then " <span class=\"badge\">" ++ pp_os_html_esc cand.model ++ "</span>" else "")
+      ++ rev_badge
+      ++ (if cand.release_tag != "" then " <span class=\"badge\">" ++ pp_os_html_esc cand.release_tag ++ "</span>" else "")
+      ++ "</div>"
+      ++ (if cand.summary != "" then "<div style=\"font-size:.82rem;margin-top:.2rem\">" ++ pp_os_html_esc cand.summary ++ "</div>" else "")
+      ++ rev_note_html ++ diff_html ++ actions_html ++ "</div>"
+  | _ -> ""
+
+def pp_os_render_factory_bar _ =
+  let meta = pp_factory_get_src_meta <> in
+  let l = pp_factory_lanes_get <> in
+  let cps = pp_factory_list_checkpoints <> in
+  let cp_txt =
+    match cps with
+    | cp :: _ -> " · latest checkpoint: <code>" ++ pp_os_html_esc cp.tag ++ "</code> (" ++ pp_os_html_esc (pp_os_short12 cp.head_sha) ++ ")"
+    | [] -> ""
+  in
+  let sha_txt =
+    if meta.git_sha == "" then "not seeded"
+    else "<code>" ++ pp_os_html_esc (pp_os_short12 meta.git_sha) ++ "</code> (" ++ int_to_bytes (list_len meta.files) ++ " files)"
+  in
+  let mode_txt =
+    if l.require_human_approval then "human gate (all)"
+    else if l.auto_approve_reporters == [] then "auto-approve (all)"
+    else "auto-approve: " ++ pp_os_html_esc (bytes_join ", " l.auto_approve_reporters) ++ " (others: review gate)"
+  in
+  "<div class=\"card\" style=\"margin-bottom:.85rem;padding:.6rem .85rem;font-size:.82rem;display:flex;gap:.75rem;flex-wrap:wrap;align-items:center\">"
+  ++ "<strong>Factory</strong>"
+  ++ "<span>base: " ++ sha_txt ++ "</span>"
+  ++ "<span>Erde lanes: " ++ int_to_bytes (list_len l.lanes) ++ " (in-flight: " ++ int_to_bytes (list_len l.in_flight) ++ "/" ++ int_to_bytes l.max_par ++ ")</span>"
+  ++ "<span class=\"badge\">" ++ mode_txt ++ "</span>"
+  ++ cp_txt ++ "</div>"
+
+def pp_os_render_feedback_row ident it =
   let notes_html = if it.notes == "" then "<span class=\"muted\">(no notes)</span>" else "<div style=\"white-space:pre-wrap;margin-top:.25rem\">" ++ pp_os_html_esc it.notes ++ "</div>" in
   let atts_html = pp_os_render_feedback_atts it.id it.attachment_count in
+  let cand_html = pp_os_render_candidate_box ident it in
   let route_txt = if it.route == "" then "/" else it.route in
   let ms_badge =
     if it.batch == "mothership" || bytes_starts_with "mothership:" it.reporter then
@@ -4857,21 +4947,26 @@ def pp_os_render_feedback_row it =
   ++ "<td><code>" ++ pp_os_html_esc it.id ++ "</code></td>"
   ++ "<td><span class=\"badge\">" ++ pp_os_html_esc it.app ++ "</span>" ++ ms_badge ++ "</td>"
   ++ "<td>" ++ pp_os_verdict_badge it.verdict ++ " <span class=\"badge\">" ++ pp_os_html_esc it.severity ++ "</span></td>"
-  ++ "<td><strong>" ++ pp_os_html_esc it.title ++ "</strong>" ++ notes_html ++ atts_html
+  ++ "<td><strong>" ++ pp_os_html_esc it.title ++ "</strong>" ++ notes_html ++ atts_html ++ cand_html
   ++ "<div class=\"muted\" style=\"font-size:.78rem;margin-top:.25rem\">route: <code>" ++ pp_os_html_esc route_txt ++ "</code> · by " ++ pp_os_html_esc it.reporter ++ " · " ++ pp_os_html_esc it.batch
   ++ " · " ++ int_to_bytes it.event_count ++ " ev"
   ++ (if it.attachment_count > 0 then " · " ++ int_to_bytes it.attachment_count ++ " att" else "")
   ++ (if it.commit != "" then " · <code>" ++ pp_os_html_esc it.commit ++ "</code>" else "")
   ++ " · <a href=\"/api/bugs/" ++ pp_os_html_esc it.id ++ "\">JSON</a></div></td>"
-  ++ "<td><span class=\"badge\">" ++ pp_os_html_esc it.status ++ "</span>"
+  ++ "<td>" ++ pp_os_status_badge it.status
   ++ "<form method=\"post\" action=\"/feedback/status\" hx-post=\"/feedback/status\" hx-target=\"#feedback-pane\" hx-optimistic-target=\"closest tr\" style=\"margin-top:.35rem;display:flex;gap:.3rem;flex-wrap:wrap;padding:0;border:none;background:none\">"
   ++ "<input type=\"hidden\" name=\"id\" value=\"" ++ pp_os_html_esc it.id ++ "\">"
   ++ "<select name=\"status\" aria-label=\"Status\" style=\"width:auto;margin:0;padding:.2rem .35rem;font-size:.78rem\">"
   ++ "<option value=\"open\"" ++ (if it.status == "open" then " selected" else "") ++ ">open</option>"
   ++ "<option value=\"triaged\"" ++ (if it.status == "triaged" then " selected" else "") ++ ">triaged</option>"
+  ++ "<option value=\"in_progress\"" ++ (if it.status == "in_progress" then " selected" else "") ++ ">in_progress</option>"
+  ++ "<option value=\"in_review\"" ++ (if it.status == "in_review" then " selected" else "") ++ ">in_review</option>"
+  ++ "<option value=\"needs_approval\"" ++ (if it.status == "needs_approval" then " selected" else "") ++ ">needs_approval</option>"
+  ++ "<option value=\"approved\"" ++ (if it.status == "approved" then " selected" else "") ++ ">approved</option>"
+  ++ "<option value=\"needs_rebase\"" ++ (if it.status == "needs_rebase" then " selected" else "") ++ ">needs_rebase</option>"
   ++ "<option value=\"fixed\"" ++ (if it.status == "fixed" then " selected" else "") ++ ">fixed</option>"
   ++ "<option value=\"verified\"" ++ (if it.status == "verified" then " selected" else "") ++ ">verified</option>"
-  ++ "<option value=\"approved\"" ++ (if it.status == "approved" then " selected" else "") ++ ">approved</option>"
+  ++ "<option value=\"deployed\"" ++ (if it.status == "deployed" then " selected" else "") ++ ">deployed</option>"
   ++ "<option value=\"wontfix\"" ++ (if it.status == "wontfix" then " selected" else "") ++ ">wontfix</option>"
   ++ "</select><button type=\"submit\" style=\"padding:.2rem .5rem;font-size:.78rem\">Set</button></form></td>"
   ++ "</tr>"
@@ -4890,7 +4985,7 @@ def pp_os_render_feedback_pane req ident notice_html =
   in
   let rows_body =
     if items == [] then "<tr class=\"empty\"><td colspan=\"5\" class=\"muted\">No feedback items match this filter yet. Press <code>Ctrl+Shift+F</code> anywhere or add an item below.</td></tr>"
-    else bytes_join "" (list_map pp_os_render_feedback_row items)
+    else bytes_join "" (list_map (pp_os_render_feedback_row ident) items)
   in
   let rows_html =
     "<table><thead><tr><th>ID</th><th>App</th><th>Verdict</th><th>Details</th><th>Status</th></tr></thead><tbody id=\"feedback-tbody\">"
@@ -4910,6 +5005,10 @@ def pp_os_render_feedback_pane req ident notice_html =
     ++ mk_filt "/feedback?verdict=bug" "Bugs" (verdict_f == "bug")
     ++ mk_filt "/feedback?verdict=idea" "Ideas" (verdict_f == "idea")
     ++ mk_filt "/feedback?status=open" "Open Only" (status_f == "open")
+    ++ mk_filt "/feedback?status=in_review" "In Review" (status_f == "in_review")
+    ++ mk_filt "/feedback?status=needs_approval" "Needs Approval" (status_f == "needs_approval")
+    ++ mk_filt "/feedback?status=approved" "Approved" (status_f == "approved")
+    ++ mk_filt "/feedback?status=deployed" "Deployed" (status_f == "deployed")
     ++ mk_filt "/feedback?source=mothership" "Mothership" (source_f == "mothership")
     ++ "<span class=\"muted\" style=\"margin-left:.5rem\">App:</span>"
     ++ mk_filt "/feedback?app=notes" "notes" (app_f == "notes")
@@ -4937,6 +5036,7 @@ def pp_os_render_feedback_pane req ident notice_html =
   in
   "<div id=\"feedback-pane\"><h1>Human Feedback Queue</h1>"
   ++ "<p class=\"muted\">Every note from <a href=\"/\">Filmstrip Showcase</a>, the floating feedback drawer, and <code>bugctl.py</code> lands in the CAS event DAG (<code>data/bugs/index</code>).</p>"
+  ++ pp_os_render_factory_bar <>
   ++ notice_html ++ filter_bar ++ "<div class=\"card\" style=\"margin-bottom:1rem\">" ++ rows_html ++ "</div>" ++ form_html ++ "</div>"
 
 def pp_os_render_feedback_page req ident notice_html =
@@ -4968,6 +5068,18 @@ def pp_os_handle_feedback_status_form req ident =
     let fid = pp_os_form_get form "id" in
     let st = pp_os_form_get form "status" in
     let _ = pp_bugs_set_status ident.name fid st "" "" "" in
+    if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_feedback_pane req ident "")
+    else tcvm_pricklypear_resp_redirect "/feedback"
+
+def pp_os_handle_feedback_factory_decision req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false req.htmx.is_hx
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" false req.htmx.is_hx
+  else
+    let form = pp_os_parse_form req.body in
+    let fid = pp_os_form_get form "id" in
+    let dec = pp_os_form_get form "decision" in
+    let note = pp_os_form_get form "note" in
+    let _ = pp_factory_human_decision ident.name fid dec note in
     if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_feedback_pane req ident "")
     else tcvm_pricklypear_resp_redirect "/feedback"
 
@@ -7243,6 +7355,23 @@ def pp_os_sync_obj_authz ident root_dec target_hash =
     let root_h = pp_os_store_root_hex r in
     pp_os_hash_reachable_from root_h (bytes_trim target_hash) 4096
 
+def pp_os_rpc_factory id_val op require_admin params ident =
+  if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+  else if require_admin && not ident.is_admin then pp_os_rpc_err id_val (-32003) "forbidden"
+  else
+    let req_s = json_encode (jobj [<"op", jstr op>; <"actor", jstr ident.name>; <"params", params>]) in
+    let raw = pp_factory_cli_call req_s in
+    match json_parse raw with
+    | <"ok" | res> ->
+        let ok_b =
+          match jget_bool "ok" res with
+          | <"some" | b> -> b
+          | _ -> false
+        in
+        if ok_b then pp_os_rpc_ok id_val res
+        else pp_os_rpc_err id_val (-32000) (pp_os_str_or "error" res "factory_error")
+    | _ -> pp_os_rpc_err id_val (-32000) "factory_invalid_response"
+
 def pp_os_rpc_dispatch id_val method params ident =
   match method with
   | "health" ->
@@ -7450,6 +7579,23 @@ def pp_os_rpc_dispatch id_val method params ident =
         (match pp_cas_sync_object_refs h with
          | <"ok" | refs> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"hash", jstr (bytes_trim h)>; <"refs", jarr (list_map jstr refs)>])
          | <"err" | e> -> pp_os_rpc_err id_val (-32000) e)
+  | "factory.status" -> pp_os_rpc_factory id_val "status" false params ident
+  | "factory.seed_src" -> pp_os_rpc_factory id_val "seed_src" true params ident
+  | "factory.get_src" -> pp_os_rpc_factory id_val "get_src" false params ident
+  | "factory.lanes_config" -> pp_os_rpc_factory id_val "lanes_config" true params ident
+  | "factory.schedule_next" -> pp_os_rpc_factory id_val "schedule_next" true params ident
+  | "factory.release_slot" -> pp_os_rpc_factory id_val "release_slot" true params ident
+  | "factory.trace" -> pp_os_rpc_factory id_val "trace" true params ident
+  | "factory.thread" -> pp_os_rpc_factory id_val "thread" false params ident
+  | "factory.put_candidate" -> pp_os_rpc_factory id_val "put_candidate" true params ident
+  | "factory.get_candidate" -> pp_os_rpc_factory id_val "get_candidate" false params ident
+  | "factory.list_candidates" -> pp_os_rpc_factory id_val "list_candidates" false params ident
+  | "factory.record_review" -> pp_os_rpc_factory id_val "record_review" true params ident
+  | "factory.human_decision" -> pp_os_rpc_factory id_val "human_decision" true params ident
+  | "factory.mark_landed" -> pp_os_rpc_factory id_val "mark_landed" true params ident
+  | "factory.mark_needs_rebase" -> pp_os_rpc_factory id_val "mark_needs_rebase" true params ident
+  | "factory.record_checkpoint" -> pp_os_rpc_factory id_val "record_checkpoint" true params ident
+  | "factory.list_checkpoints" -> pp_os_rpc_factory id_val "list_checkpoints" false params ident
   | _ -> pp_os_rpc_err id_val (-32601) ("Method not found: " ++ method)
 
 def pp_os_handle_sync_get_object req ident path =
@@ -8148,6 +8294,8 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_feedback_form req ident
   | (path == "/feedback/status" || path == "/bugs/status") && meth == "POST" ->
       pp_os_handle_feedback_status_form req ident
+  | (path == "/feedback/factory-decision" || path == "/bugs/factory-decision") && meth == "POST" ->
+      pp_os_handle_feedback_factory_decision req ident
   | path == "/review" && (meth == "GET" || meth == "HEAD") ->
       if ident.id == "" then tcvm_pricklypear_resp_redirect "/login"
       else tcvm_pricklypear_resp_html 200 (pp_os_render_filmstrip_shell req ident true)

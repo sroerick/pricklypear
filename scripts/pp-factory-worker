@@ -1,0 +1,863 @@
+#!/usr/bin/env python3
+"""pp-factory-worker: Dev-box multi-lane Erde software factory worker with local Chromium CDP.
+
+Cycles Erde lanes natively via CAS `factory.schedule_next` (`core/erde_schedule`'s
+`pick_sliding_slot`) and `factory.release_slot` (`aimd_update_one` 429 backoff),
+persisting live traces into real Erde threads (`erde/factory/thread/<bug_id>`).
+
+- Chromium NEVER runs inside the Pricklypear server image: all staging `tcvm serve`
+  instances and headless Chromium CDP captures run strictly on this dev box.
+- Edits live in CAS (`factory/candidate/<bug_id>`) stamped with `base_sha`, ready for
+  the serialized merger/release agent (`pp-factory-release`) to rebase and ship.
+- Mandatory review: every submitted candidate enters `in_review` and is scheduled
+  onto a fresh, read-only Reviewer lane (preferring a distinct model lane if configured)
+  before entering `approved` (or `needs_approval` when `--require-human-approval` is set).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures
+import json
+import os
+import re
+import signal
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from pp_factory_common import (  # noqa: E402
+    PP_ROOT,
+    TRACKED_SOURCE_PATHS,
+    FactoryClient,
+    list_tuna_defs,
+    make_unified_diff,
+    pack_changed_packages,
+    read_tuna_def,
+    search_tuna,
+    stage_and_snap,
+)
+
+# ============================================================================
+# 1. Minimal OpenAI-Compatible & Anthropic Multimodal Chat Client
+# ============================================================================
+
+class RateLimitError(RuntimeError):
+    """Raised on HTTP 429 so Erde AIMD (`aimd_update_one`) can cool down the lane."""
+
+
+def load_env_file(path: Path) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def resolve_llm_config(model: str, base_url_override: str = "", api_key_override: str = "") -> dict[str, str]:
+    env_fallback = load_env_file(Path.home() / "llm.env")
+
+    def get_key(name: str) -> str:
+        return os.environ.get(name) or env_fallback.get(name) or ""
+
+    if api_key_override and base_url_override:
+        wire = "anthropic" if "anthropic.com" in base_url_override else "openai"
+        return {"wire": wire, "base_url": base_url_override.rstrip("/"), "api_key": api_key_override, "model": model}
+
+    ml = model.lower()
+    if ml.startswith("claude") and get_key("ANTHROPIC_API_KEY"):
+        return {
+            "wire": "anthropic",
+            "base_url": (base_url_override or "https://api.anthropic.com").rstrip("/"),
+            "api_key": api_key_override or get_key("ANTHROPIC_API_KEY"),
+            "model": model,
+        }
+    if (ml.startswith("syn:") or ml.startswith("hf:")) and get_key("SYNTHETIC_API_KEY"):
+        return {
+            "wire": "openai",
+            "base_url": (base_url_override or "https://api.synthetic.new/openai/v1").rstrip("/"),
+            "api_key": api_key_override or get_key("SYNTHETIC_API_KEY"),
+            "model": model,
+        }
+    if get_key("OPENROUTER_API_KEY") and "/" in model:
+        return {
+            "wire": "openai",
+            "base_url": (base_url_override or "https://openrouter.ai/api/v1").rstrip("/"),
+            "api_key": api_key_override or get_key("OPENROUTER_API_KEY"),
+            "model": model,
+        }
+    if get_key("OPENAI_API_KEY"):
+        return {
+            "wire": "openai",
+            "base_url": (base_url_override or "https://api.openai.com/v1").rstrip("/"),
+            "api_key": api_key_override or get_key("OPENAI_API_KEY"),
+            "model": model,
+        }
+    if get_key("SYNTHETIC_API_KEY"):
+        return {
+            "wire": "openai",
+            "base_url": (base_url_override or "https://api.synthetic.new/openai/v1").rstrip("/"),
+            "api_key": api_key_override or get_key("SYNTHETIC_API_KEY"),
+            "model": model,
+        }
+    raise RuntimeError(f"No API key found for model {model!r} (checked env & ~/llm.env)")
+
+
+def call_llm(
+    cfg: dict[str, str],
+    system_prompt: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    max_tokens: int = 8192,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Call OpenAI-compatible or Anthropic Messages API; returns (text, tool_calls)."""
+    if cfg["wire"] == "anthropic":
+        return _call_anthropic(cfg, system_prompt, messages, tools, max_tokens)
+    return _call_openai(cfg, system_prompt, messages, tools, max_tokens)
+
+
+def _call_openai(
+    cfg: dict[str, str],
+    system_prompt: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    max_tokens: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    url = cfg["base_url"]
+    if not url.endswith("/chat/completions"):
+        url = f"{url}/chat/completions"
+    oa_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    oa_msgs.extend(messages)
+    oa_tools = [
+        {"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["parameters"]}}
+        for t in tools
+    ]
+    payload: dict[str, Any] = {
+        "model": cfg["model"],
+        "messages": oa_msgs,
+        "max_tokens": max_tokens,
+    }
+    if oa_tools:
+        payload["tools"] = oa_tools
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {cfg['api_key']}"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 429:
+            raise RateLimitError(f"429 rate limited: {body[:240]}") from exc
+        raise RuntimeError(f"LLM HTTP {exc.code}: {body[:400]}") from exc
+
+    choices = doc.get("choices") or []
+    if not choices:
+        raise RuntimeError("LLM returned empty choices")
+    msg = choices[0].get("message") or {}
+    text = msg.get("content") or ""
+    tcalls: list[dict[str, Any]] = []
+    for tc in msg.get("tool_calls") or []:
+        fn = tc.get("function") or {}
+        raw_args = fn.get("arguments") or "{}"
+        try:
+            args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+        except Exception:
+            args = {}
+        tcalls.append({"id": tc.get("id") or "tc_1", "name": fn.get("name") or "", "args": args})
+    return text, tcalls
+
+
+def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for m in messages:
+        role = m["role"]
+        if role == "tool":
+            blk = {"type": "tool_result", "tool_use_id": m["tool_call_id"], "content": m["content"]}
+            if out and out[-1]["role"] == "user" and isinstance(out[-1]["content"], list):
+                out[-1]["content"].append(blk)
+            else:
+                out.append({"role": "user", "content": [blk]})
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            blks: list[dict[str, Any]] = []
+            if m.get("content"):
+                blks.append({"type": "text", "text": str(m["content"])})
+            for tc in m["tool_calls"]:
+                fn = tc["function"]
+                args = json.loads(fn["arguments"]) if isinstance(fn["arguments"], str) else fn["arguments"]
+                blks.append({"type": "tool_use", "id": tc["id"], "name": fn["name"], "input": args})
+            out.append({"role": "assistant", "content": blks})
+            continue
+        content = m.get("content")
+        if isinstance(content, list):
+            blks = []
+            for part in content:
+                if part.get("type") == "text":
+                    blks.append({"type": "text", "text": part["text"]})
+                elif part.get("type") == "image_url":
+                    du = part["image_url"]["url"]
+                    if du.startswith("data:image/png;base64,"):
+                        blks.append({
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": "image/png", "data": du.split(",", 1)[1]},
+                        })
+            out.append({"role": role, "content": blks})
+        else:
+            out.append({"role": role, "content": str(content or "")})
+    return out
+
+
+def _call_anthropic(
+    cfg: dict[str, str],
+    system_prompt: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    max_tokens: int,
+) -> tuple[str, list[dict[str, Any]]]:
+    url = cfg["base_url"]
+    if not url.endswith("/v1/messages"):
+        url = f"{url}/v1/messages"
+    ant_tools = [
+        {"name": t["name"], "description": t["description"], "input_schema": t["parameters"]}
+        for t in tools
+    ]
+    payload: dict[str, Any] = {
+        "model": cfg["model"],
+        "system": system_prompt,
+        "messages": _to_anthropic_messages(messages),
+        "max_tokens": max_tokens,
+    }
+    if ant_tools:
+        payload["tools"] = ant_tools
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": cfg["api_key"],
+            "anthropic-version": "2023-06-01",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 429:
+            raise RateLimitError(f"429 rate limited: {body[:240]}") from exc
+        raise RuntimeError(f"Anthropic HTTP {exc.code}: {body[:400]}") from exc
+
+    text_parts: list[str] = []
+    tcalls: list[dict[str, Any]] = []
+    for blk in doc.get("content") or []:
+        if blk.get("type") == "text":
+            text_parts.append(blk.get("text") or "")
+        elif blk.get("type") == "tool_use":
+            tcalls.append({"id": blk.get("id") or "tu_1", "name": blk.get("name") or "", "args": blk.get("input") or {}})
+    return "\n".join(text_parts), tcalls
+
+
+# ============================================================================
+# 2. Fixer Lane (CAS Source Edits + Incremental Pack + Local Chromium Snap)
+# ============================================================================
+
+FIXER_SYSTEM_PROMPT = """You are a Pricklypear OS Factory Fixer agent running on an Erde lane.
+You fix bugs filed in `pp_bugs` by making minimal, surgical edits to pure-Tuna `.tuna` files in CAS,
+verifying compilation via incremental `tcvm pack`, and visually verifying your fix in a local headless
+Chromium staging instance (`stage_and_snap`) before calling `submit_fix`.
+
+RULES:
+1. Keep diffs minimal and surgical — parallel Erde lanes may be editing other functions in `pp_os_runtime.tuna`
+   at the same time, and Git 3-way rebase merges non-overlapping hunks cleanly.
+2. Tuna syntax reminders: string concat is `++`, equality is `==`/`!=`, unit is `<>`, 0-child rose tree is `<"none" |>`,
+   lists and records use `;`, recursive top-level defs need `def rec`.
+3. ALWAYS verify with `stage_and_snap` on the bug's route + viewport after patching (ensure zero console/network errors).
+4. Once verified, call `submit_fix(summary=...)` to publish the immutable CAS candidate for mandatory review.
+"""
+
+FIXER_TOOLS = [
+    {
+        "name": "list_files",
+        "description": "List editable .tuna source files in CAS.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "search_code",
+        "description": "Case-insensitive substring search across a .tuna file in CAS.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "query": {"type": "string"},
+            },
+            "required": ["path", "query"],
+        },
+    },
+    {
+        "name": "list_defs",
+        "description": "List top-level def names and line ranges in a .tuna file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "filter": {"type": "string", "description": "Optional substring filter"},
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "read_def",
+        "description": "Read the exact source of a named top-level def in a .tuna file.",
+        "parameters": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}, "name": {"type": "string"}},
+            "required": ["path", "name"],
+        },
+    },
+    {
+        "name": "read_lines",
+        "description": "Read a line range (1-indexed, inclusive, max 200 lines) of a .tuna file.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "start": {"type": "integer"},
+                "end": {"type": "integer"},
+            },
+            "required": ["path", "start", "end"],
+        },
+    },
+    {
+        "name": "patch_file",
+        "description": "Replace an exact unique substring in a .tuna file and immediately verify compilation via incremental tcvm pack.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "old_text": {"type": "string"},
+                "new_text": {"type": "string"},
+            },
+            "required": ["path", "old_text", "new_text"],
+        },
+    },
+    {
+        "name": "stage_and_snap",
+        "description": "Boot a local ephemeral staging tcvm serve with your current edits and screenshot/audit a route via local Chromium CDP.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "route": {"type": "string", "description": "Path like /feedback or /browser"},
+                "viewport": {"type": "string", "description": "desktop, mobile, or WxH"},
+                "steps": {
+                    "type": "array",
+                    "description": "Optional interactive CDP steps (click, click_text, fill, wait, submit_form)",
+                    "items": {"type": "object"},
+                },
+                "full_page": {"type": "boolean"},
+            },
+            "required": ["route"],
+        },
+    },
+    {
+        "name": "submit_fix",
+        "description": "Submit your verified edits as an immutable CAS candidate for mandatory review.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "Concise 1-2 sentence summary of the root cause and fix"},
+            },
+            "required": ["summary"],
+        },
+    },
+]
+
+
+def _load_cas_sources(client: FactoryClient) -> tuple[str, dict[str, str]]:
+    meta = client.rpc("factory.get_src", {}).get("src") or {}
+    base_sha = str(meta.get("git_sha") or "")
+    files: dict[str, str] = {}
+    for fref in meta.get("files") or []:
+        p = str(fref.get("path") or "")
+        if p:
+            res = client.rpc("factory.get_src", {"path": p})
+            files[p] = str(res.get("content") or "")
+    if not files:
+        raise RuntimeError("CAS source tree is empty; run `pp-factory-release seed-src` first")
+    return base_sha, files
+
+
+def run_fixer_lane(
+    client: FactoryClient,
+    job: dict[str, Any],
+    base_url_override: str,
+    api_key_override: str,
+    max_steps: int,
+) -> tuple[bool, bool, str]:
+    """Run one Fixer lane to completion. Returns (ok, is_429, summary_text)."""
+    bug_id = str(job["bug_id"])
+    model = str(job["model"])
+    tid = str(job["thread_id"])
+
+    def trace(label: str, detail: str) -> None:
+        try:
+            client.rpc("factory.trace", {"thread_id": tid, "kind": "tool", "label": label, "detail": detail[:240]})
+        except Exception:
+            pass
+
+    try:
+        cfg = resolve_llm_config(model, base_url_override, api_key_override)
+        ticket = (client.rpc("bugs.get", {"id": bug_id})).get("item") or {}
+        base_sha, base_files = _load_cas_sources(client)
+        working_files: dict[str, str] = dict(base_files)
+        dirty_paths: set[str] = set()
+        pack_dir = Path(tempfile.mkdtemp(prefix=f"pp-fix-{bug_id}-"))
+        bundle_overrides: dict[str, Path] = {}
+        before_png_hash = ""
+        after_png_hash = ""
+        submitted = False
+        final_summary = ""
+
+        # Attach existing user screenshots (if any) to initial multimodal prompt
+        user_parts: list[dict[str, Any]] = []
+        prior_comments = [
+            f"- [{ev.get('actor')}] ({ev.get('kind')}/{ev.get('status')}): {ev.get('note')}"
+            for ev in (ticket.get("events") or [])
+            if ev.get("note")
+        ]
+        bug_brief = (
+            f"Ticket: {bug_id}\n"
+            f"App: {ticket.get('app')}\n"
+            f"Verdict: {ticket.get('verdict')} | Severity: {ticket.get('severity')} | Status: {ticket.get('status')}\n"
+            f"Route: {ticket.get('route') or '/'} | Viewport: {ticket.get('viewport') or 'desktop'}\n"
+            f"Title: {ticket.get('title')}\n"
+            f"Notes:\n{ticket.get('notes')}\n"
+            f"Expected: {ticket.get('expected')}\n"
+            f"Actual: {ticket.get('actual')}\n"
+            f"Repro steps: {json.dumps(ticket.get('repro_steps') or [])}\n"
+            f"Console errors: {json.dumps(ticket.get('console_errors') or [])}\n"
+            f"Network errors: {json.dumps(ticket.get('network_errors') or [])}\n"
+            f"Prior history/review notes:\n" + ("\n".join(prior_comments[-8:]) or "(none)") + "\n"
+            f"Base Git SHA in CAS: {base_sha}\n"
+        )
+        user_parts.append({"type": "text", "text": bug_brief})
+        for att in (ticket.get("attachments") or [])[:2]:
+            if str(att.get("mime") or "").startswith("image/png"):
+                raw = client.get_blob_bytes(str(att.get("hash") or ""))
+                if raw:
+                    before_png_hash = str(att.get("hash"))
+                    b64 = base64.b64encode(raw).decode("ascii")
+                    user_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+
+        messages: list[dict[str, Any]] = [{"role": "user", "content": user_parts}]
+
+        try:
+            for step_i in range(max_steps):
+                text, tcalls = call_llm(cfg, FIXER_SYSTEM_PROMPT, messages, FIXER_TOOLS)
+                oa_tc = [
+                    {"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": json.dumps(tc["args"])}}
+                    for tc in tcalls
+                ]
+                messages.append({"role": "assistant", "content": text or "", "tool_calls": oa_tc} if oa_tc else {"role": "assistant", "content": text or ""})
+
+                if not tcalls:
+                    if submitted:
+                        return True, False, final_summary or text
+                    messages.append({"role": "user", "content": "Please use your tools to verify and call `submit_fix` when done, or explain why this ticket cannot be fixed."})
+                    continue
+
+                pending_vision_imgs: list[str] = []
+                for tc in tcalls:
+                    name = tc["name"]
+                    args = tc["args"]
+                    result_str = ""
+                    if name == "list_files":
+                        result_str = json.dumps(sorted(working_files.keys()))
+                    elif name == "search_code":
+                        p = str(args.get("path") or "")
+                        q = str(args.get("query") or "")
+                        if p not in working_files:
+                            result_str = f"error: unknown path {p}"
+                        else:
+                            hits = search_tuna(working_files[p], q)
+                            result_str = "\n".join(hits) if hits else "(no matches)"
+                    elif name == "list_defs":
+                        p = str(args.get("path") or "")
+                        flt = str(args.get("filter") or "").lower()
+                        if p not in working_files:
+                            result_str = f"error: unknown path {p}"
+                        else:
+                            defs = list_tuna_defs(working_files[p])
+                            if flt:
+                                defs = [d for d in defs if flt in d["name"].lower()]
+                            result_str = "\n".join(
+                                f"{'export ' if d['exported'] else ''}def {d['name']} (L{d['start']}-L{d['end']})"
+                                for d in defs[:120]
+                            )
+                    elif name == "read_def":
+                        p = str(args.get("path") or "")
+                        dn = str(args.get("name") or "")
+                        if p not in working_files:
+                            result_str = f"error: unknown path {p}"
+                        else:
+                            body = read_tuna_def(working_files[p], dn)
+                            result_str = body or f"error: def {dn} not found in {p}"
+                    elif name == "read_lines":
+                        p = str(args.get("path") or "")
+                        st = max(1, int(args.get("start") or 1))
+                        en = min(st + 200, int(args.get("end") or (st + 80)))
+                        if p not in working_files:
+                            result_str = f"error: unknown path {p}"
+                        else:
+                            lns = working_files[p].splitlines()
+                            en = min(len(lns), en)
+                            result_str = "\n".join(f"{i}: {lns[i - 1]}" for i in range(st, en + 1))
+                    elif name == "patch_file":
+                        p = str(args.get("path") or "")
+                        old = str(args.get("old_text") or "")
+                        new = str(args.get("new_text") or "")
+                        if p not in working_files:
+                            result_str = f"error: unknown path {p}"
+                        elif not old or working_files[p].count(old) != 1:
+                            cnt = working_files[p].count(old) if old else 0
+                            result_str = f"error: old_text must match exactly once in {p} (found {cnt})"
+                        else:
+                            prev_txt = working_files[p]
+                            working_files[p] = prev_txt.replace(old, new, 1)
+                            dirty_paths.add(p)
+                            edited_map = {k: working_files[k] for k in dirty_paths}
+                            ok_pk, pk_log, ov = pack_changed_packages(edited_map, pack_dir, verify=True)
+                            if ok_pk:
+                                bundle_overrides = ov
+                                result_str = f"OK patched {p} and compiled cleanly:\n{pk_log}"
+                            else:
+                                # Keep edit so agent can inspect/fix or revert; report full compiler diagnostic
+                                result_str = f"PATCH APPLIED TO {p} BUT COMPILE FAILED (fix before submitting):\n{pk_log}"
+                    elif name == "stage_and_snap":
+                        route = str(args.get("route") or ticket.get("route") or "/")
+                        vp = str(args.get("viewport") or ticket.get("viewport") or "desktop")
+                        steps = args.get("steps") or []
+                        fp = bool(args.get("full_page") or False)
+                        snap = stage_and_snap(bundle_overrides, route=route, viewport=vp, extra_steps=steps, full_page=fp)
+                        if not snap.get("ok"):
+                            result_str = f"stage_and_snap error: {snap.get('error')}"
+                        else:
+                            png_b = snap.get("png_bytes") or b""
+                            h = ""
+                            if png_b:
+                                lbl = "before" if not dirty_paths else "after"
+                                h = client.put_png_blob(f"{bug_id}-{lbl}.png", png_b)
+                                if not dirty_paths and not before_png_hash:
+                                    before_png_hash = h
+                                elif dirty_paths:
+                                    after_png_hash = h
+                                pending_vision_imgs.append(base64.b64encode(png_b).decode("ascii"))
+                            summary_obj = {
+                                "ok": True,
+                                "blob_hash": h,
+                                "route": snap["route"],
+                                "viewport": snap["viewport"],
+                                "console_errors": snap["console_errors"],
+                                "network_errors": snap["network_errors"],
+                                "exceptions": snap["exceptions"],
+                                "step_errors": snap["step_errors"],
+                                "audit": snap["audit"],
+                            }
+                            result_str = json.dumps(summary_obj, indent=2)
+                    elif name == "submit_fix":
+                        summary = str(args.get("summary") or "").strip()
+                        if not dirty_paths:
+                            result_str = "error: no files have been modified yet"
+                        else:
+                            edited_map = {k: working_files[k] for k in dirty_paths}
+                            ok_pk, pk_log, ov = pack_changed_packages(edited_map, pack_dir, verify=True)
+                            if not ok_pk:
+                                result_str = f"error: cannot submit until compile succeeds:\n{pk_log}"
+                            else:
+                                diff_txt = make_unified_diff(base_files, edited_map)
+                                file_entries = [
+                                    {
+                                        "path": k,
+                                        "content_b64": base64.b64encode(v.encode("utf-8")).decode("ascii"),
+                                    }
+                                    for k, v in edited_map.items()
+                                ]
+                                client.rpc(
+                                    "factory.put_candidate",
+                                    {
+                                        "bug_id": bug_id,
+                                        "base_sha": base_sha,
+                                        "model": model,
+                                        "summary": summary,
+                                        "diff": diff_txt,
+                                        "before_png": before_png_hash,
+                                        "after_png": after_png_hash,
+                                        "files": file_entries,
+                                    },
+                                )
+                                submitted = True
+                                final_summary = summary
+                                result_str = f"OK submitted CAS candidate for {bug_id} (status -> in_review)"
+                    else:
+                        result_str = f"error: unknown tool {name}"
+
+                    trace(f"fix:{name}", result_str[:180])
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": result_str[:16000]})
+
+                if pending_vision_imgs:
+                    img_parts: list[dict[str, Any]] = [{"type": "text", "text": "Here is the captured staging screenshot from `stage_and_snap`:"}]
+                    for b64 in pending_vision_imgs:
+                        img_parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+                    messages.append({"role": "user", "content": img_parts})
+
+                if submitted:
+                    return True, False, final_summary
+            return False, False, f"exceeded max_steps ({max_steps}) without submitting candidate"
+        finally:
+            try:
+                import shutil
+                shutil.rmtree(pack_dir, ignore_errors=True)
+            except Exception:
+                pass
+    except RateLimitError as exc:
+        trace("rate_limited", str(exc))
+        return False, True, str(exc)
+    except Exception as exc:
+        trace("error", str(exc))
+        return False, False, str(exc)
+
+
+# ============================================================================
+# 3. Mandatory Reviewer Lane (Clean Read-Only Context + Vision Check)
+# ============================================================================
+
+REVIEWER_SYSTEM_PROMPT = """You are a strict Pricklypear OS Mandatory Code & UI Reviewer running on an Erde lane.
+You receive:
+  - The original bug report (and before-screenshot if available)
+  - The fixer's unified diff against base_sha
+  - The after-screenshot captured against the staged build
+
+Your job:
+1. Verify the diff actually addresses the bug cleanly, keeps changes minimal (safe for 3-way merge),
+   and introduces NO security regressions (CSRF, auth, capability boundaries, XSS).
+2. Visually inspect the after-screenshot (if provided) to confirm the fix looks clean.
+3. Call `record_review(verdict="approve" | "request_changes", note="...")` with a concrete, concise justification.
+   NEVER approve an empty, broken, or unrelated diff.
+"""
+
+REVIEWER_TOOLS = [
+    {
+        "name": "record_review",
+        "description": "Record mandatory review verdict for this candidate.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "verdict": {"type": "string", "enum": ["approve", "request_changes"]},
+                "note": {"type": "string", "description": "Concise review note or requested changes"},
+            },
+            "required": ["verdict", "note"],
+        },
+    }
+]
+
+
+def run_reviewer_lane(
+    client: FactoryClient,
+    job: dict[str, Any],
+    base_url_override: str,
+    api_key_override: str,
+) -> tuple[bool, bool, str]:
+    bug_id = str(job["bug_id"])
+    model = str(job["model"])
+    tid = str(job["thread_id"])
+
+    def trace(label: str, detail: str) -> None:
+        try:
+            client.rpc("factory.trace", {"thread_id": tid, "kind": "tool", "label": label, "detail": detail[:240]})
+        except Exception:
+            pass
+
+    try:
+        cfg = resolve_llm_config(model, base_url_override, api_key_override)
+        ticket = (client.rpc("bugs.get", {"id": bug_id})).get("item") or {}
+        cand = (client.rpc("factory.get_candidate", {"bug_id": bug_id})).get("candidate") or {}
+
+        parts: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": (
+                    f"Ticket: {bug_id} — {ticket.get('title')}\n"
+                    f"Route: {ticket.get('route')} | Viewport: {ticket.get('viewport')}\n"
+                    f"Notes:\n{ticket.get('notes')}\n\n"
+                    f"Candidate #{cand.get('attempt')} by {cand.get('model')} (base {cand.get('base_sha')})\n"
+                    f"Fixer summary: {cand.get('summary')}\n\n"
+                    f"Unified Diff:\n```diff\n{(cand.get('diff') or '')[:32000]}\n```\n"
+                    "Inspect the diff and attached before/after screenshots, then call `record_review`."
+                ),
+            }
+        ]
+        for label, hkey in [("Before screenshot:", "before_png"), ("After screenshot:", "after_png")]:
+            h = str(cand.get(hkey) or "")
+            if h:
+                raw = client.get_blob_bytes(h)
+                if raw:
+                    parts.append({"type": "text", "text": label})
+                    b64 = base64.b64encode(raw).decode("ascii")
+                    parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
+
+        messages: list[dict[str, Any]] = [{"role": "user", "content": parts}]
+        for _ in range(3):
+            text, tcalls = call_llm(cfg, REVIEWER_SYSTEM_PROMPT, messages, REVIEWER_TOOLS, max_tokens=2048)
+            for tc in tcalls:
+                if tc["name"] == "record_review":
+                    verdict = str(tc["args"].get("verdict") or "request_changes")
+                    note = str(tc["args"].get("note") or text or verdict)
+                    res = client.rpc(
+                        "factory.record_review",
+                        {"bug_id": bug_id, "verdict": verdict, "note": note, "model": model},
+                    )
+                    trace("review:record_review", f"{verdict} -> {res.get('next_status')}: {note[:140]}")
+                    return True, False, f"{verdict}: {note}"
+            messages.append({"role": "assistant", "content": text or ""})
+            messages.append({"role": "user", "content": "Please call the `record_review` tool now."})
+        return False, False, "reviewer did not call record_review"
+    except RateLimitError as exc:
+        trace("rate_limited", str(exc))
+        return False, True, str(exc)
+    except Exception as exc:
+        trace("error", str(exc))
+        return False, False, str(exc)
+
+
+# ============================================================================
+# 4. Main Erde Multi-Lane Coordinator Loop
+# ============================================================================
+
+def parse_lanes_arg(spec: str) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for raw in (spec or "").split(","):
+        item = raw.strip()
+        if not item:
+            continue
+        if re.search(r":\d+$", item):
+            model, cap_s = item.rsplit(":", 1)
+            cap = int(cap_s)
+        else:
+            model, cap = item, 2
+        out.append({"model": model.strip(), "max_cap": max(1, cap)})
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Dev-box multi-lane Erde software factory worker")
+    ap.add_argument("--url", default=os.environ.get("PP_URL", ""), help="Remote Pricklypear OS URL (e.g. https://pricklypear.rocks)")
+    ap.add_argument("--token", default=os.environ.get("PP_ADMIN_TOKEN", ""), help="Admin bearer token")
+    ap.add_argument("--store", default=os.environ.get("PP_STORE_DIR", ""), help="Local CAS store dir (alternative to --url)")
+    ap.add_argument("--lanes", default=os.environ.get("PP_FACTORY_LANES", "syn:large:text:2"), help="Comma-separated model[:cap] Erde lanes")
+    ap.add_argument("--max-par", type=int, default=3, help="Max concurrent in-flight Erde jobs")
+    ap.add_argument("--require-human-approval", action="store_true", help="Hold ALL AI-approved fixes in needs_approval until human clicks Approve in /feedback")
+    ap.add_argument("--auto-approve-reporters", default=os.environ.get("PP_FACTORY_AUTO_APPROVE", "admin,roerick"), help="Comma-separated reporter usernames whose fixes auto-approve after mandatory AI review (others hold at needs_approval; pass '*' for all)")
+    ap.add_argument("--max-attempts", type=int, default=2, help="Max review-bounce retries before escalating to needs_approval")
+    ap.add_argument("--max-steps", type=int, default=18, help="Max LLM tool turns per fixer job")
+    ap.add_argument("--llm-base-url", default=os.environ.get("PP_FACTORY_LLM_URL", ""), help="Optional explicit OpenAI/Anthropic base URL")
+    ap.add_argument("--llm-api-key", default=os.environ.get("PP_FACTORY_LLM_KEY", ""), help="Optional explicit API key")
+    ap.add_argument("--poll", type=float, default=3.0, help="Idle poll interval seconds")
+    ap.add_argument("--reset-in-flight", action="store_true", help="Clear stale in_flight slots on startup")
+    ap.add_argument("--once", action="store_true", help="Drain available jobs once and exit")
+    args = ap.parse_args()
+
+    client = FactoryClient(url=args.url or None, token=args.token or None, store_dir=args.store or None, actor="pp-factory-worker")
+    lanes = parse_lanes_arg(args.lanes)
+    raw_auto = (args.auto_approve_reporters or "").strip()
+    auto_reps = [] if raw_auto == "*" else [x.strip() for x in raw_auto.split(",") if x.strip()]
+    client.rpc(
+        "factory.lanes_config",
+        {
+            "max_par": args.max_par,
+            "lanes": lanes,
+            "require_human_approval": bool(args.require_human_approval),
+            "auto_approve_reporters": auto_reps,
+            "max_attempts": args.max_attempts,
+            "reset_in_flight": bool(args.reset_in_flight),
+        },
+    )
+    print(f"[pp-factory-worker] configured {len(lanes)} Erde lane(s), max_par={args.max_par}, human_gate={args.require_human_approval}, auto_approve={auto_reps or ['*']}", flush=True)
+
+    stop = threading.Event()
+
+    def _sig(_s, _f):
+        stop.set()
+
+    signal.signal(signal.SIGINT, _sig)
+    signal.signal(signal.SIGTERM, _sig)
+
+    def _execute(job: dict[str, Any]) -> None:
+        role = job["role"]
+        jid = job["job_id"]
+        mdl = job["model"]
+        print(f"[pp-factory-worker] start {jid} on Erde lane {mdl}", flush=True)
+        if role == "review":
+            ok, is_429, msg = run_reviewer_lane(client, job, args.llm_base_url, args.llm_api_key)
+        else:
+            ok, is_429, msg = run_fixer_lane(client, job, args.llm_base_url, args.llm_api_key, args.max_steps)
+        try:
+            client.rpc(
+                "factory.release_slot",
+                {"job_id": jid, "model": mdl, "ok": ok, "rate_limited": is_429, "reply": msg[:400]},
+            )
+        except Exception as exc:
+            print(f"[pp-factory-worker] WARN release_slot failed for {jid}: {exc}", file=sys.stderr, flush=True)
+        print(f"[pp-factory-worker] done  {jid} ok={ok} 429={is_429} :: {msg[:120]}", flush=True)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.max_par)) as pool:
+        active: set[concurrent.futures.Future] = set()
+        while not stop.is_set():
+            done = {f for f in active if f.done()}
+            for f in done:
+                active.discard(f)
+                try:
+                    f.result()
+                except Exception as exc:
+                    print(f"[pp-factory-worker] worker exception: {exc}", file=sys.stderr, flush=True)
+
+            dispatched = False
+            while len(active) < args.max_par and not stop.is_set():
+                res = client.rpc("factory.schedule_next", {})
+                if res.get("status") != "claimed":
+                    break
+                active.add(pool.submit(_execute, res))
+                dispatched = True
+
+            if args.once and not dispatched and not active:
+                break
+            if not dispatched:
+                stop.wait(args.poll)
+
+        for f in concurrent.futures.as_completed(active):
+            try:
+                f.result()
+            except Exception as exc:
+                print(f"[pp-factory-worker] worker exception on shutdown: {exc}", file=sys.stderr, flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -258,4 +258,4 @@ curl -fsS -o /dev/null -w "blobs=%{http_code} " http://127.0.0.1:18086/api/drive
 curl -fsS -o /dev/null -w "erde_worker=%{http_code}\n" http://127.0.0.1:18087/health
 ls -la /etc/pricklypear/vault.key /etc/pricklypear/vault.pub /etc/pricklypear/llm.env /etc/pricklypear/mail.env /etc/pricklypear/blobs.env
 systemctl is-active pricklypear-os pricklypear-blobs pricklypear-erde-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
-echo "==> Pricklypear OS v0.10.1 (Browser drill-down & scroll preservation + embed toolbar hide + overscroll lock + collapsible rail + Pin-to-Menu CSRF fix + 10s faster Erde TTFT) is live!"
+echo "==> Pricklypear OS v0.10.2 (CAS-native Software Factory on Erde lanes, per-reporter auto-approve, /feedback review UI & dev-box CDP worker/merger) is live!"

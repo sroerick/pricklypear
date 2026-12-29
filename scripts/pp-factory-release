@@ -1,0 +1,438 @@
+#!/usr/bin/env python3
+"""pp-factory-release: Serialized dev-box Merger, Checkpoint & Release Bundler.
+
+Runs under a single `flock` lock on this dev box so parallel Erde worker lanes can
+edit CAS candidates concurrently while landing onto Git `main` stays atomic and
+conflict-safe:
+  - `seed-src`   : stamp current Git HEAD + tracked `.tuna` files into CAS `factory/src/*`
+  - `land-once`  : drain all `approved` CAS candidates via throwaway `git worktree` at
+                   each candidate's `base_sha` -> commit -> `git rebase main` -> fast
+                   incremental pack check -> fast-forward `main` (or bounce real conflicts
+                   to `needs_rebase` without stalling other tickets!)
+  - `checkpoint` : batch all landed (`fixed`) commits since last checkpoint -> full build
+                   (`scripts/pricklypear-os build`), full tests (`test_pricklypear_os.py`),
+                   commit refreshed bundles/docs, optional patch tag + git push +
+                   `build-release.sh` + remote deploy, re-seed CAS `factory/src/*`, and
+                   record checkpoint in CAS (flipping bundled tickets to `deployed`)
+  - `daemon`     : continuous serialized loop running `land-once` and batching `checkpoint`s
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from pp_factory_common import (  # noqa: E402
+    PP_ROOT,
+    TRACKED_SOURCE_PATHS,
+    TUNA_NATIVE,
+    TPACK_REPOS,
+    FactoryClient,
+    pack_changed_packages,
+)
+
+
+def git(args: list[str], cwd: Path = PP_ROOT, check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=check)
+
+
+def acquire_lock(repo_dir: Path):
+    lock_path = repo_dir / ".git" / "pp-factory-release.lock"
+    fp = open(lock_path, "a+", encoding="utf-8")
+    fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+    return fp
+
+
+def current_head(repo_dir: Path = PP_ROOT) -> str:
+    return git(["rev-parse", "HEAD"], cwd=repo_dir).stdout.strip()
+
+
+def current_branch(repo_dir: Path = PP_ROOT) -> str:
+    br = git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=repo_dir).stdout.strip()
+    return br or "main"
+
+
+def next_patch_tag(repo_dir: Path = PP_ROOT) -> str:
+    res = git(["tag", "--list", "v*", "--sort=-v:refname"], cwd=repo_dir, check=False)
+    for line in (res.stdout or "").splitlines():
+        m = re.match(r"^v(\d+)\.(\d+)\.(\d+)$", line.strip())
+        if m:
+            return f"v{m.group(1)}.{m.group(2)}.{int(m.group(3)) + 1}"
+    return "v0.1.0"
+
+
+# ============================================================================
+# 1. Seed CAS Source Snapshot (`factory/src/meta` + `factory/src/file/*`)
+# ============================================================================
+
+def cmd_seed_src(client: FactoryClient, repo_dir: Path = PP_ROOT) -> dict[str, Any]:
+    sha = current_head(repo_dir)
+    br = current_branch(repo_dir)
+    files_payload: list[dict[str, str]] = []
+    for rel in TRACKED_SOURCE_PATHS:
+        p = repo_dir / rel
+        if not p.is_file():
+            continue
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        files_payload.append({"path": rel, "content_b64": b64})
+    res = client.rpc("factory.seed_src", {"git_sha": sha, "branch": br, "files": files_payload})
+    print(f"[pp-factory-release] seeded {len(files_payload)} source file(s) into CAS at {sha[:12]} ({br})", flush=True)
+    return res
+
+
+# ============================================================================
+# 2. Land One Approved Candidate via `git worktree(base_sha)` + `git rebase`
+# ============================================================================
+
+def land_candidate(
+    client: FactoryClient,
+    bug_id: str,
+    repo_dir: Path = PP_ROOT,
+    target_branch: str = "main",
+    verify_pack: bool = True,
+) -> tuple[bool, str]:
+    cand = (client.rpc("factory.get_candidate", {"bug_id": bug_id})).get("candidate") or {}
+    ticket = (client.rpc("bugs.get", {"id": bug_id})).get("item") or {}
+    base_sha = str(cand.get("base_sha") or "").strip()
+    file_refs = cand.get("files") or []
+    if not base_sha or not file_refs:
+        return False, "candidate missing base_sha or files"
+
+    # Fetch file contents from CAS by content hash
+    edited_files: dict[str, str] = {}
+    for fref in file_refs:
+        rel = str(fref.get("path") or "")
+        h = str(fref.get("hash") or "")
+        if not rel or not h:
+            continue
+        res = client.rpc("factory.get_src", {"hash": h})
+        edited_files[rel] = str(res.get("content") or "")
+    if not edited_files:
+        return False, "no candidate file blobs resolved from CAS"
+
+    # Ensure base_sha exists in repo
+    if git(["cat-file", "-e", f"{base_sha}^{{commit}}"], cwd=repo_dir, check=False).returncode != 0:
+        client.rpc("factory.mark_needs_rebase", {"bug_id": bug_id, "note": f"base_sha {base_sha} not found in git repo"})
+        return False, f"unknown base_sha {base_sha}"
+
+    wt_parent = Path(tempfile.mkdtemp(prefix=f"pp-land-{bug_id}-"))
+    wt_dir = wt_parent / "wt"
+    pack_dir = wt_parent / "pack"
+    try:
+        add_p = git(["worktree", "add", "--detach", str(wt_dir), base_sha], cwd=repo_dir, check=False)
+        if add_p.returncode != 0:
+            return False, f"git worktree add failed: {add_p.stderr.strip()}"
+
+        # Write candidate .tuna blobs at exact base_sha (guaranteed zero conflict)
+        for rel, content in edited_files.items():
+            dest = wt_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+
+        git(["add", *sorted(edited_files.keys())], cwd=wt_dir)
+        st_p = git(["status", "--porcelain"], cwd=wt_dir)
+        if not st_p.stdout.strip():
+            # Already identical on base_sha
+            head_sha = git(["rev-parse", target_branch], cwd=repo_dir).stdout.strip()
+            client.rpc("factory.mark_landed", {"bug_id": bug_id, "commit": head_sha, "note": "No-op diff (already applied)"})
+            return True, head_sha
+
+        title = str(ticket.get("title") or cand.get("summary") or f"Fix {bug_id}").replace("\n", " ").strip()[:100]
+        commit_msg = (
+            f"{bug_id}: {title}\n\n"
+            f"Summary: {cand.get('summary') or ''}\n"
+            f"Fixer-Lane: {cand.get('model') or ''}\n"
+            f"Reviewer-Lane: {cand.get('review_model') or ''} ({cand.get('review_verdict') or ''})\n"
+            f"Base-SHA: {base_sha}\n"
+        )
+        git(["commit", "-m", commit_msg], cwd=wt_dir)
+
+        # Standard Git 3-way merge via rebase onto target_branch!
+        reb = git(["rebase", target_branch], cwd=wt_dir, check=False)
+        if reb.returncode != 0:
+            conflict_txt = (reb.stdout + "\n" + reb.stderr).strip()[:2000]
+            git(["rebase", "--abort"], cwd=wt_dir, check=False)
+            client.rpc(
+                "factory.mark_needs_rebase",
+                {"bug_id": bug_id, "note": f"Git rebase conflict onto {target_branch}; requeued:\n{conflict_txt}"},
+            )
+            return False, f"rebase conflict onto {target_branch}"
+
+        # Post-rebase compile check on touched packages before moving target_branch
+        if verify_pack:
+            merged_files = {rel: (wt_dir / rel).read_text(encoding="utf-8") for rel in edited_files}
+            ok_pk, pk_log, _ = pack_changed_packages(merged_files, pack_dir, base_bundles_dir=repo_dir / "bundles", verify=True)
+            if not ok_pk:
+                client.rpc(
+                    "factory.mark_needs_rebase",
+                    {"bug_id": bug_id, "note": f"Post-rebase compile failed; requeued:\n{pk_log[:2000]}"},
+                )
+                return False, f"post-rebase compile failed: {pk_log[:200]}"
+
+        new_sha = git(["rev-parse", "HEAD"], cwd=wt_dir).stdout.strip()
+        # Fast-forward target_branch in main repo (and working tree if clean & on target_branch)
+        cur_br = current_branch(repo_dir)
+        dirty_main = bool(git(["status", "--porcelain"], cwd=repo_dir).stdout.strip())
+        if cur_br == target_branch and not dirty_main:
+            ff = git(["merge", "--ff-only", new_sha], cwd=repo_dir, check=False)
+            if ff.returncode != 0:
+                return False, f"ff-only merge failed: {ff.stderr.strip()}"
+        else:
+            old_ref = git(["rev-parse", f"refs/heads/{target_branch}"], cwd=repo_dir).stdout.strip()
+            upd = git(["update-ref", f"refs/heads/{target_branch}", new_sha, old_ref], cwd=repo_dir, check=False)
+            if upd.returncode != 0:
+                return False, f"update-ref failed: {upd.stderr.strip()}"
+
+        client.rpc(
+            "factory.mark_landed",
+            {"bug_id": bug_id, "commit": new_sha, "note": f"Rebased cleanly onto {target_branch} at {new_sha[:12]}"},
+        )
+        return True, new_sha
+    finally:
+        git(["worktree", "remove", "--force", str(wt_dir)], cwd=repo_dir, check=False)
+        shutil.rmtree(wt_parent, ignore_errors=True)
+
+
+def cmd_land_once(
+    client: FactoryClient,
+    repo_dir: Path = PP_ROOT,
+    target_branch: str = "main",
+    verify_pack: bool = True,
+) -> list[tuple[str, str]]:
+    items = (client.rpc("bugs.list", {"status": "approved"})).get("items") or []
+    landed: list[tuple[str, str]] = []
+    # Land oldest approved first for deterministic ordering
+    for it in reversed(items):
+        bid = str(it.get("id") or "")
+        if not bid:
+            continue
+        try:
+            cand = (client.rpc("factory.get_candidate", {"bug_id": bid})).get("candidate") or {}
+        except Exception:
+            continue
+        if not cand.get("files"):
+            continue
+        ok, info = land_candidate(client, bid, repo_dir=repo_dir, target_branch=target_branch, verify_pack=verify_pack)
+        if ok:
+            print(f"[pp-factory-release] LANDED {bid} -> {info[:12]}", flush=True)
+            landed.append((bid, info))
+        else:
+            print(f"[pp-factory-release] SKIP/REQUEUE {bid}: {info}", flush=True)
+    return landed
+
+
+# ============================================================================
+# 3. Checkpoint & Release Bundler
+# ============================================================================
+
+def cmd_checkpoint(
+    client: FactoryClient,
+    repo_dir: Path = PP_ROOT,
+    min_fixes: int = 1,
+    skip_build: bool = False,
+    skip_tests: bool = False,
+    do_tag: bool = False,
+    do_push: bool = False,
+    bundle_release: bool = False,
+    deploy_host: str = "",
+    ssh_key: str = "",
+    target_branch: str = "main",
+) -> dict[str, Any] | None:
+    fixed_items = (client.rpc("bugs.list", {"status": "fixed"})).get("items") or []
+    # Only bundle tickets that actually have a landed factory candidate
+    bug_ids: list[str] = []
+    for it in reversed(fixed_items):
+        bid = str(it.get("id") or "")
+        try:
+            cand = (client.rpc("factory.get_candidate", {"bug_id": bid})).get("candidate") or {}
+            if cand.get("status") == "landed":
+                bug_ids.append(bid)
+        except Exception:
+            continue
+
+    if len(bug_ids) < min_fixes:
+        return None
+
+    prev_meta = (client.rpc("factory.get_src", {})).get("src") or {}
+    prev_sha = str(prev_meta.get("git_sha") or "")
+
+    env = os.environ.copy()
+    env["TUNA_NATIVE"] = str(TUNA_NATIVE)
+    env["TPACK_REPOS"] = str(TPACK_REPOS)
+
+    if not skip_build:
+        print(f"[pp-factory-release] building all bundles + pp_docs for {len(bug_ids)} fix(es)...", flush=True)
+        subprocess.run([str(repo_dir / "scripts" / "pricklypear-os"), "build"], cwd=str(repo_dir), env=env, check=True)
+        if not skip_tests:
+            print("[pp-factory-release] running test_pricklypear_os.py...", flush=True)
+            subprocess.run(["python3", str(repo_dir / "scripts" / "test_pricklypear_os.py")], cwd=str(repo_dir), env=env, check=True)
+
+        # Commit regenerated bundles & pp_docs if modified
+        st = git(["status", "--porcelain", "bundles/", "packages/pp_docs/"], cwd=repo_dir).stdout.strip()
+        if st:
+            git(["add", "bundles/", "packages/pp_docs/"], cwd=repo_dir)
+            git(["commit", "-m", f"checkpoint: rebuild bundles for {', '.join(bug_ids)}"], cwd=repo_dir)
+
+    head_sha = current_head(repo_dir)
+    tag = next_patch_tag(repo_dir) if do_tag else f"cp-{head_sha[:8]}"
+    if do_tag:
+        git(["tag", tag], cwd=repo_dir)
+
+    if do_push:
+        push_args = ["push", "origin", target_branch]
+        if do_tag:
+            push_args.append(tag)
+        git(push_args, cwd=repo_dir)
+
+    if bundle_release or deploy_host:
+        print("[pp-factory-release] bundling release tarball (build-release.sh)...", flush=True)
+        subprocess.run([str(repo_dir / "scripts" / "build-release.sh")], cwd=str(repo_dir), env=env, check=True)
+
+    if deploy_host:
+        scp_cmd = ["scp"]
+        ssh_cmd = ["ssh"]
+        if ssh_key:
+            scp_cmd.extend(["-i", ssh_key])
+            ssh_cmd.extend(["-i", ssh_key])
+        tar = repo_dir / "dist" / "pricklypear-os-release.tar.gz"
+        sha_f = repo_dir / "dist" / "pricklypear-os-release.tar.gz.sha256"
+        prov = repo_dir / "deploy" / "provision-linux.sh"
+        print(f"[pp-factory-release] deploying {tag} to {deploy_host}...", flush=True)
+        subprocess.run([*scp_cmd, str(tar), str(sha_f), str(prov), f"{deploy_host}:/tmp/"], check=True)
+        subprocess.run(
+            [
+                *ssh_cmd,
+                deploy_host,
+                "bash /tmp/provision-linux.sh /tmp/pricklypear-os-release.tar.gz && rm -f /tmp/pricklypear-os-release.tar.gz /tmp/pricklypear-os-release.tar.gz.sha256 /tmp/provision-linux.sh",
+            ],
+            check=True,
+        )
+
+    # Refresh CAS source tree to new HEAD and record checkpoint
+    cmd_seed_src(client, repo_dir=repo_dir)
+    cp_res = client.rpc(
+        "factory.record_checkpoint",
+        {
+            "tag": tag,
+            "head_sha": head_sha,
+            "prev_sha": prev_sha,
+            "bug_ids": bug_ids,
+            "note": f"Bundled {len(bug_ids)} fix(es): {', '.join(bug_ids)}",
+        },
+    )
+    print(f"[pp-factory-release] CHECKPOINT {tag} ({head_sha[:12]}) deployed {len(bug_ids)} bug(s): {', '.join(bug_ids)}", flush=True)
+    return cp_res
+
+
+# ============================================================================
+# 4. CLI Entrypoint
+# ============================================================================
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Serialized dev-box Merger, Checkpoint & Release Agent")
+    ap.add_argument("--url", default=os.environ.get("PP_URL", ""), help="Remote Pricklypear OS URL")
+    ap.add_argument("--token", default=os.environ.get("PP_ADMIN_TOKEN", ""), help="Admin bearer token")
+    ap.add_argument("--store", default=os.environ.get("PP_STORE_DIR", ""), help="Local CAS store dir")
+    ap.add_argument("--repo", default=str(PP_ROOT), help="Git repo path (default: pricklypear-os)")
+    ap.add_argument("--branch", default="main", help="Target git branch (default: main)")
+
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("seed-src", help="Seed current Git HEAD + .tuna files into CAS factory/src/*")
+
+    p_land = sub.add_parser("land-once", help="Drain all approved candidates via base_sha worktree + rebase")
+    p_land.add_argument("--no-verify-pack", action="store_true", help="Skip post-rebase incremental tcvm pack check")
+
+    p_cp = sub.add_parser("checkpoint", help="Bundle landed fixes into a verified checkpoint/release")
+    p_cp.add_argument("--min-fixes", type=int, default=1)
+    p_cp.add_argument("--skip-build", action="store_true")
+    p_cp.add_argument("--skip-tests", action="store_true")
+    p_cp.add_argument("--tag", action="store_true")
+    p_cp.add_argument("--push", action="store_true")
+    p_cp.add_argument("--bundle-release", action="store_true")
+    p_cp.add_argument("--deploy-host", default="")
+    p_cp.add_argument("--ssh-key", default="")
+
+    p_d = sub.add_parser("daemon", help="Continuous serialized merge + batched checkpoint loop")
+    p_d.add_argument("--interval", type=float, default=5.0)
+    p_d.add_argument("--batch-size", type=int, default=5)
+    p_d.add_argument("--idle-checkpoint", type=float, default=90.0)
+    p_d.add_argument("--tag", action="store_true")
+    p_d.add_argument("--push", action="store_true")
+    p_d.add_argument("--bundle-release", action="store_true")
+    p_d.add_argument("--deploy-host", default="")
+    p_d.add_argument("--ssh-key", default="")
+
+    args = ap.parse_args()
+    repo_dir = Path(args.repo).resolve()
+    client = FactoryClient(url=args.url or None, token=args.token or None, store_dir=args.store or None, actor="pp-factory-release")
+
+    with acquire_lock(repo_dir):
+        if args.cmd == "seed-src":
+            cmd_seed_src(client, repo_dir=repo_dir)
+            return 0
+        if args.cmd == "land-once":
+            cmd_land_once(client, repo_dir=repo_dir, target_branch=args.branch, verify_pack=not args.no_verify_pack)
+            return 0
+        if args.cmd == "checkpoint":
+            cmd_checkpoint(
+                client,
+                repo_dir=repo_dir,
+                min_fixes=args.min_fixes,
+                skip_build=args.skip_build,
+                skip_tests=args.skip_tests,
+                do_tag=args.tag,
+                do_push=args.push,
+                bundle_release=args.bundle_release,
+                deploy_host=args.deploy_host,
+                ssh_key=args.ssh_key,
+                target_branch=args.branch,
+            )
+            return 0
+        if args.cmd == "daemon":
+            print(f"[pp-factory-release] daemon started (batch_size={args.batch_size}, idle={args.idle_checkpoint}s)", flush=True)
+            last_land_ts = 0.0
+            pending_count = 0
+            while True:
+                landed = cmd_land_once(client, repo_dir=repo_dir, target_branch=args.branch)
+                if landed:
+                    pending_count += len(landed)
+                    last_land_ts = time.monotonic()
+                now = time.monotonic()
+                should_cp = pending_count >= args.batch_size or (pending_count > 0 and (now - last_land_ts) >= args.idle_checkpoint)
+                if should_cp:
+                    try:
+                        cp = cmd_checkpoint(
+                            client,
+                            repo_dir=repo_dir,
+                            min_fixes=1,
+                            do_tag=args.tag,
+                            do_push=args.push,
+                            bundle_release=args.bundle_release,
+                            deploy_host=args.deploy_host,
+                            ssh_key=args.ssh_key,
+                            target_branch=args.branch,
+                        )
+                        if cp:
+                            pending_count = 0
+                    except Exception as exc:
+                        print(f"[pp-factory-release] checkpoint error: {exc}", file=sys.stderr, flush=True)
+                time.sleep(args.interval)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

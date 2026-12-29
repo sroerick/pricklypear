@@ -120,6 +120,7 @@ if [[ ! -f "$STORE_DIR/.pp_local_initialized" ]]; then
       "$TPACKS_DIR/tcvm_crypto_aead.tpack" \
       "$TPACKS_DIR/pp_cas_sync.tpack" \
       "$TPACKS_DIR/pp_bugs.tpack" \
+      "$TPACKS_DIR/pp_factory.tpack" \
       "$TPACKS_DIR/pp_drive.tpack" \
       "$TPACKS_DIR/pp_htmx.tpack" \
       "$TPACKS_DIR/pp_docs.tpack" \

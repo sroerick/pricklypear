@@ -49,6 +49,7 @@ boot_image() {
     "$BASE_DIR/tpacks/tcvm_crypto_aead.tpack"
     "$BASE_DIR/tpacks/pp_cas_sync.tpack"
     "$BASE_DIR/tpacks/pp_bugs.tpack"
+    "$BASE_DIR/tpacks/pp_factory.tpack"
     "$BASE_DIR/tpacks/pp_drive.tpack"
     "$BASE_DIR/tpacks/pp_htmx.tpack"
     "$BASE_DIR/tpacks/pp_docs.tpack"

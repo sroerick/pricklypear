@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""End-to-end test suite for the CAS-native Pricklypear Software Factory.
+
+Verifies:
+  1. `pkg/pp_factory` over `core/erde_schedule` (`pick_sliding_slot`, `aimd_update_one`)
+     and `pkg/tcvm_erde_thread` (`erde/factory/thread/*`).
+  2. In-image CAS source seeding (`factory/src/meta` + `factory/src/file/*`).
+  3. Simultaneous edits on the SAME `.tuna` file by parallel Erde lanes:
+     - Non-overlapping edits from identical `base_sha` 3-way rebase cleanly onto `main`!
+     - Overlapping same-line conflict cleanly aborts and requeues ticket as `needs_rebase`!
+  4. Mandatory review (cross-lane preference, `request_changes` bounce, human gate on `/feedback`).
+  5. 429 AIMD lane backoff (`aimd_update_one`).
+  6. Checkpoint bundling (`factory.record_checkpoint` -> `deployed` + refreshed `base_sha`).
+  7. Local dev-box Chromium CDP `stage_and_snap` (zero Chromium in PP image!) + PNG CAS blob upload.
+  8. `pp-erde-worker-run` fail-closed `verify_worker_image_integrity` stays green.
+"""
+
+from __future__ import annotations
+
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import os
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PP_ROOT = SCRIPT_DIR.parent
+sys.path.insert(0, str(SCRIPT_DIR))
+
+from pp_factory_common import (  # noqa: E402
+    CDP_REVIEW_MJS,
+    CHROMIUM_BIN,
+    TCVM_BIN,
+    FactoryClient,
+    base_tpack_list,
+    pick_free_port,
+    stage_and_snap,
+    wait_for_health,
+)
+
+
+def load_module(name: str, path: Path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def init_temp_git_repo(repo_dir: Path) -> str:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    # Copy minimal tracked package so incremental pack works on the temp repo too
+    pkg_dir = repo_dir / "packages" / "pp_app_inspector"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(PP_ROOT / "packages" / "pp_app_inspector" / "pp_app_inspector.tuna", pkg_dir / "pp_app_inspector.tuna")
+    shutil.copytree(PP_ROOT / "bundles", repo_dir / "bundles")
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, stdout=subprocess.DEVNULL)
+    subprocess.run(["git", "config", "user.email", "factory-test@pricklypear.local"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "config", "user.name", "Factory Test"], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True)
+    subprocess.run(["git", "commit", "-m", "initial base"], cwd=str(repo_dir), check=True, stdout=subprocess.DEVNULL)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_dir), capture_output=True, text=True, check=True).stdout.strip()
+
+
+def run_all_tests() -> None:
+    rel_mod = load_module("pp_factory_release_mod", SCRIPT_DIR / "pp-factory-release")
+    worker_run_mod = load_module("pp_erde_worker_run_mod", PP_ROOT / "deploy" / "pp-erde-worker-run")
+
+    with tempfile.TemporaryDirectory(prefix="pp-factory-e2e-") as tmp:
+        tmp_dir = Path(tmp)
+        store_dir = tmp_dir / "store"
+        repo_dir = tmp_dir / "repo"
+        store_dir.mkdir()
+
+        # 1. Boot live Pricklypear OS image with pp_factory.tpack
+        tpacks = [str(p) for p in base_tpack_list(PP_ROOT / "bundles")]
+        subprocess.run([str(TCVM_BIN), "boot", str(store_dir), *tpacks], check=True, stdout=subprocess.DEVNULL)
+
+        # Verify worker image integrity stays 100% green with pp_factory.tpack in system/main
+        pkgs = worker_run_mod.verify_worker_image_integrity(str(store_dir))
+        assert "pkg/pp_factory" in pkgs, f"pkg/pp_factory missing from system/main: {sorted(pkgs.keys())}"
+        print("PASS 1: booted image with pkg/pp_factory & verify_worker_image_integrity passed")
+
+        admin_pass = "fact-" + secrets.token_hex(8)
+        admin_tok = "tok-" + secrets.token_hex(16)
+        subprocess.run(
+            [str(TCVM_BIN), "call", str(store_dir), "--authority", "data", "pp_os_boot_admin",
+             json.dumps({"user": "admin", "password": admin_pass, "token": admin_tok})],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+
+        port = pick_free_port()
+        base_url = f"http://127.0.0.1:{port}"
+        srv = subprocess.Popen(
+            [str(TCVM_BIN), "serve", str(store_dir), "--authority", "data", "--port", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            assert wait_for_health(base_url, timeout_s=15.0), "server failed to start"
+            client = FactoryClient(url=base_url, token=admin_tok, actor="admin")
+
+            # 2. Seed temp Git repo into CAS factory/src/*
+            base_sha = init_temp_git_repo(repo_dir)
+            rel_mod.cmd_seed_src(client, repo_dir=repo_dir)
+            src_meta = client.rpc("factory.get_src", {})["src"]
+            assert src_meta["git_sha"] == base_sha
+            src_path = "packages/pp_app_inspector/pp_app_inspector.tuna"
+            orig_src = client.rpc("factory.get_src", {"path": src_path})["content"]
+            assert "pp_app_inspector" in orig_src
+            print(f"PASS 2: seeded CAS source tree at {base_sha[:12]}")
+
+            # 3. Configure 2 Erde lanes: auto-approve ONLY for admin/roerick; external reporters hold at needs_approval!
+            lcfg = client.rpc("factory.lanes_config", {
+                "max_par": 3,
+                "require_human_approval": False,
+                "auto_approve_reporters": ["admin", "roerick"],
+                "max_attempts": 2,
+                "lanes": [
+                    {"model": "lane-alpha", "max_cap": 2},
+                    {"model": "lane-beta", "max_cap": 2},
+                ],
+            })["lanes"]
+            assert len(lcfg["lanes"]) == 2
+            assert lcfg["require_human_approval"] is False
+            assert lcfg["auto_approve_reporters"] == ["admin", "roerick"]
+
+            # File 3 bugs simultaneously: b1 & b2 by admin (auto-approve!), plus test an external reporter ticket (b4) holding at needs_approval
+            b1 = client.rpc("bugs.submit", {"app": "pricklypear-os", "title": "Fix top comment", "notes": "add header note", "verdict": "bug", "route": "/feedback"})["item"]["id"]
+            b2 = client.rpc("bugs.submit", {"app": "pricklypear-os", "title": "Fix bottom helper", "notes": "add footer note", "verdict": "bug", "route": "/feedback"})["item"]["id"]
+            b3 = client.rpc("bugs.submit", {"app": "pricklypear-os", "title": "Conflicting top comment", "notes": "edits same top line as FB-0001", "verdict": "bug", "route": "/feedback"})["item"]["id"]
+
+            # Schedule 2 parallel Erde lanes -> cold 1-slot warmup must spread across lane-alpha & lane-beta!
+            j1 = client.rpc("factory.schedule_next", {})
+            j2 = client.rpc("factory.schedule_next", {})
+            assert j1["status"] == "claimed" and j2["status"] == "claimed"
+            assert j1["bug_id"] == b1 and j2["bug_id"] == b2
+            assert j1["model"] != j2["model"], f"expected spread across lanes, got {j1['model']} and {j2['model']}"
+
+            # Append real Erde thread trace
+            client.rpc("factory.trace", {"thread_id": j1["thread_id"], "kind": "tool", "label": "fix:patch_file", "detail": "edited header"})
+            th1 = client.rpc("factory.thread", {"thread_id": j1["thread_id"]})["thread"]
+            assert len(th1["trace"]) == 1 and th1["status"] == "running"
+            print(f"PASS 3: Erde pick_sliding_slot spread concurrent jobs ({j1['bug_id']}->{j1['model']}, {j2['bug_id']}->{j2['model']})")
+
+            # 4. Submit 2 simultaneous non-overlapping edits on the SAME file from the SAME base_sha
+            lines = orig_src.splitlines()
+            edit1_src = "\n".join(["-- FB-0001 header fix", *lines]) + "\n"
+            edit2_src = "\n".join([*lines, "", "-- FB-0002 footer helper comment"]) + "\n"
+            edit3_conflict_src = "\n".join(["-- FB-0003 conflicting header edit", *lines]) + "\n"
+
+            client.rpc("factory.put_candidate", {
+                "bug_id": b1, "base_sha": base_sha, "model": j1["model"],
+                "summary": "Add FB-0001 header comment",
+                "diff": "--- a\n+++ b\n+@@ -1 +1,2 @@\n+-- FB-0001 header fix",
+                "files": [{"path": src_path, "content_b64": base64.b64encode(edit1_src.encode()).decode()}],
+            })
+            client.rpc("factory.release_slot", {"job_id": j1["job_id"], "model": j1["model"], "ok": True, "rate_limited": False, "reply": "submitted"})
+
+            client.rpc("factory.put_candidate", {
+                "bug_id": b2, "base_sha": base_sha, "model": j2["model"],
+                "summary": "Add FB-0002 footer comment",
+                "diff": "--- a\n+++ b\n+@@ footer @@\n+-- FB-0002 footer helper comment",
+                "files": [{"path": src_path, "content_b64": base64.b64encode(edit2_src.encode()).decode()}],
+            })
+            # Test 429 AIMD backoff on release of j2's sibling slot (actually simulate ok=True for j2, 429 on j3 later)
+            client.rpc("factory.release_slot", {"job_id": j2["job_id"], "model": j2["model"], "ok": True, "rate_limited": False, "reply": "submitted"})
+
+            # 5. Mandatory review scheduling: must prioritize `in_review` AND prefer alternate model lane!
+            r1 = client.rpc("factory.schedule_next", {})
+            assert r1["status"] == "claimed" and r1["role"] == "review" and r1["bug_id"] == b1
+            assert r1["model"] != j1["model"], f"expected cross-lane review: fixer={j1['model']} reviewer={r1['model']}"
+
+            # Test request_changes bounce -> open -> re-fix -> approve -> needs_approval!
+            rev_rej = client.rpc("factory.record_review", {"bug_id": b1, "verdict": "request_changes", "note": "Please refine note", "model": r1["model"]})
+            assert rev_rej["next_status"] == "open"
+            client.rpc("factory.release_slot", {"job_id": r1["job_id"], "model": r1["model"], "ok": True, "rate_limited": False, "reply": "requested changes"})
+
+            # Review b2 (filed by admin, in auto_approve_reporters!) -> auto-approved straight to `approved`!
+            r2 = client.rpc("factory.schedule_next", {})
+            assert r2["role"] == "review" and r2["bug_id"] == b2
+            rev2 = client.rpc("factory.record_review", {"bug_id": b2, "verdict": "approve", "note": "Clean footer fix", "model": r2["model"]})
+            assert rev2["next_status"] == "approved", f"expected auto-approve for admin ticket, got {rev2['next_status']}"
+            client.rpc("factory.release_slot", {"job_id": r2["job_id"], "model": r2["model"], "ok": True, "rate_limited": False, "reply": "approved"})
+
+            # Now restrict auto_approve_reporters to ["roerick"] only -> admin-filed b1 MUST hold at needs_approval!
+            client.rpc("factory.lanes_config", {"auto_approve_reporters": ["roerick"]})
+
+            # Re-claim b1 (attempt 2), resubmit, and pass review -> held at needs_approval because reporter="admin" != "roerick"!
+            j1b = client.rpc("factory.schedule_next", {})
+            assert j1b["role"] == "fix" and j1b["bug_id"] == b1
+            client.rpc("factory.put_candidate", {
+                "bug_id": b1, "base_sha": base_sha, "model": j1b["model"],
+                "summary": "Refined FB-0001 header comment",
+                "diff": "+-- FB-0001 header fix",
+                "files": [{"path": src_path, "content_b64": base64.b64encode(edit1_src.encode()).decode()}],
+            })
+            client.rpc("factory.release_slot", {"job_id": j1b["job_id"], "model": j1b["model"], "ok": True, "rate_limited": False, "reply": "resubmitted"})
+
+            r1b = client.rpc("factory.schedule_next", {})
+            assert r1b["role"] == "review" and r1b["bug_id"] == b1
+            rev1b = client.rpc("factory.record_review", {"bug_id": b1, "verdict": "approve", "note": "Looks great now", "model": r1b["model"]})
+            assert rev1b["next_status"] == "needs_approval", f"expected non-owner reporter to hold at needs_approval, got {rev1b['next_status']}"
+            client.rpc("factory.release_slot", {"job_id": r1b["job_id"], "model": r1b["model"], "ok": True, "rate_limited": False, "reply": "held for human"})
+
+            # Claim b3 (conflicting edit), test 429 AIMD backoff!
+            j3 = client.rpc("factory.schedule_next", {})
+            assert j3["role"] == "fix" and j3["bug_id"] == b3
+            rel_429 = client.rpc("factory.release_slot", {"job_id": j3["job_id"], "model": j3["model"], "ok": False, "rate_limited": True, "reply": "HTTP 429"})["lanes"]
+            hit_lane = [x for x in rel_429["lanes"] if x["model"] == j3["model"]][0]
+            assert hit_lane["cooldown"] == 2 and hit_lane["rate_limited"] == 1 and hit_lane["cur_cap"] == 1
+            # Put conflicting candidate for b3 and human-approve b1 + b3 (b2 is already auto-approved!)
+            client.rpc("factory.put_candidate", {
+                "bug_id": b3, "base_sha": base_sha, "model": j3["model"],
+                "summary": "Conflicting header edit",
+                "diff": "+-- FB-0003 conflicting header edit",
+                "files": [{"path": src_path, "content_b64": base64.b64encode(edit3_conflict_src.encode()).decode()}],
+            })
+            print("PASS 4: per-reporter auto-approve, cross-lane review, request_changes bounce, and 429 AIMD backoff verified")
+
+            # Verify /feedback HTML renders Factory bar + candidate UI + Approve button for held b1!
+            req_fb = urllib.request.Request(f"{base_url}/feedback", headers={"Authorization": f"Bearer {admin_tok}"})
+            fb_html = urllib.request.urlopen(req_fb, timeout=10).read().decode("utf-8")
+            assert "Factory Candidate #2" in fb_html and "Approve &amp; Queue Merge" in fb_html and "Erde lanes: 2" in fb_html
+
+            for bid in (b1, b3):
+                client.rpc("factory.human_decision", {"bug_id": bid, "decision": "approve", "note": "Ship it"})
+            print("PASS 5: /feedback UI shows Factory bar + candidate diffs + human approval gate")
+
+            # 6. Serialized Merger (`land-once`) on simultaneous edits!
+            #    b1 lands cleanly, b2 (non-overlapping on SAME file from SAME base_sha) 3-way rebases cleanly,
+            #    b3 (same-line conflict with b1 from SAME base_sha) cleanly aborts and becomes `needs_rebase`!
+            landed = rel_mod.cmd_land_once(client, repo_dir=repo_dir, target_branch="main", verify_pack=True)
+            landed_ids = [x[0] for x in landed]
+            assert landed_ids == [b1, b2], f"expected [{b1}, {b2}] to land cleanly, got {landed_ids}"
+
+            merged_disk = (repo_dir / src_path).read_text(encoding="utf-8")
+            assert "-- FB-0001 header fix" in merged_disk and "-- FB-0002 footer helper comment" in merged_disk
+            assert "-- FB-0003 conflicting header edit" not in merged_disk
+
+            t3 = client.rpc("bugs.get", {"id": b3})["item"]
+            assert t3["status"] == "needs_rebase", f"expected {b3} to be needs_rebase, got {t3['status']}"
+            print("PASS 6: simultaneous same-file edits 3-way rebased cleanly, real conflict bounced to needs_rebase")
+
+            # 7. Checkpoint bundling (skip full repo rebuild since temp repo is minimal)
+            cp_res = rel_mod.cmd_checkpoint(client, repo_dir=repo_dir, min_fixes=2, skip_build=True, do_tag=True)
+            assert cp_res is not None and cp_res["checkpoint"]["tag"] == "v0.1.0"
+            t1_after = client.rpc("bugs.get", {"id": b1})["item"]
+            t2_after = client.rpc("bugs.get", {"id": b2})["item"]
+            assert t1_after["status"] == "deployed" and t2_after["status"] == "deployed"
+            new_meta = client.rpc("factory.get_src", {})["src"]
+            assert new_meta["git_sha"] != base_sha
+            print("PASS 7: checkpoint bundled 2 fixes -> deployed & refreshed CAS base_sha")
+
+            # 8. Local dev-box Chromium CDP staging & screenshot -> CAS blob upload
+            if CDP_REVIEW_MJS.is_file() and Path(CHROMIUM_BIN).exists():
+                snap = stage_and_snap(None, route="/feedback", viewport="desktop")
+                assert snap["ok"], f"stage_and_snap failed: {snap}"
+                assert len(snap["png_bytes"]) > 1000, "empty PNG captured"
+                assert not snap["console_errors"], f"console errors: {snap['console_errors']}"
+                assert not snap["network_errors"], f"network errors: {snap['network_errors']}"
+                blob_h = client.put_png_blob("feedback-stage.png", snap["png_bytes"])
+                assert len(blob_h) == 64
+                print(f"PASS 8: local Chromium CDP staged & snapped /feedback ({len(snap['png_bytes'])}B PNG -> CAS {blob_h[:12]})")
+            else:
+                print("SKIP 8: Chromium or cdp_review.mjs not present")
+        finally:
+            srv.terminate()
+            try:
+                srv.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                srv.kill()
+                srv.wait(timeout=5)
+
+    print("\nALL FACTORY E2E TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    run_all_tests()

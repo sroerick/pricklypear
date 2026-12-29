@@ -56,6 +56,12 @@ PKG_SOURCES = [
         False,
     ),
     (
+        "pkg/pp_factory",
+        "CAS-native software factory: Erde lane scheduler, in-image source mirror, candidates & checkpoints",
+        os.path.join(ROOT, "packages", "pp_factory", "pp_factory.tuna"),
+        False,
+    ),
+    (
         "pkg/pp_drive",
         "CAS-backed user Drive filesystem: folders, blobs, history, rewind, 3-way merge",
         os.path.join(ROOT, "packages", "pp_drive", "pp_drive.tuna"),

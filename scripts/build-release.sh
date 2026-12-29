@@ -61,6 +61,7 @@ copy_base compiler-package.tpack "$SEED/compiler-package.tpack" "$VENDOR/tpacks/
 copy_base tcvm_crypto_aead.tpack "$ROOT/bundles/tcvm_crypto_aead.tpack"
 copy_base pp_cas_sync.tpack      "$ROOT/bundles/pp_cas_sync.tpack"
 copy_base pp_bugs.tpack          "$ROOT/bundles/pp_bugs.tpack"
+copy_base pp_factory.tpack       "$ROOT/bundles/pp_factory.tpack"
 copy_base pp_drive.tpack         "$ROOT/bundles/pp_drive.tpack"
 copy_base pp_htmx.tpack          "$ROOT/bundles/pp_htmx.tpack"
 copy_base pp_docs.tpack          "$ROOT/bundles/pp_docs.tpack"
