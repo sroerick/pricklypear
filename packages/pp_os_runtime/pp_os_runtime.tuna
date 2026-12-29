@@ -1666,7 +1666,6 @@ def pp_os_header ident active_path =
   ++ pp_os_nav_link active_path "/horse" "Horse"
   ++ pp_os_nav_link active_path "/browser" "Browser"
   ++ pp_os_nav_link active_path "/repl" "REPL"
-  ++ pp_os_nav_link active_path "/packages" "Packages"
   ++ pp_os_nav_link active_path "/profile" "Keys"
   ++ admin_link
   ++ "<span class=\"pp-acct\">" ++ pp_os_theme_select_html ++ "<span class=\"badge\">" ++ pp_os_html_esc who ++ "</span>" ++ acct_action ++ "</span>"
@@ -2538,11 +2537,14 @@ def pp_os_render_browser_pane req ident =
   ++ "<div id=\"pp-browser\" data-depth=\"" ++ depth ++ "\">"
   ++ "<div class=\"br-top\">"
   ++ "<h1>Browser</h1>"
+  ++ "<span class=\"badge\" title=\"Booted system/main CAS image root\">main: " ++ pp_os_short12 (pp_os_store_root_hex "system/main") ++ "</span>"
+  ++ "<span class=\"badge\" title=\"Exported image definitions\">" ++ int_to_bytes (list_len (prim("image.defs", <>))) ++ " defs</span>"
   ++ "<form class=\"br-search\" method=\"get\" action=\"/browser\" hx-get=\"/browser\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
   ++ "<input name=\"q\" value=\"" ++ pp_os_html_esc q_raw ++ "\" placeholder=\"Search functions, packages, docs…\" autocomplete=\"off\">"
   ++ "<button type=\"submit\">Search</button>"
   ++ "</form>"
-  ++ "<a class=\"pp-btn-ghost\" href=\"/api/browser\" target=\"_blank\">JSON API</a>"
+  ++ "<a class=\"pp-btn-ghost\" href=\"/repl\">REPL</a>"
+  ++ "<a class=\"pp-btn-ghost\" href=\"/api/browser\" target=\"_blank\">JSON</a>"
   ++ "</div>"
   ++ "<div class=\"br-grid\">" ++ pane1_html ++ pane2_html ++ pane3_html ++ "</div>"
   ++ "<script>(function(){"
@@ -4676,12 +4678,10 @@ def pp_os_parse_app_def_json slug_hint raw_json src_branch =
 export def pp_os_default_main_apps =
   [
     { slug = "notes"; name = "Notes"; subtitle = "Roam Outliner & CAS Markdown"; url = "/notes"; desktop = "Workspace"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
-    { slug = "sync"; name = "Sync"; subtitle = "Merkle Sync, Promote & Time-Travel"; url = "/sync"; desktop = "System"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "horse"; name = "Horse"; subtitle = "Self-Editing Workspace Agent"; url = "/horse"; desktop = "Workspace"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" };
-    { slug = "browser"; name = "Browser"; subtitle = "Smalltalk Image & Docs Browser"; url = "/browser"; desktop = "Workspace"; order = 35; kind = "builtin"; checklist = []; source_branch = "system/main" };
+    { slug = "browser"; name = "Browser"; subtitle = "Smalltalk Image, Packages & Docs"; url = "/browser"; desktop = "Workspace"; order = 35; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "repl"; name = "Live REPL"; subtitle = "In-VM Tuna Compiler"; url = "/repl"; desktop = "Workspace"; order = 40; kind = "builtin"; checklist = []; source_branch = "system/main" };
-    { slug = "os"; name = "OS Console"; subtitle = "Live VM & Loaded Packages"; url = "/os"; desktop = "System"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
-    { slug = "packages"; name = "Packages"; subtitle = "Dynamic Image & Plugins"; url = "/packages"; desktop = "System"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" };
+    { slug = "sync"; name = "Sync"; subtitle = "Merkle Sync, Promote & Time-Travel"; url = "/sync"; desktop = "System"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "profile"; name = "Profile & Keys"; subtitle = "X25519 Sealed-Box Vault"; url = "/profile"; desktop = "System"; order = 30; kind = "builtin"; checklist = []; source_branch = "system/main" }
   ]
 
@@ -4736,6 +4736,29 @@ def pp_os_ensure_system_main_seeded _ =
                 { kind = "def"; key = "app:horse"; value = pp_os_app_def_encode h_app } in
               let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
                 { kind = "def"; key = "meta:migrated_horse_v1"; value = "1" } in
+              <>
+        in
+        let _ =
+          match kv_get "meta:prune_os_packages_v1" m.defs with
+          | <"some" | _> -> <>
+          | _ ->
+              let bref = <"ref" | "system", "main"> in
+              let _ =
+                match kv_get "app:os" m.defs with
+                | <"some" | _> ->
+                    tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                      { kind = "def"; key = "app:os"; value = "{\"disabled\":true}" }
+                | _ -> <"ok" | "">
+              in
+              let _ =
+                match kv_get "app:packages" m.defs with
+                | <"some" | _> ->
+                    tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                      { kind = "def"; key = "app:packages"; value = "{\"disabled\":true}" }
+                | _ -> <"ok" | "">
+              in
+              let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                { kind = "def"; key = "meta:prune_os_packages_v1"; value = "1" } in
               <>
         in
         <"ok" | "already_seeded">
@@ -7084,7 +7107,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ pp_os_style ++ "<link rel=\"stylesheet\" href=\"/static/filmstrip.css\"></head><body>"
   ++ "<header class=\"fs-topbar\" role=\"banner\">"
   ++ "<button type=\"button\" id=\"fs-toggle-rail\" class=\"pp-btn-ghost\" title=\"Toggle Left OS Rail (Alt+R)\">☰</button>"
-  ++ "<a class=\"fs-brand\" href=\"/os\">Pricklypear OS</a>"
+  ++ "<a class=\"fs-brand\" href=\"/\">Pricklypear OS</a>"
   ++ "<span id=\"fs-top-desk\" class=\"muted\" style=\"font-size:.78rem;margin-right:auto\"></span>"
   ++ "<div class=\"fs-top-right\">"
   ++ branch_control

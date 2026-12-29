@@ -1,8 +1,8 @@
 (package
   (name "pkg/pp_docs")
   (version "0.1.0")
-  (root_hash "53c8a03af0d14093d5a7344fce78fa694b16bca3962a838010ef5fa0460836f1")
-  (spec_hash "24ea60990e3cbb077b5984073481577d72e34243836c4f608d6548afbb0e87d5")
-  (tpack_bytes 863795)
+  (root_hash "60b2eb5efdfb9d7e409804d8b8bf806d347a63bff9bb9470bd7666ca5de7cc2a")
+  (spec_hash "1dc923e69b94372404106789a9c648b4c9362ccdba885650f3da06874f4479aa")
+  (tpack_bytes 863801)
   (deps ("core/std" "499af014beff1c76a0cb20ef6480ab5f05f9e7002c191bda9b5fb488b1845e3b"))
-  (defs ("pp_docs_get" "66bda36c208dc51c1481d7bd8f07f4b425525f1bd23617a9dfd7fed1482185e3") ("pp_docs_lookup" "0f0bcc9d546e82b90bbee53bf582f2d94d47b47d2743648fd9153d43f6cc6777") ("pp_docs_packages" "93f6a6e5f2c72d0a0c23cfa7327e88639e377385d0f7a4e66d9dea0a68ba3adf") ("pp_docs_pkg_defs" "7d21d2e44667efe680187b00fbdc4e130dc46063ed20603ceb1e92a7abdc8492") ("pp_docs_search" "adc01a8c1bddc8de4e6a7e75d2ac972cc98d9bd33abd7fd7887821fe924bf3c9") ("pp_docs_topics" "27540741406f769750102b6c746efb5daa3eed82d02dea177c4cabf02649868f")))
+  (defs ("pp_docs_get" "66bda36c208dc51c1481d7bd8f07f4b425525f1bd23617a9dfd7fed1482185e3") ("pp_docs_lookup" "761de333486bb759ed7958bc37994e8b62037e1aa72bb9e5a765d0e9ec1df53d") ("pp_docs_packages" "93f6a6e5f2c72d0a0c23cfa7327e88639e377385d0f7a4e66d9dea0a68ba3adf") ("pp_docs_pkg_defs" "83a57bc5b2597d1c9b80a2aaed99d6799e24009ea5a1100ab51f1834a1123b92") ("pp_docs_search" "3c04a222265b5ad085ba5cfef1f7714730ab5c5308e829c0ddc303123e51abb2") ("pp_docs_topics" "27540741406f769750102b6c746efb5daa3eed82d02dea177c4cabf02649868f")))

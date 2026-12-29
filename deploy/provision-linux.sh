@@ -257,6 +257,12 @@ curl -fsS -o /dev/null -w "mail=%{http_code} " http://127.0.0.1:18083/api/health
 curl -fsS -o /dev/null -w "music=%{http_code} " http://127.0.0.1:18084/
 curl -fsS -o /dev/null -w "bt=%{http_code} " http://127.0.0.1:18085/api/health
 curl -fsS -o /dev/null -w "blobs=%{http_code} " http://127.0.0.1:18086/api/drive/blobs/health
+for _ in $(seq 1 60); do
+  if curl -fsS http://127.0.0.1:18087/health >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.25
+done
 curl -fsS -o /dev/null -w "horse_worker=%{http_code}\n" http://127.0.0.1:18087/health
 ls -la /etc/pricklypear/vault.key /etc/pricklypear/vault.pub /etc/pricklypear/llm.env /etc/pricklypear/mail.env /etc/pricklypear/blobs.env
 systemctl is-active pricklypear-os pricklypear-blobs pricklypear-horse-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
