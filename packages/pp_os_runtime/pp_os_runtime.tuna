@@ -50,6 +50,11 @@ import "pkg/tcvm_pricklypear" [
   tcvm_pricklypear_valid_utf8,
   tcvm_pricklypear_username_valid
 ]
+import "pkg/tcvm_pp_notes" [
+  tcvm_pp_notes_doc_get,
+  tcvm_pp_notes_doc_create,
+  tcvm_pp_notes_doc_add_node
+]
 
 import "pkg/tcvm_erde_thread" [
   erde_thread_load,
@@ -120,7 +125,7 @@ import "pkg/pp_htmx" [
   pp_hx_optimistic_css
 ]
 
-def pp_os_version = "0.8.1"
+def pp_os_version = "0.8.2"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -298,6 +303,58 @@ def pp_os_mothership_url_root = "os/config/mothership_url"
 def pp_os_mothership_intake_root = "os/config/mothership_intake"
 def pp_os_mothership_rl_root = "data/bugs/intake_rl"
 def pp_os_mothership_default_url = "https://pricklypear.rocks"
+def pp_os_signups_cfg_root = "os/config/signups"
+def pp_os_signups_rl_root = "os/signups/rl"
+
+def pp_os_signups_cfg _ =
+  match pp_os_store_load pp_os_signups_cfg_root with
+  | <"some" | _h, <"signups_cfg" | enabled, max_hr, max_users>> ->
+      let mh = if max_hr > 0 then max_hr else 10 in
+      let mu = if max_users > 0 then max_users else 250 in
+      <enabled, mh, mu>
+  | _ -> <false, 10, 250>
+
+def pp_os_signups_enabled _ =
+  let <en, _, _> = pp_os_signups_cfg <> in en
+
+def pp_os_reserved_username u =
+  let l = ascii_lower (bytes_trim u) in
+  l == "admin" || l == "root" || l == "system" || l == "public" || l == "shared"
+  || l == "api" || l == "static" || l == "live" || l == "welcome" || l == "login"
+  || l == "logout" || l == "signup" || l == "register" || l == "users"
+  || l == "invites" || l == "profile" || l == "drive" || l == "notes"
+  || l == "review" || l == "studio" || l == "erde" || l == "os" || l == "vault"
+
+def pp_os_signups_rl_check ip_key max_hr =
+  let now_ns = prim("host.now_ns", <>) in
+  let hour_bucket = now_ns / 3600000000000 in
+  let cap_hr = if max_hr > 0 then max_hr else 10 in
+  let step = fn cur ->
+    let <bkt, total, ips> =
+      match cur with
+      | <b, t, m> when b == hour_bucket -> <b, t, m>
+      | _ -> <hour_bucket, 0, []>
+    in
+    let ip_n = match kv_get ip_key ips with | <"some" | c> -> c | _ -> 0 in
+    if total >= cap_hr || ip_n >= 3 then <bkt, total, ips, false>
+    else <bkt, total + 1, kv_set ip_key (ip_n + 1) ips, true>
+  in
+  let rec retry n =
+    if n <= 0 then false
+    else
+      let prev = prim("store.get_root", pp_os_signups_rl_root) in
+      let cur = match prev with
+        | <true, h> -> (match prim("store.get", h) with | <true, v> -> v | _ -> <0, 0, []>)
+        | _ -> <0, 0, []>
+      in
+      match step cur with
+      | <bkt, tot, ips, true> ->
+          let nh = prim("store.put", <bkt, tot, ips>) in
+          if prim("store.cas_root", pp_os_signups_rl_root, prev, nh) then true
+          else retry (n - 1)
+      | _ -> false
+  in
+  retry 6
 
 def rec pp_os_strip_trailing_slashes s =
   let n = bytes_len s in
@@ -1053,7 +1110,7 @@ def pp_os_feedback_script_tag mode =
   ++ "\" defer></script>"
 
 def pp_os_feedback_widget_tag ident active_path feedback_on =
-  if not feedback_on || ident.id == "" || active_path == "/" || active_path == "/login" || active_path == "/welcome" || active_path == "/invites/redeem" || active_path == "/review" then ""
+  if not feedback_on || ident.id == "" || active_path == "/" || active_path == "/login" || active_path == "/signup" || active_path == "/welcome" || active_path == "/invites/redeem" || active_path == "/review" then ""
   else pp_os_feedback_script_tag "floating"
 
 def pp_os_page_at_ext active_path title ident feedback_on body_html =
@@ -1848,6 +1905,8 @@ def pp_os_handle_live_route req ident =
         let owner_ok = owner == "admin" || owner == "root" || tcvm_pricklypear_username_valid owner in
         if not owner_ok || not (pp_os_root_shape_ok def_name) then
           tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
+        else if not ident.is_admin && ident.name != owner then
+          tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" false false
         else
           (match pp_os_store_load (pp_os_live_def_root owner def_name) with
            | <"none" |> -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
@@ -1933,6 +1992,30 @@ def pp_os_erde_thread_json ident =
     <"policy", jstr pol>
   ]
 
+def pp_os_ensure_welcome_note user =
+  if user == "" || user == "anon" then <>
+  else
+    let root = "data.u." ++ user ++ ".notes.doc.welcome.head" in
+    match prim("store.get_root", root) with
+    | <true, _> -> <>
+    | _ ->
+        (match tcvm_pp_notes_doc_create user "welcome" "Welcome to Pricklypear" with
+         | <"ok" | _> ->
+             let _ = tcvm_pp_notes_doc_add_node user "welcome" "root" "w-what"
+               "What is Pricklypear?"
+               "Pricklypear is an agent harness that can edit itself — and it is also a web app. Your notes, files, and live apps all live in a content-addressed store (CAS) on your own branch."
+               "none" ["welcome"] in
+             let _ = tcvm_pp_notes_doc_add_node user "welcome" "root" "w-erde"
+               "Try asking Erde (right next door)"
+               "Erde is your built-in agent. Ask it to write a note, build a live web app (like a habit tracker, calculator, or timer), or inspect what is running inside this OS."
+               "none" ["erde"] in
+             let _ = tcvm_pp_notes_doc_add_node user "welcome" "root" "w-tips"
+               "Quick tips"
+               "• Use the left rail to open Notes, Drive, Pads, REPL, or new virtual desktops.\n• Press Ctrl+K for the command palette.\n• Press Ctrl+Shift+F anytime to send feedback (with screenshots or Pick Element)."
+               "none" ["tips"] in
+             <>
+         | _ -> <>)
+
 def pp_os_render_erde_pane ident notice_html =
   let ns = pp_os_erde_ns ident in
   let th = erde_thread_load ns ident.name in
@@ -1947,12 +2030,19 @@ def pp_os_render_erde_pane ident notice_html =
   let mk_msg_html = fn m ->
     match m with
     | <"msg" | role, text> ->
-        "<div class=\"card\" style=\"margin-bottom:.6rem\"><span class=\"badge\">" ++ pp_os_html_esc role
-        ++ "</span><pre>" ++ pp_os_html_esc text ++ "</pre></div>"
+        let is_u = ascii_lower role == "user" in
+        let cls = if is_u then "erde-msg is-user" else "erde-msg is-agent" in
+        let lbl = if is_u then "You" else "Erde" in
+        "<div class=\"" ++ cls ++ "\"><div class=\"erde-role\">" ++ lbl
+        ++ "</div><div class=\"erde-txt\">" ++ pp_os_html_esc text ++ "</div></div>"
     | _ -> ""
   in
   let msgs_html =
-    if th.messages == [] then "<p class=\"empty\">No messages yet. Ask Erde to inspect packages, evaluate Tuna, or compile a live branch route.</p>"
+    if th.messages == [] then
+      "<div class=\"erde-empty\">"
+      ++ "<p><strong>Hi, I'm Erde.</strong> This is a self-editing agent harness that is also your web app.</p>"
+      ++ "<p class=\"muted\">Ask me to write a note, build a live mini-app, or inspect the OS — e.g. <em>\"Build me a simple Pomodoro timer\"</em>.</p>"
+      ++ "</div>"
     else bytes_join "" (list_map mk_msg_html th.messages)
   in
   let mk_tr_html = fn t ->
@@ -1963,37 +2053,58 @@ def pp_os_render_erde_pane ident notice_html =
     | _ -> ""
   in
   let tr_html =
-    if th.trace == [] then "<p class=\"empty\">No tool traces on current turn.</p>"
-    else "<ul>" ++ bytes_join "" (list_map mk_tr_html th.trace) ++ "</ul>"
+    if th.trace == [] then "<p class=\"muted\" style=\"font-size:.82rem\">No tool calls yet.</p>"
+    else "<ul style=\"font-size:.82rem;margin:.3rem 0\">" ++ bytes_join "" (list_map mk_tr_html th.trace) ++ "</ul>"
   in
-  "<div id=\"erde-pane\">"
-  ++ "<h1>Erde Agent Thread</h1>"
-  ++ "<p>Capability-separated native agent runtime (<code>pkg/tcvm_erde_thread</code> in web <code>data</code> actor; "
-  ++ "<code>pkg/tcvm_erde_runner</code> in isolated <code>worker</code> actor with <code>$VAULT</code> keys).</p>"
-  ++ "<p><span class=\"badge\">namespace: " ++ pp_os_html_esc ns ++ "</span> "
-  ++ "<span class=\"badge\">status: " ++ pp_os_html_esc th.status ++ "</span> "
-  ++ "<span class=\"badge\">pending queue: " ++ int_to_bytes (list_len pend) ++ "</span> "
-  ++ "<span class=\"badge\">seq: " ++ int_to_bytes th.seq ++ "</span></p>"
+  let st_lbl = if th.status == "pending" then "thinking…" else "ready" in
+  "<style>"
+  ++ "#erde-pane{display:flex;flex-direction:column;gap:.75rem;max-width:760px;margin:0 auto}"
+  ++ ".erde-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}"
+  ++ ".erde-head h1{margin:0;font-size:1.15rem;display:flex;align-items:center;gap:.45rem}"
+  ++ ".erde-head-acts{display:flex;align-items:center;gap:.4rem}"
+  ++ "#erde-msgs{display:flex;flex-direction:column;gap:.55rem;min-height:140px}"
+  ++ ".erde-empty{background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:10px;padding:.95rem 1.05rem;line-height:1.5}"
+  ++ ".erde-empty p{margin:.25rem 0}"
+  ++ ".erde-msg{border-radius:10px;padding:.7rem .85rem;border:1px solid var(--pp-border);background:var(--pp-surface)}"
+  ++ ".erde-msg.is-user{background:var(--pp-bg);border-color:var(--pp-accent)}"
+  ++ ".erde-role{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--pp-muted);margin-bottom:.25rem}"
+  ++ ".erde-msg.is-user .erde-role{color:var(--pp-accent)}"
+  ++ ".erde-txt{white-space:pre-wrap;word-break:break-word;font-size:.88rem;line-height:1.5}"
+  ++ ".erde-composer{background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:10px;padding:.7rem}"
+  ++ ".erde-composer textarea{margin:0 0 .5rem;font-size:.88rem}"
+  ++ ".erde-comp-foot{display:flex;justify-content:space-between;align-items:center;gap:.5rem}"
+  ++ ".erde-settings{border:1px solid var(--pp-border);border-radius:8px;padding:.45rem .7rem;background:var(--pp-surface)}"
+  ++ ".erde-settings summary{cursor:pointer;font-size:.8rem;color:var(--pp-muted);user-select:none}"
+  ++ "</style>"
+  ++ "<div id=\"erde-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\">"
+  ++ "<div class=\"erde-head\">"
+  ++ "<h1>Erde <span class=\"badge\">" ++ pp_os_html_esc st_lbl ++ "</span></h1>"
+  ++ "<div class=\"erde-head-acts\">"
+  ++ "<form method=\"post\" action=\"/erde/clear\" hx-post=\"/erde/clear\" hx-target=\"#erde-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#erde-msgs\" class=\"pp-inline-form\">"
+  ++ "<button type=\"submit\" class=\"pp-btn-ghost\" style=\"font-size:.76rem;padding:.22rem .55rem\">Clear</button></form>"
+  ++ "</div></div>"
   ++ notice_html
-  ++ "<div class=\"grid\">"
-  ++ "<div class=\"card\"><h2>Prompt Erde</h2>"
-  ++ "<form method=\"post\" action=\"/erde/post\" hx-post=\"/erde/post\" hx-target=\"#erde-pane\" hx-optimistic=\"append:#erde-msgs\">"
-  ++ "<label>Message<textarea name=\"prompt\" rows=\"4\" placeholder=\"Ask Erde to inspect loaded packages, run Tuna, or compile a live route...\"></textarea></label>"
-  ++ "<button type=\"submit\">Send to CAS Queue</button></form>"
-  ++ "<form method=\"post\" action=\"/erde/clear\" hx-post=\"/erde/clear\" hx-target=\"#erde-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#erde-msgs\" style=\"margin-top:.5rem\">"
-  ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Clear Thread</button></form></div>"
-  ++ "<div class=\"card\"><h2>LLM &amp; Policy Config (No Secrets in CAS)</h2>"
-  ++ "<form method=\"post\" action=\"/erde/config\" hx-post=\"/erde/config\" hx-target=\"#erde-pane\" hx-optimistic=\"pending\" hx-optimistic-target=\"closest .card\">"
+  ++ "<div id=\"erde-msgs\">" ++ msgs_html ++ "</div>"
+  ++ "<div class=\"erde-composer\">"
+  ++ "<form id=\"erde-form\" method=\"post\" action=\"/erde/post\" hx-post=\"/erde/post\" hx-target=\"#erde-pane\" hx-optimistic=\"append:#erde-msgs\">"
+  ++ "<textarea id=\"erde-prompt\" name=\"prompt\" rows=\"3\" placeholder=\"Ask Erde anything… (Ctrl+Enter to send)\" onkeydown=\"if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();this.form.requestSubmit();}\"></textarea>"
+  ++ "<div class=\"erde-comp-foot\"><span class=\"muted\" style=\"font-size:.74rem\">" ++ pp_os_html_esc model ++ "</span><button type=\"submit\">Send</button></div>"
+  ++ "</form></div>"
+  ++ "<details class=\"erde-settings\"><summary>Settings &amp; Tool Trace (" ++ pp_os_html_esc model ++ " · " ++ int_to_bytes (list_len th.trace) ++ " traces)</summary>"
+  ++ "<div style=\"margin-top:.65rem;display:flex;flex-direction:column;gap:.75rem\">"
+  ++ "<div class=\"muted\" style=\"font-size:.75rem\">namespace: <code>" ++ pp_os_html_esc ns ++ "</code> · pending: " ++ int_to_bytes (list_len pend) ++ " · seq: " ++ int_to_bytes th.seq ++ " · <a href=\"/profile\">Manage API Keys →</a></div>"
+  ++ "<form method=\"post\" action=\"/erde/config\" hx-post=\"/erde/config\" hx-target=\"#erde-pane\" hx-optimistic=\"pending\" hx-optimistic-target=\"closest details\">"
+  ++ "<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:.5rem\">"
   ++ "<label>Wire<input name=\"wire\" value=\"" ++ pp_os_html_esc wire ++ "\"></label>"
   ++ "<label>Base URL<input name=\"base_url\" value=\"" ++ pp_os_html_esc base_url ++ "\"></label>"
   ++ "<label>Model<input name=\"model\" value=\"" ++ pp_os_html_esc model ++ "\"></label>"
-  ++ "<label>Vault Key Env Name<input name=\"key_env\" value=\"" ++ pp_os_html_esc key_name ++ "\"></label>"
+  ++ "<label>Vault Key Env<input name=\"key_env\" value=\"" ++ pp_os_html_esc key_name ++ "\"></label>"
   ++ "<label>Max Tokens<input name=\"max_tokens\" value=\"" ++ int_to_bytes max_tok ++ "\"></label>"
-  ++ "<label>Custom System Policy Override (optional)<textarea name=\"policy\" rows=\"2\" placeholder=\"Leave blank to use built-in Pi + Roam App-Builder &amp; Notes protocol\">" ++ pp_os_html_esc pol ++ "</textarea></label>"
-  ++ "<button type=\"submit\">Save Config</button></form></div>"
   ++ "</div>"
-  ++ "<h2>Conversation</h2><div id=\"erde-msgs\">" ++ msgs_html ++ "</div>"
-  ++ "<h2>Latest Tool Trace</h2>" ++ tr_html
+  ++ "<label>Custom System Policy (optional)<textarea name=\"policy\" rows=\"2\" placeholder=\"Leave blank for default app-builder &amp; notes behavior\">" ++ pp_os_html_esc pol ++ "</textarea></label>"
+  ++ "<button type=\"submit\" style=\"margin-top:.35rem\">Save Settings</button></form>"
+  ++ "<div><strong style=\"font-size:.78rem\">Latest Tool Trace</strong>" ++ tr_html ++ "</div>"
+  ++ "</div></details>"
   ++ "</div>"
 
 def pp_os_render_erde_page ident notice_html =
@@ -2339,6 +2450,18 @@ def pp_os_render_profile_page ident notice_html =
       ++ "<label>API Key (sealed immediately; never displayed again)<input name=\"api_key\" type=\"password\" autocomplete=\"off\" placeholder=\"sk-...\"></label>"
       ++ "<button type=\"submit\">Seal &amp; Save to Profile</button></form></div>"
       ++ "<h2>Deployed Sealed Keys</h2>" ++ table_html
+      ++ (let dom = pp_os_configured_domain <> in
+          let origin = if dom != "" then "https://" ++ dom else "https://pricklypear.rocks" in
+          let u = pp_os_html_esc ident.name in
+          "<div class=\"card\" style=\"margin-top:1.25rem;border-color:#238636\">"
+          ++ "<h2>Take Your Computer With You (Offline + Sovereign Fork)</h2>"
+          ++ "<p class=\"muted\">Pull your entire Pricklypear workspace (notes, Drive files, live apps, and OS image) to your laptop to run offline, or graduate into your own sovereign self-hosted server with fresh vault keys and zero other tenants:</p>"
+          ++ "<pre><code># 1. Sync &amp; run your full OS offline (Dropbox + local computer)\n"
+          ++ "pp-drive init " ++ pp_os_html_esc origin ++ " ~/Pricklypear --user " ++ u ++ "\n"
+          ++ "pp-drive serve ~/Pricklypear 18080\n\n"
+          ++ "# 2. One-click graduate to your own sovereign server (you = admin)\n"
+          ++ "pp-sync graduate ~/Pricklypear/.ppstore --out ./my-pricklypear --user " ++ u ++ "</code></pre>"
+          ++ "<p class=\"muted\">Or launch a fresh self-hosted instance anywhere with Docker: <code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code></p></div>")
     in
     pp_os_page_at "/profile" "Profile & Keys" ident body
 
@@ -2529,11 +2652,14 @@ def pp_os_branch_index_load _ =
   | _ -> []
 
 def pp_os_branch_index_add ref_str =
-  match pp_os_store_update pp_os_branch_index_root [] (fn cur ->
-    if list_mem ref_str cur then cur
-    else sort_bytes (dedup (ref_str :: cur))) with
-  | <"ok" | h, _> -> <"ok" | h>
-  | <"err" | e> -> <"err" | e>
+  let cur_list = pp_os_branch_index_load <> in
+  if list_mem ref_str cur_list then <"ok" | "">
+  else
+    match pp_os_store_update pp_os_branch_index_root [] (fn cur ->
+      if list_mem ref_str cur then cur
+      else sort_bytes (dedup (ref_str :: cur))) with
+    | <"ok" | h, _> -> <"ok" | h>
+    | <"err" | e> -> <"err" | e>
 
 def pp_os_branch_put_def_cas ident bref key val =
   let rec retry n =
@@ -3909,7 +4035,7 @@ def pp_os_feedback_widget_js =
     "    return { app: app, appName: app, route: location.pathname + location.search, branch: '', batch: 'minimal' };";
     "  }";
     "  var st = document.createElement('style');";
-    "  st.textContent = '#pp-fb-btn{position:fixed;right:18px;bottom:18px;z-index:99990;background:var(--pp-accent-bg,#1f6feb);color:#fff;border:1px solid var(--pp-accent,#388bfd);border-radius:999px;padding:7px 13px;font:600 12px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.45)}#pp-fb-btn:hover{filter:brightness(1.1)}#pp-fb-backdrop{position:fixed;inset:0;z-index:99991;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:flex-end;padding:56px 18px 22px}#pp-fb-backdrop.open{display:flex}#pp-fb-backdrop.is-shell{align-items:flex-start;justify-content:flex-end;padding-top:48px}#pp-fb-box{width:410px;max-width:calc(100vw - 24px);max-height:calc(100vh - 76px);overflow-y:auto;background:var(--pp-surface,#161b22);color:var(--pp-text,#e6edf3);border:1px solid var(--pp-border-strong,#30363d);border-radius:10px;padding:13px;box-shadow:0 16px 42px rgba(0,0,0,.62);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}#pp-fb-box.dragover{border-color:var(--pp-accent,#58a6ff);box-shadow:0 0 0 2px var(--pp-accent,#58a6ff)}#pp-fb-box h3{margin:0 0 8px;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:8px}#pp-fb-box .fb-route{font-size:11px;color:var(--pp-muted,#8b949e);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:-4px 0 8px}#pp-fb-box .vrow{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin:6px 0}#pp-fb-box .vbtn{background:var(--pp-surface-2,#21262d);color:var(--pp-text,#c9d1d9);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:5px 8px;font:600 12px inherit;cursor:pointer;text-align:center}#pp-fb-box .vbtn.sel{background:var(--pp-accent-bg,#1f6feb);border-color:var(--pp-accent,#58a6ff);color:#fff}#pp-fb-box textarea,#pp-fb-box input[type=text],#pp-fb-box select{width:100%;box-sizing:border-box;background:var(--pp-bg,#0d1117);color:var(--pp-text,#e6edf3);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:6px 8px;font:12px inherit;margin:4px 0}#pp-fb-box .shot-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0}#pp-fb-box .shot-btn{background:var(--pp-surface-2,#21262d);color:var(--pp-text,#c9d1d9);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:4px 8px;font:600 11px inherit;cursor:pointer}#pp-fb-box .shot-btn:hover{border-color:var(--pp-accent,#58a6ff);color:#fff}#pp-fb-box .shot-hint{font-size:10.5px;color:var(--pp-muted,#8b949e)}#pp-fb-shots{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0}#pp-fb-shots .shot-chip{position:relative;display:inline-flex;flex-direction:column;gap:2px;background:var(--pp-bg,#0d1117);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:3px;max-width:116px}#pp-fb-shots .shot-chip img{width:108px;height:62px;object-fit:cover;border-radius:4px;display:block}#pp-fb-shots .shot-chip span{font-size:10px;color:var(--pp-muted,#8b949e);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#pp-fb-shots .shot-rm{position:absolute;top:2px;right:2px;background:rgba(0,0,0,.78);color:#fff;border:0;border-radius:999px;width:18px;height:18px;line-height:16px;font-size:12px;cursor:pointer;padding:0}#pp-fb-box .ms-row{margin:6px 0;padding:7px 8px;border:1px solid var(--pp-border,#30363d);border-radius:6px;background:var(--pp-bg,#0d1117);font-size:11px}#pp-fb-box .ms-row label{display:flex;align-items:flex-start;gap:7px;margin:0;cursor:pointer;font-size:11.5px;color:var(--pp-text,#e6edf3)}#pp-fb-box .ms-row input[type=checkbox]{width:auto;margin:2px 0 0;flex:0 0 auto}#pp-fb-box .ms-hint{color:var(--pp-muted,#8b949e);margin-top:3px;font-size:10.5px;line-height:1.35}#pp-fb-box .factions{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:8px}#pp-fb-box .factions a{font-size:11.5px;color:var(--pp-accent,#58a6ff);text-decoration:none}#pp-fb-box .factions a:hover{text-decoration:underline}#pp-fb-msg{font-size:11.5px;color:var(--pp-ok,#7ee787);margin-top:6px;min-height:15px}';";
+    "  st.textContent = '#pp-fb-btn{position:fixed;right:18px;bottom:18px;z-index:99990;background:var(--pp-accent-bg,#1f6feb);color:#fff;border:1px solid var(--pp-accent,#388bfd);border-radius:999px;padding:7px 13px;font:600 12px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.45)}#pp-fb-btn:hover{filter:brightness(1.1)}#pp-fb-backdrop{position:fixed;inset:0;z-index:99991;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:flex-end;padding:56px 18px 22px}#pp-fb-backdrop.open{display:flex}#pp-fb-backdrop.is-shell{align-items:flex-start;justify-content:flex-end;padding-top:48px}#pp-fb-box{width:410px;max-width:calc(100vw - 24px);max-height:calc(100vh - 76px);overflow-y:auto;background:var(--pp-surface,#161b22);color:var(--pp-text,#e6edf3);border:1px solid var(--pp-border-strong,#30363d);border-radius:10px;padding:13px;box-shadow:0 16px 42px rgba(0,0,0,.62);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}#pp-fb-box.dragover{border-color:var(--pp-accent,#58a6ff);box-shadow:0 0 0 2px var(--pp-accent,#58a6ff)}#pp-fb-box h3{margin:0 0 8px;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:8px}#pp-fb-box .fb-route{font-size:11px;color:var(--pp-muted,#8b949e);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:-4px 0 8px}#pp-fb-box .vrow{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin:6px 0}#pp-fb-box .vbtn{background:var(--pp-surface-2,#21262d);color:var(--pp-text,#c9d1d9);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:5px 8px;font:600 12px inherit;cursor:pointer;text-align:center}#pp-fb-box .vbtn.sel{background:var(--pp-accent-bg,#1f6feb);border-color:var(--pp-accent,#58a6ff);color:#fff}#pp-fb-box textarea,#pp-fb-box input[type=text],#pp-fb-box select{width:100%;box-sizing:border-box;background:var(--pp-bg,#0d1117);color:var(--pp-text,#e6edf3);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:6px 8px;font:12px inherit;margin:4px 0}#pp-fb-box .shot-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0}#pp-fb-box .shot-btn{background:var(--pp-surface-2,#21262d);color:var(--pp-text,#c9d1d9);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:4px 8px;font:600 11px inherit;cursor:pointer}#pp-fb-box .shot-btn:hover{border-color:var(--pp-accent,#58a6ff);color:#fff}#pp-fb-box .shot-hint{font-size:10.5px;color:var(--pp-muted,#8b949e)}#pp-fb-target{display:none;align-items:center;justify-content:space-between;gap:6px;margin:4px 0;padding:5px 8px;border:1px solid var(--pp-accent,#58a6ff);border-radius:6px;background:rgba(31,111,235,.12);font-size:11px;color:var(--pp-text,#e6edf3)}#pp-fb-target.show{display:flex}#pp-fb-target code{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}#pp-fb-target button{background:none;border:0;color:var(--pp-muted,#8b949e);cursor:pointer;font-size:14px;padding:0 2px}#pp-fb-pick-banner{position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:99999;background:var(--pp-accent-bg,#1f6feb);color:#fff;padding:7px 14px;border-radius:999px;font:600 12px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;box-shadow:0 8px 24px rgba(0,0,0,.5);display:none;align-items:center;gap:8px}#pp-fb-pick-banner.open{display:flex}#pp-fb-pick-hl{position:fixed;z-index:99998;pointer-events:none;border:2px solid #58a6ff;background:rgba(88,166,255,.18);border-radius:4px;display:none}#pp-fb-pick-tip{position:fixed;z-index:99999;pointer-events:none;background:#0d1117;color:#e6edf3;border:1px solid #58a6ff;border-radius:4px;padding:2px 6px;font:11px ui-monospace,SFMono-Regular,Menlo,monospace;max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:none}#pp-fb-shots{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0}#pp-fb-shots .shot-chip{position:relative;display:inline-flex;flex-direction:column;gap:2px;background:var(--pp-bg,#0d1117);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:3px;max-width:116px}#pp-fb-shots .shot-chip img{width:108px;height:62px;object-fit:cover;border-radius:4px;display:block}#pp-fb-shots .shot-chip span{font-size:10px;color:var(--pp-muted,#8b949e);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#pp-fb-shots .shot-rm{position:absolute;top:2px;right:2px;background:rgba(0,0,0,.78);color:#fff;border:0;border-radius:999px;width:18px;height:18px;line-height:16px;font-size:12px;cursor:pointer;padding:0}#pp-fb-box .ms-row{margin:6px 0;padding:7px 8px;border:1px solid var(--pp-border,#30363d);border-radius:6px;background:var(--pp-bg,#0d1117);font-size:11px}#pp-fb-box .ms-row label{display:flex;align-items:flex-start;gap:7px;margin:0;cursor:pointer;font-size:11.5px;color:var(--pp-text,#e6edf3)}#pp-fb-box .ms-row input[type=checkbox]{width:auto;margin:2px 0 0;flex:0 0 auto}#pp-fb-box .ms-hint{color:var(--pp-muted,#8b949e);margin-top:3px;font-size:10.5px;line-height:1.35}#pp-fb-box .factions{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:8px}#pp-fb-box .factions a{font-size:11.5px;color:var(--pp-accent,#58a6ff);text-decoration:none}#pp-fb-box .factions a:hover{text-decoration:underline}#pp-fb-msg{font-size:11.5px;color:var(--pp-ok,#7ee787);margin-top:6px;min-height:15px}';";
     "  document.head.appendChild(st);";
     "  if (mode !== 'shell') {";
     "    var btn = document.createElement('button');";
@@ -3941,19 +4067,92 @@ def pp_os_feedback_widget_js =
     "    '<input type=\"text\" id=\"pp-fb-title\" placeholder=\"Short title (optional)\">' +";
     "    '<textarea id=\"pp-fb-notes\" rows=\"4\" placeholder=\"What did you notice, like, or want changed? (Ctrl+V to paste screenshot · Ctrl+Enter to send)\"></textarea>' +";
     "    '<div class=\"shot-bar\">' +";
-    "    '<button type=\"button\" class=\"shot-btn\" id=\"pp-fb-cap\" title=\"Capture tab or window screenshot\">📷 Capture Screen</button>' +";
-    "    '<button type=\"button\" class=\"shot-btn\" id=\"pp-fb-file-btn\" title=\"Attach PNG/JPEG/WebP screenshot\">Upload Image</button>' +";
+    "    '<button type=\"button\" class=\"shot-btn\" id=\"pp-fb-pick\" title=\"Click any element on screen or inside an app pane\">🎯 Pick Element</button>' +";
+    "    '<button type=\"button\" class=\"shot-btn\" id=\"pp-fb-cap\" title=\"Capture tab or window screenshot\">📷 Capture</button>' +";
+    "    '<button type=\"button\" class=\"shot-btn\" id=\"pp-fb-file-btn\" title=\"Attach PNG/JPEG/WebP screenshot\">Upload</button>' +";
     "    '<input type=\"file\" id=\"pp-fb-file\" accept=\"image/png,image/jpeg,image/webp\" style=\"display:none\">' +";
-    "    '<span class=\"shot-hint\">or Ctrl+V / drop image</span>' +";
-    "    '</div><div id=\"pp-fb-shots\"></div>' +";
+    "    '<span class=\"shot-hint\">Ctrl+V / drop</span>' +";
+    "    '</div><div id=\"pp-fb-target\"><code id=\"pp-fb-target-lbl\"></code><button type=\"button\" id=\"pp-fb-target-x\" title=\"Clear selected element\">×</button></div><div id=\"pp-fb-shots\"></div>' +";
     "    msHtml +";
     "    '<div class=\"factions\"><select id=\"pp-fb-sev\" aria-label=\"Severity\" style=\"width:auto;margin:0\"><option value=\"medium\">medium</option><option value=\"high\">high</option><option value=\"blocker\">blocker</option><option value=\"low\">low</option><option value=\"nit\">nit</option></select><a href=\"/feedback\" target=\"_top\">Queue →</a><button type=\"button\" id=\"pp-fb-send\" style=\"background:var(--pp-ok-bg,#238636);color:#fff;border:none;border-radius:6px;padding:6px 12px;font:600 12px inherit;cursor:pointer\">Send Feedback</button></div><div id=\"pp-fb-msg\"></div></div>';";
     "  document.body.appendChild(bd);";
     "  var box = document.getElementById('pp-fb-box');";
     "  var shotsEl = document.getElementById('pp-fb-shots');";
     "  var fileIn = document.getElementById('pp-fb-file');";
+    "  var targetWrap = document.getElementById('pp-fb-target');";
+    "  var targetLbl = document.getElementById('pp-fb-target-lbl');";
+    "  var pickBanner = document.createElement('div'); pickBanner.id = 'pp-fb-pick-banner'; pickBanner.innerHTML = '<span>🎯 Click any element to attach · Esc to cancel</span>';";
+    "  var pickHl = document.createElement('div'); pickHl.id = 'pp-fb-pick-hl';";
+    "  var pickTip = document.createElement('div'); pickTip.id = 'pp-fb-pick-tip';";
+    "  document.body.appendChild(pickBanner); document.body.appendChild(pickHl); document.body.appendChild(pickTip);";
     "  var shots = [];";
+    "  var pickedEl = null;";
+    "  var picking = false;";
+    "  var pickCleanups = [];";
     "  var verdict = 'needs_polish';";
+    "  function cssSelectorFor(el){";
+    "    if (!el || !el.tagName) return '';";
+    "    var tag = el.tagName.toLowerCase();";
+    "    if (el.id) return tag + '#' + el.id;";
+    "    var parts = []; var cur = el; var depth = 0;";
+    "    while (cur && cur.nodeType === 1 && depth < 4) {";
+    "      var seg = cur.tagName.toLowerCase();";
+    "      if (cur.id) { parts.unshift(seg + '#' + cur.id); break; }";
+    "      var cls = (typeof cur.className === 'string' ? cur.className.trim().split(/\\s+/).filter(Boolean).slice(0,2) : []);";
+    "      if (cls.length) seg += '.' + cls.join('.');";
+    "      parts.unshift(seg); cur = cur.parentElement; depth++;";
+    "    }";
+    "    return parts.join(' > ');";
+    "  }";
+    "  function renderTarget(){";
+    "    if (!pickedEl) { targetWrap.classList.remove('show'); targetLbl.textContent = ''; return; }";
+    "    targetWrap.classList.add('show');";
+    "    targetLbl.textContent = '🎯 ' + pickedEl.selector + (pickedEl.text ? ' · \"' + pickedEl.text + '\"' : '') + ' (' + pickedEl.frame + ')';";
+    "  }";
+    "  function stopPick(reopen){";
+    "    picking = false;";
+    "    pickCleanups.forEach(function(fn){ try { fn(); } catch (_) {} }); pickCleanups = [];";
+    "    pickBanner.classList.remove('open'); pickHl.style.display = 'none'; pickTip.style.display = 'none';";
+    "    if (reopen) { bd.classList.add('open'); document.getElementById('pp-fb-notes').focus(); }";
+    "  }";
+    "  function startPick(){";
+    "    if (picking) return;";
+    "    picking = true; bd.classList.remove('open'); pickBanner.classList.add('open');";
+    "    function bindDoc(doc, offsetFn, frameLabel){";
+    "      function onMove(e){";
+    "        var t = e.target;";
+    "        if (!t || !t.getBoundingClientRect || t.id === 'pp-fb-pick-banner' || t.id === 'pp-fb-pick-hl' || t.id === 'pp-fb-pick-tip') return;";
+    "        var r = t.getBoundingClientRect(); var off = offsetFn();";
+    "        pickHl.style.display = 'block'; pickHl.style.left = (off.x + r.left) + 'px'; pickHl.style.top = (off.y + r.top) + 'px'; pickHl.style.width = Math.max(2, r.width) + 'px'; pickHl.style.height = Math.max(2, r.height) + 'px';";
+    "        var sel = cssSelectorFor(t); var txt = (t.innerText || t.value || t.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ').slice(0, 60);";
+    "        pickTip.style.display = 'block'; pickTip.textContent = sel + (txt ? ' \"' + txt + '\"' : '');";
+    "        pickTip.style.left = Math.min(window.innerWidth - 220, Math.max(6, off.x + r.left)) + 'px';";
+    "        pickTip.style.top = Math.max(6, off.y + r.top - 24) + 'px';";
+    "      }";
+    "      function onClick(e){";
+    "        var t = e.target; if (!t || t.id === 'pp-fb-pick-banner') return;";
+    "        e.preventDefault(); e.stopPropagation();";
+    "        var r = t.getBoundingClientRect(); var off = offsetFn();";
+    "        var txt = (t.innerText || t.value || t.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ').slice(0, 100);";
+    "        pickedEl = { selector: cssSelectorFor(t), tag: t.tagName.toLowerCase(), text: txt, frame: frameLabel, rect: Math.round(off.x + r.left) + ',' + Math.round(off.y + r.top) + ',' + Math.round(r.width) + 'x' + Math.round(r.height) };";
+    "        renderTarget(); stopPick(true);";
+    "      }";
+    "      function onKey(e){ if (e.key === 'Escape') { e.preventDefault(); stopPick(true); } }";
+    "      doc.addEventListener('mousemove', onMove, true); doc.addEventListener('click', onClick, true); doc.addEventListener('keydown', onKey, true);";
+    "      pickCleanups.push(function(){ doc.removeEventListener('mousemove', onMove, true); doc.removeEventListener('click', onClick, true); doc.removeEventListener('keydown', onKey, true); });";
+    "    }";
+    "    bindDoc(document, function(){ return {x:0, y:0}; }, location.pathname || '/');";
+    "    document.querySelectorAll('iframe').forEach(function(fr){";
+    "      try {";
+    "        if (fr.contentDocument && fr.offsetParent !== null) {";
+    "          var fl = (fr.contentWindow && fr.contentWindow.location && fr.contentWindow.location.pathname) || fr.getAttribute('src') || 'iframe';";
+    "          bindDoc(fr.contentDocument, function(){ var rr = fr.getBoundingClientRect(); return {x: rr.left, y: rr.top}; }, fl);";
+    "        }";
+    "      } catch (_) {}";
+    "    });";
+    "  }";
+    "  document.getElementById('pp-fb-pick').onclick = startPick;";
+    "  document.getElementById('pp-fb-target-x').onclick = function(){ pickedEl = null; renderTarget(); };";
     "  function renderShots(){";
     "    shotsEl.innerHTML = '';";
     "    shots.forEach(function(s, idx){";
@@ -4073,7 +4272,12 @@ def pp_os_feedback_widget_js =
     "      var hdrs = {'Content-Type':'application/json'};";
     "      var cm = document.querySelector('meta[name=\"pp-csrf\"]');";
     "      if (cm && cm.content) hdrs['X-CSRF-Token'] = cm.content;";
-    "      var localPayload = {app: c.app, verdict: verdict, severity: sevEl.value, title: titleEl.value, notes: notesEl.value, route: routeFull, url: location.origin + routeFull, viewport: window.innerWidth + 'x' + window.innerHeight, batch: c.batch || 'minimal'};";
+    "      var rawNotes = notesEl.value;";
+    "      if (pickedEl) {";
+    "        var elTag = '[element: ' + pickedEl.selector + (pickedEl.text ? ' | text: \"' + pickedEl.text + '\"' : '') + ' | rect: ' + pickedEl.rect + ' | frame: ' + pickedEl.frame + ']';";
+    "        rawNotes = rawNotes ? (rawNotes + '\\n\\n' + elTag) : elTag;";
+    "      }";
+    "      var localPayload = {app: c.app, verdict: verdict, severity: sevEl.value, title: titleEl.value, notes: rawNotes, route: routeFull, url: location.origin + routeFull, viewport: window.innerWidth + 'x' + window.innerHeight, batch: c.batch || 'minimal'};";
     "      if (shots.length) localPayload.attachments_b64 = shots.map(function(s){ return {name: s.name, mime: s.mime, data_b64: s.data_b64}; });";
     "      var r = await fetch(apiBase + '/api/feedback', {";
     "        method: 'POST', credentials: 'include', headers: hdrs,";
@@ -4086,7 +4290,7 @@ def pp_os_feedback_widget_js =
     "      var statusColor = 'var(--pp-ok,#7ee787)';";
     "      if (sendMs) {";
     "        try {";
-    "          var msPayload = {app: c.app, verdict: verdict, severity: sevEl.value, title: titleEl.value, notes: notesEl.value, route: routePath, viewport: window.innerWidth + 'x' + window.innerHeight, version: ppVer, source_host: location.host || curHost || 'remote'};";
+    "          var msPayload = {app: c.app, verdict: verdict, severity: sevEl.value, title: titleEl.value, notes: rawNotes, route: routePath, viewport: window.innerWidth + 'x' + window.innerHeight, version: ppVer, source_host: location.host || curHost || 'remote'};";
     "          if (shots.length) msPayload.screenshot = {name: shots[0].name, mime: shots[0].mime, data_b64: shots[0].data_b64};";
     "          var mr = await fetch(msUrl + '/api/feedback/intake', {";
     "            method: 'POST', credentials: 'omit', mode: 'cors', headers: {'Content-Type':'application/json'},";
@@ -4098,7 +4302,7 @@ def pp_os_feedback_widget_js =
     "        } catch (me) { statusColor = 'var(--pp-warn,#f2cc60)'; statusTxt += ' (mothership unreachable)'; }";
     "      } else { statusTxt += '!'; }";
     "      msgEl.style.color = statusColor; msgEl.textContent = statusTxt;";
-    "      notesEl.value = ''; titleEl.value = ''; shots = []; renderShots();";
+    "      notesEl.value = ''; titleEl.value = ''; shots = []; renderShots(); pickedEl = null; renderTarget();";
     "    } catch (e) { msgEl.style.color = 'var(--pp-err,#ff7b72)'; msgEl.textContent = 'Network error: ' + e; }";
     "    finally { sendEl.disabled = false; }";
     "  }";
@@ -4136,9 +4340,19 @@ def pp_os_filmstrip_showcase_js =
     "    return s;";
     "  }";
     "  batches.forEach(function(b){ (b.apps||[]).forEach(function(a){ if (!catMap[a.slug]) { var sa = Object.assign({group: b.title}, a, {url: safeAppUrl(a.url)}); catMap[a.slug] = sa; catalog.push(sa); } }); });";
+    "  var initialNoteUrl = state.initial_note_url || '';";
     "  var desktops = batches.map(function(b, i){";
-    "    var first = (b.apps && b.apps[0]) ? [makePaneRec(b.apps[0], 'full')] : [];";
-    "    return { id: b.id, name: b.title.replace(/^Batch 1 — /, '').replace(/^Desktop \\d+ — /, ''), batchId: b.id, apps: b.apps || [], panes: first, focusSlug: first[0] ? first[0].slug : '' };";
+    "    var apps = b.apps || [];";
+    "    var panes = [];";
+    "    if (!hasReview && i === 0) {";
+    "      var nApp = apps.find(function(a){ return a.slug === 'notes'; });";
+    "      var eApp = apps.find(function(a){ return a.slug === 'erde'; });";
+    "      if (nApp && eApp) { panes = [makePaneRec(nApp, 'half'), makePaneRec(eApp, 'half')]; }";
+    "      else if (apps[0]) { panes = [makePaneRec(apps[0], 'full')]; }";
+    "    } else if (apps[0]) {";
+    "      panes = [makePaneRec(apps[0], 'full')];";
+    "    }";
+    "    return { id: b.id, name: b.title.replace(/^Batch 1 — /, '').replace(/^Desktop \\d+ — /, ''), batchId: b.id, apps: apps, panes: panes, focusSlug: panes[0] ? panes[0].slug : '' };";
     "  });";
     "  if (!desktops.length) desktops.push({ id: 'desk-workspace', name: 'Workspace', batchId: 'desk-workspace', apps: [], panes: [], focusSlug: '' });";
     "  var curDeskIdx = 0;";
@@ -4188,14 +4402,9 @@ def pp_os_filmstrip_showcase_js =
     "      doc.querySelectorAll('a[href=\"/\"]').forEach(function(a){ a.setAttribute('href', app.url); });";
     "      var urlEl = fr.parentElement && fr.parentElement.querySelector('.fs-pane-url');";
     "      if (urlEl && fr.contentWindow) urlEl.textContent = fr.contentWindow.location.pathname + fr.contentWindow.location.search;";
-    "      if (!doc.__ppFbKeyBound) {";
-    "        doc.__ppFbKeyBound = true;";
-    "        doc.addEventListener('keydown', function(e){";
-    "          if (e.ctrlKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) {";
-    "            e.preventDefault();";
-    "            if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback();";
-    "          }";
-    "        });";
+    "      if (!doc.__ppShellKeyBound) {";
+    "        doc.__ppShellKeyBound = true;";
+    "        doc.addEventListener('keydown', function(e){ handleShellKey(e); });";
     "      }";
     "    } catch (e) {}";
     "  }";
@@ -4228,7 +4437,8 @@ def pp_os_filmstrip_showcase_js =
     "    vbar.innerHTML = '<span class=\"fs-vlabel\">' + esc(app.name) + '</span>';";
     "    vbar.onclick = function(){ setPaneWidth(slug, 'restore'); focusPane(slug); };";
     "    var fr = document.createElement('iframe');";
-    "    fr.className = 'fs-frame'; fr.src = app.url; fr.title = app.name;";
+    "    var initSrc = (slug === 'notes' && initialNoteUrl) ? safeAppUrl(initialNoteUrl) : app.url;";
+    "    fr.className = 'fs-frame'; fr.src = initSrc; fr.title = app.name;";
     "    fr.addEventListener('load', function(){ patchSameOriginFrame(fr, app); });";
     "    bar.onclick = function(e){ if (!e.target.closest('button,a')) focusPane(slug); };";
     "    bar.ondblclick = function(e){ if (!e.target.closest('button,a')) toggleExpand(slug); };";
@@ -4288,7 +4498,7 @@ def pp_os_filmstrip_showcase_js =
     "    var d = curDesk(); var ex = d.panes.find(function(p){ return p.slug === 'erde'; });";
     "    if (ex && d.panes.length > 1) { ex.pinned = false; closePane('erde'); return; }";
     "    if (d.panes.length === 1 && d.panes[0].width === 'full') d.panes[0].width = 'half';";
-    "    openOrFocus('erde', 'third');";
+    "    openOrFocus('erde', 'half');";
     "  }";
     "  function addDesktop(){";
     "    if (desktops.length >= 9) return;";
@@ -4335,6 +4545,9 @@ def pp_os_filmstrip_showcase_js =
     "    });";
     "  }";
     "  function renderTopTabs(){";
+    "    var spEl = document.getElementById('fs-top-desk');";
+    "    if (spEl) { var cd = curDesk(); spEl.textContent = cd ? cd.name : ''; }";
+    "    if (!topTabsEl) return;";
     "    var d = curDesk(); topTabsEl.innerHTML = '';";
     "    var list = d.apps.length ? d.apps : d.panes.map(function(p){ return appInfo(p.slug); });";
     "    list.forEach(function(app, idx){";
@@ -4457,13 +4670,20 @@ def pp_os_filmstrip_showcase_js =
     "  var addDeskBtn = document.getElementById('fs-add-desk'); if (addDeskBtn) addDeskBtn.onclick = addDesktop;";
     "  var brSel = document.getElementById('fs-branch-select');";
     "  if (brSel) brSel.onchange = async function(){";
+    "    var nextBr = brSel.value;";
+    "    var lh = (location.hostname || '').toLowerCase();";
+    "    if (nextBr === 'system/showcase' && (lh === 'pricklypear.rocks' || lh === 'www.pricklypear.rocks')) {";
+    "      location.href = 'https://showcase.pricklypear.rocks/';";
+    "      return;";
+    "    }";
     "    try {";
+    "      brSel.disabled = true;";
     "      var hdrs = {'Content-Type':'application/json'};";
     "      var cm = document.querySelector('meta[name=\"pp-csrf\"]');";
     "      if (cm && cm.content) hdrs['X-CSRF-Token'] = cm.content;";
-    "      var r = await fetch('/api/branches/switch', { method:'POST', credentials:'include', headers: hdrs, body: JSON.stringify({branch: brSel.value}) });";
-    "      if (r.ok) location.reload();";
-    "    } catch (e) {}";
+    "      var r = await fetch('/api/branches/switch', { method:'POST', credentials:'include', headers: hdrs, body: JSON.stringify({branch: nextBr}) });";
+    "      if (r.ok) location.reload(); else brSel.disabled = false;";
+    "    } catch (e) { brSel.disabled = false; }";
     "  };";
     "  if (palWrap) palWrap.onclick = function(e){ if (e.target === palWrap) { palOpen = false; renderPalette(); } };";
     "  if (palInput) {";
@@ -4523,18 +4743,31 @@ def pp_os_filmstrip_showcase_js =
     "  if (okBtn) okBtn.onclick = function(){ submitFeedback('on_track'); };";
     "  var notesBox = document.getElementById('fs-fb-notes');";
     "  if (notesBox) notesBox.addEventListener('keydown', function(e){ if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submitFeedback(); } });";
-    "  document.addEventListener('keydown', function(e){";
-    "    if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); if (palOpen) { palOpen = false; renderPalette(); } else openPalette(); return; }";
-    "    if (e.key === 'Escape' && palOpen) { palOpen = false; renderPalette(); return; }";
-    "    if (e.altKey && e.shiftKey && e.key >= '1' && e.key <= '9') { var di = parseInt(e.key,10)-1; if (di < desktops.length) { e.preventDefault(); curDeskIdx = di; renderAll(true); } return; }";
-    "    if (e.altKey && !e.shiftKey && e.key >= '1' && e.key <= '9') { var ai = parseInt(e.key,10)-1; var d = curDesk(); var list = d.apps.length ? d.apps : d.panes.map(function(p){ return appInfo(p.slug); }); if (ai < list.length) { e.preventDefault(); openOrFocus(list[ai].slug); } return; }";
+    "  function digitNum(e){";
+    "    if (e.code && /^Digit([1-9])$/.test(e.code)) return parseInt(e.code.slice(5), 10);";
+    "    if (e.key >= '1' && e.key <= '9') return parseInt(e.key, 10);";
+    "    return 0;";
+    "  }";
+    "  function handleShellKey(e){";
+    "    if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback(); return; }";
+    "    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); if (palOpen) { palOpen = false; renderPalette(); } else openPalette(); return; }";
+    "    if (e.key === 'Escape' && palOpen) { e.preventDefault(); palOpen = false; renderPalette(); return; }";
+    "    var dn = digitNum(e);";
+    "    if (e.altKey && e.shiftKey && dn >= 1) { var di = dn - 1; if (di < desktops.length) { e.preventDefault(); curDeskIdx = di; renderAll(true); } return; }";
+    "    if (e.altKey && !e.shiftKey && dn >= 1) { var ai = dn - 1; var d = curDesk(); var list = d.apps.length ? d.apps : d.panes.map(function(p){ return appInfo(p.slug); }); if (ai < list.length) { e.preventDefault(); openOrFocus(list[ai].slug); } return; }";
     "    if (hasReview && e.altKey && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); panelOpen = !panelOpen; renderPanel(); }";
     "    else if (e.altKey && (e.key === 'r' || e.key === 'R')) { e.preventDefault(); railCollapsed = !railCollapsed; renderRail(); }";
     "    else if (e.altKey && (e.key === 'e' || e.key === 'E')) { e.preventDefault(); toggleErde(); }";
     "    else if (e.altKey && (e.key === 'm' || e.key === 'M')) { e.preventDefault(); var p = curPane(); if (p) toggleExpand(p.slug); }";
     "    else if (e.altKey && (e.key === 'c' || e.key === 'C')) { e.preventDefault(); var p2 = curPane(); if (p2) setPaneWidth(p2.slug, p2.width==='collapsed'?'restore':'collapsed'); }";
-    "  });";
+    "  }";
+    "  document.addEventListener('keydown', handleShellKey);";
     "  renderAll(true);";
+    "  if (hasReview && !items.length) {";
+    "    fetch('/api/feedback', { credentials: 'include' }).then(function(r){ return r.ok ? r.json() : null; }).then(function(d){";
+    "      if (d && d.ok && Array.isArray(d.items)) { items = d.items; renderRail(); renderTopTabs(); renderPanel(); }";
+    "    }).catch(function(){});";
+    "  }";
     "})();"
   ]
 
@@ -4583,11 +4816,11 @@ def pp_os_filmstrip_showcase_css =
   ++ ".fs-rail-foot{margin-top:auto;padding-top:.5rem;border-top:1px solid var(--pp-border);display:flex;flex-direction:column;gap:.25rem}"
   ++ "#fs-stage{flex:1 1 auto;min-width:0;display:flex;gap:8px;padding:8px;overflow-x:auto;overflow-y:hidden;scroll-behavior:smooth;scroll-snap-type:x proximity}"
   ++ "#fs-empty-desk{flex:1 1 auto;display:none;flex-direction:column;align-items:center;justify-content:center;color:var(--pp-muted);gap:.6rem;border:1px dashed var(--pp-border);border-radius:10px}"
-  ++ ".fs-pane{flex:0 0 auto;height:100%;display:flex;flex-direction:column;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;overflow:hidden;scroll-snap-align:start;transition:width .16s ease,flex-basis .16s ease}"
-  ++ ".fs-pane[data-width=full]{width:100%;min-width:100%}"
-  ++ ".fs-pane[data-width=half]{width:calc(50% - 4px);min-width:420px}"
-  ++ ".fs-pane[data-width=third]{width:calc(33.33% - 6px);min-width:320px}"
-  ++ ".fs-pane[data-width=collapsed]{width:42px;min-width:42px;max-width:42px}"
+  ++ ".fs-pane{flex:1 0 auto;height:100%;display:flex;flex-direction:column;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;overflow:hidden;scroll-snap-align:start;transition:width .16s ease,flex-basis .16s ease}"
+  ++ ".fs-pane[data-width=full]{flex:0 0 100%;width:100%;min-width:100%}"
+  ++ ".fs-pane[data-width=half]{flex:1 0 calc(50% - 4px);min-width:360px}"
+  ++ ".fs-pane[data-width=third]{flex:1 0 calc(33.33% - 6px);min-width:300px}"
+  ++ ".fs-pane[data-width=collapsed]{flex:0 0 42px;width:42px;min-width:42px;max-width:42px}"
   ++ ".fs-pane.is-focused{border-color:var(--pp-accent);box-shadow:0 0 0 1px #58a6ff44}"
   ++ ".fs-pane.is-collapsed .fs-pane-bar,.fs-pane.is-collapsed .fs-frame{display:none}"
   ++ ".fs-collapsed-bar{display:none;flex:1 1 auto;background:var(--pp-surface);color:var(--pp-text);border:0;cursor:pointer;padding:12px 0;align-items:center;justify-content:center;font-family:inherit}"
@@ -4641,6 +4874,7 @@ def pp_os_filmstrip_showcase_css =
 
 def pp_os_render_filmstrip_shell req ident prefer_showcase =
   let _ = pp_os_ensure_system_main_seeded <> in
+  let _ = if ident.id != "" then pp_os_ensure_welcome_note ident.name else <> in
   let resolved =
     if prefer_showcase && pp_os_branch_exists "system" "showcase" then
       match pp_os_resolve_branch_state_for ident "system" "showcase" with
@@ -4657,12 +4891,12 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   let desktops = pp_os_group_apps_to_desktops st.apps st.desktop_order in
   let review_on = pp_os_ext_enabled st "review_drawer" in
   let fb_widget_on = pp_os_feedback_popup_enabled st in
-  let feedback = if review_on then pp_os_fb_load <> else [] in
   let readable_branches = pp_os_list_readable_branches ident in
   let payload = json_encode (jobj [
     <"branch", jstr branch_str>;
     <"pinned", jbool pinned>;
     <"branches", jarr (list_map jstr readable_branches)>;
+    <"initial_note_url", jstr (if ident.id != "" && not review_on then "/notes/welcome" else "")>;
     <"extensions", jobj [
       <"review_drawer", jbool review_on>;
       <"feedback_widget", jbool fb_widget_on>
@@ -4670,7 +4904,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
     <"desktops", jarr (list_map pp_os_batch_to_json desktops)>;
     <"batches", jarr (list_map pp_os_batch_to_json desktops)>;
     <"apps", jarr (list_map pp_os_app_to_json (pp_os_sort_apps st.apps))>;
-    <"feedback", jarr (list_map pp_os_fb_to_json feedback)>
+    <"feedback", jarr []>
   ]) in
   let safe_payload =
     payload
@@ -4736,8 +4970,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ "<header class=\"fs-topbar\" role=\"banner\">"
   ++ "<button type=\"button\" id=\"fs-toggle-rail\" class=\"pp-btn-ghost\" title=\"Toggle Left OS Rail (Alt+R)\">☰</button>"
   ++ "<a class=\"fs-brand\" href=\"/os\">Pricklypear OS</a>"
-  ++ "<button type=\"button\" id=\"fs-open-pal\" class=\"fs-pal-trigger\" title=\"Open Command Palette (Ctrl+K)\">⌘K Launcher…</button>"
-  ++ "<div id=\"fs-app-tabs\" role=\"tablist\" aria-label=\"Desktop apps\"></div>"
+  ++ "<span id=\"fs-top-desk\" class=\"muted\" style=\"font-size:.78rem;margin-right:auto\"></span>"
   ++ "<div class=\"fs-top-right\">"
   ++ branch_control
   ++ pp_os_theme_select_html
@@ -4796,17 +5029,30 @@ def pp_os_handle_api_live ident =
     ]))
 
 def pp_os_render_welcome_page ident =
+  let signups_on = pp_os_signups_enabled <> in
+  let signup_card =
+    if signups_on then
+      "<div class=\"card\" style=\"border-color:#238636\"><h2>Create Free Account</h2>"
+      ++ "<p class=\"muted\">Spin up an isolated workspace with your own Roam notes, Merkle Drive (storage-capped on shared cloud), Erde studio, and 1-command export to your own server anytime.</p>"
+      ++ "<p><a class=\"badge\" style=\"padding:.45rem .85rem;background:#238636;color:#fff;border-color:#2ea043\" href=\"/signup\">Sign Up Free →</a></p>"
+      ++ "<p class=\"muted\" style=\"margin-top:.6rem\">Have an invite token? <a href=\"/invites/redeem\">Redeem invite →</a></p></div>"
+    else
+      "<div class=\"card\"><h2>Have an Invitation?</h2>"
+      ++ "<p class=\"muted\">Each member gets their own isolated personal notes graph, code branch, sealed API key vault, and live app namespace.</p>"
+      ++ "<p><a class=\"badge\" style=\"padding:.45rem .85rem;background:#1f6feb;color:#fff;border-color:#388bfd\" href=\"/invites/redeem\">Redeem Invite Token →</a></p>"
+      ++ "</div>"
+  in
   let body =
     "<div style=\"max-width:780px;margin:1.5rem auto\">"
     ++ "<div class=\"card\" style=\"padding:1.75rem;margin-bottom:1.25rem;border-color:#264f78\">"
     ++ "<p><span class=\"badge\" style=\"color:#7ee787;border-color:#238636\">Tree Calculus VM · Pi + Roam</span></p>"
     ++ "<h1 style=\"font-size:1.85rem;margin-bottom:.6rem\">Welcome to Pricklypear</h1>"
     ++ "<p style=\"font-size:1.02rem;color:#c9d1d9;margin-top:0\">A self-hosted knowledge workspace and agentic OS that can <strong>edit itself</strong>. "
-    ++ "Your outlines, live Tuna web apps, and AI agent threads all live in one content-addressed tree store — with capability-separated keys and zero restarts.</p>"
+    ++ "Your outlines, Drive files, live Tuna web apps, and AI agent threads all live in one content-addressed tree store — with capability-separated keys and 1-command sovereign graduation.</p>"
     ++ "<div class=\"grid\" style=\"margin-top:1rem\">"
     ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Roam Outliner</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Rose-tree notes, folding, TODOs, tags, and immutable CAS history.</p></div>"
     ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Self-Extending Apps</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Ask Erde to build a live app or write Tuna in the REPL — mounted instantly at <code>/live/&lt;you&gt;/&lt;app&gt;</code>.</p></div>"
-    ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Sealed Vault</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">API keys are encrypted with X25519; the web tier holds only the public key.</p></div>"
+    ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Fork Your Own Server</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Start here or self-host in one command. Pull your whole computer offline anytime with <code>pp-drive</code> + <code>pp-sync graduate</code>.</p></div>"
     ++ "</div></div>"
     ++ "<div class=\"grid\">"
     ++ "<div class=\"card\"><h2>Sign In</h2>"
@@ -4814,10 +5060,11 @@ def pp_os_render_welcome_page ident =
     ++ "<label>Username<input name=\"username\" autocomplete=\"username\" required placeholder=\"admin\"></label>"
     ++ "<label>Password<input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label>"
     ++ "<button type=\"submit\">Enter Studio</button></form></div>"
-    ++ "<div class=\"card\"><h2>Have an Invitation?</h2>"
-    ++ "<p class=\"muted\">Each member gets their own isolated personal notes graph, code branch, sealed API key vault, and live app namespace.</p>"
-    ++ "<p><a class=\"badge\" style=\"padding:.45rem .85rem;background:#1f6feb;color:#fff;border-color:#388bfd\" href=\"/invites/redeem\">Redeem Invite Token →</a></p>"
-    ++ "</div></div></div>"
+    ++ signup_card
+    ++ "</div>"
+    ++ "<div class=\"card\" style=\"margin-top:1rem\"><h2>Self-Host on Your Own Machine (1 Command)</h2>"
+    ++ "<pre><code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code></pre>"
+    ++ "<p class=\"muted\">Runs via Docker on Linux, macOS (Rosetta), and Windows (WSL2). Agents: read <a href=\"/llms.txt\"><code>/llms.txt</code></a> · Built on <a href=\"https://tuna.town\">Tuna</a>.</p></div></div>"
   in
   pp_os_page_at "/welcome" "Welcome" ident body
 
@@ -5041,6 +5288,140 @@ def pp_os_render_studio_home ident =
   ++ pp_os_feedback_script_tag "floating"
   ++ "</body></html>"
 
+def pp_os_create_member_user user pass max_users =
+  let u = ascii_lower (bytes_trim user) in
+  if u == "" || pp_os_reserved_username u || not (tcvm_pricklypear_username_valid u) then <"err" | "invalid_username">
+  else if bytes_len pass < 8 || bytes_len pass > 128 then <"err" | "password_length">
+  else
+    let prev = prim("store.get_root", "os/identities") in
+    let existing = match prev with
+      | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+      | _ -> []
+    in
+    let rec has_u xs =
+      match xs with
+      | [] -> false
+      | hd :: tl -> if ascii_lower hd.name == u then true else has_u tl
+    in
+    if has_u existing then <"err" | "username_taken">
+    else if max_users > 0 && list_len existing >= max_users then <"err" | "user_cap_reached">
+    else
+      let salt = bytes_slice (bytes_sha256 (prim("host.random_bytes", 16))) 0 32 in
+      let pw_hash = bytes_sha256 (salt ++ ":" ++ pass) in
+      let new_id = { id = u; name = u; is_admin = false; salt = salt;
+                     pw_hash = pw_hash; token_hash = "" } in
+      let h = prim("store.put", list_rev (new_id :: list_rev existing)) in
+      if prim("store.cas_root", "os/identities", prev, h) then
+        let _p = pp_os_ensure_branch u "personal" "empty_child" (<"ref" | "system", "main">) in
+        <"ok" | u>
+      else <"err" | "cas_conflict">
+
+def pp_os_purge_user_sessions target_u =
+  let u = ascii_lower (bytes_trim target_u) in
+  let prev = prim("store.get_root", "os/sessions") in
+  match prev with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, xs> ->
+           let kept = list_filter (fn s -> ascii_lower s.name != u) xs in
+           let nh = prim("store.put", kept) in
+           let _ = prim("store.cas_root", "os/sessions", prev, nh) in
+           true
+       | _ -> true)
+  | _ -> true
+
+def pp_os_delete_member_user target_u =
+  let u = ascii_lower (bytes_trim target_u) in
+  if u == "" || u == "admin" || u == "root" then <"err" | "cannot_delete_admin">
+  else
+    let prev = prim("store.get_root", "os/identities") in
+    let existing = match prev with
+      | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+      | _ -> []
+    in
+    let rec find_u xs =
+      match xs with
+      | [] -> <"none" |>
+      | hd :: tl -> if ascii_lower hd.name == u then <"some" | hd> else find_u tl
+    in
+    match find_u existing with
+    | <"none" |> -> <"err" | "not_found">
+    | <"some" | hit> ->
+        if hit.is_admin then <"err" | "cannot_delete_admin">
+        else
+          let kept = list_filter (fn i -> ascii_lower i.name != u) existing in
+          let nh = prim("store.put", kept) in
+          if prim("store.cas_root", "os/identities", prev, nh) then
+            let _ = pp_os_purge_user_sessions u in
+            <"ok" | u>
+          else <"err" | "cas_conflict">
+
+def pp_os_render_signup_page ident notice_html =
+  let <en, max_hr, max_u> = pp_os_signups_cfg <> in
+  let body =
+    if not en then
+      "<div style=\"max-width:520px;margin:2rem auto\"><div class=\"card\">"
+      ++ "<h1>Public Signups Paused</h1>"
+      ++ "<p class=\"muted\">Open registration is currently turned off on this instance. You can redeem an invitation token or launch your own self-hosted Pricklypear in one command:</p>"
+      ++ "<pre><code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code></pre>"
+      ++ "<p><a href=\"/invites/redeem\">Redeem Invite Token →</a> · <a href=\"/login\">Sign in</a></p>"
+      ++ "</div></div>"
+    else
+      "<div style=\"max-width:500px;margin:2rem auto\"><div class=\"card\">"
+      ++ "<h1>Create Free Account</h1>"
+      ++ "<p class=\"muted\">Get an isolated Roam outliner, Merkle Drive (storage-capped on shared cloud), Erde Studio (BYOK sealed vault), and 1-command sovereign export anytime.</p>"
+      ++ notice_html
+      ++ "<form method=\"post\" action=\"/signup\">"
+      ++ "<div style=\"display:none\" aria-hidden=\"true\"><label>Website<input name=\"website\" tabindex=\"-1\" autocomplete=\"off\"></label></div>"
+      ++ "<label>Username (lowercase a-z, 0-9, -, _)<input name=\"username\" required placeholder=\"alice\" autocomplete=\"username\"></label>"
+      ++ "<label>Password (min 8 chars)<input name=\"password\" type=\"password\" required autocomplete=\"new-password\"></label>"
+      ++ "<button type=\"submit\">Create Account</button></form>"
+      ++ "<p class=\"muted\" style=\"margin-top:.85rem\">Rate-limited to " ++ int_to_bytes max_hr ++ "/hr · capacity " ++ int_to_bytes max_u ++ " accounts. Already have an account? <a href=\"/login\">Sign in</a>.</p>"
+      ++ "</div></div>"
+  in
+  tcvm_pricklypear_resp_html (if en then 200 else 403) (pp_os_page_at "/signup" "Sign Up" ident body)
+
+def pp_os_handle_signup_post req ident =
+  let <en, max_hr, max_u> = pp_os_signups_cfg <> in
+  if not en then
+    pp_os_render_signup_page ident "<p class=\"err\">Public signups are disabled on this instance.</p>"
+  else
+    let form = pp_os_parse_form req.body in
+    let hp = bytes_trim (pp_os_form_get form "website") in
+    if hp != "" then
+      tcvm_pricklypear_resp_html 400 (pp_os_page_at "/signup" "Sign Up" ident "<p class=\"err\">Invalid signup submission.</p>")
+    else
+      let ip_key = pp_os_intake_client_key req in
+      if not (pp_os_signups_rl_check ip_key max_hr) then
+        tcvm_pricklypear_resp_html 429 (pp_os_page_at "/signup" "Sign Up" ident "<div class=\"card\"><h1>Too Many Signups</h1><p class=\"err\">Hourly signup limit reached. Please try again shortly or self-host in one command: <code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code></p></div>")
+      else
+        let uname = bytes_trim (pp_os_form_get form "username") in
+        let pass = pp_os_form_get form "password" in
+        match pp_os_create_member_user uname pass max_u with
+        | <"ok" | created_u> ->
+            tcvm_pricklypear_resp_html 201 (pp_os_page_at "/signup" "Account Created" ident
+              ("<div style=\"max-width:500px;margin:2rem auto\"><div class=\"card\" style=\"border-color:#238636\">"
+               ++ "<h1>Account Ready: <code>" ++ pp_os_html_esc created_u ++ "</code></h1>"
+               ++ "<p class=\"muted\">Your isolated workspace and <code>" ++ pp_os_html_esc created_u ++ "/personal</code> branch are initialized. Sign in below to enter the Studio:</p>"
+               ++ "<form method=\"post\" action=\"/login\">"
+               ++ "<label>Username<input name=\"username\" required value=\"" ++ pp_os_html_esc created_u ++ "\"></label>"
+               ++ "<label>Password<input name=\"password\" type=\"password\" required autofocus></label>"
+               ++ "<button type=\"submit\">Enter Studio →</button></form></div></div>"))
+        | <"err" | "invalid_username"> ->
+            tcvm_pricklypear_resp_html 400 (pp_os_page_at "/signup" "Sign Up" ident
+              "<div class=\"card\"><h1>Sign Up</h1><p class=\"err\">Invalid or reserved username. Use lowercase letters, digits, hyphens, or underscores.</p><p><a href=\"/signup\">Try again</a></p></div>")
+        | <"err" | "password_length"> ->
+            tcvm_pricklypear_resp_html 400 (pp_os_page_at "/signup" "Sign Up" ident
+              "<div class=\"card\"><h1>Sign Up</h1><p class=\"err\">Password must be between 8 and 128 characters.</p><p><a href=\"/signup\">Try again</a></p></div>")
+        | <"err" | "username_taken"> ->
+            tcvm_pricklypear_resp_html 409 (pp_os_page_at "/signup" "Sign Up" ident
+              "<div class=\"card\"><h1>Sign Up</h1><p class=\"err\">That username is already taken.</p><p><a href=\"/signup\">Choose another username</a></p></div>")
+        | <"err" | "user_cap_reached"> ->
+            tcvm_pricklypear_resp_html 429 (pp_os_page_at "/signup" "Sign Up" ident
+              "<div class=\"card\"><h1>Instance Full</h1><p class=\"err\">Free signup capacity is currently full on this shared host. Self-host your own in one command: <code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code></p></div>")
+        | _ ->
+            tcvm_pricklypear_resp_html 500 (pp_os_page_at "/signup" "Sign Up" ident "<p class=\"err\">Could not create account. Please retry.</p>")
+
 def pp_os_render_users_page ident meta_csrf notice_html =
   if ident.id == "" then
     tcvm_pricklypear_resp_redirect "/login"
@@ -5051,16 +5432,38 @@ def pp_os_render_users_page ident meta_csrf notice_html =
       | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
       | _ -> []
     in
+    let <su_en, su_hr, su_cap> = pp_os_signups_cfg <> in
     let mk_row = fn id_rec ->
+      let del_btn =
+        if id_rec.is_admin then "<span class=\"muted\">protected</span>"
+        else
+          "<form method=\"post\" action=\"/users/delete\" class=\"pp-inline-form\">"
+          ++ "<input type=\"hidden\" name=\"csrf\" value=\"" ++ pp_os_html_esc meta_csrf ++ "\">"
+          ++ "<input type=\"hidden\" name=\"username\" value=\"" ++ pp_os_html_esc id_rec.name ++ "\">"
+          ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Revoke &amp; Remove</button></form>"
+      in
       "<tr><td><code>" ++ pp_os_html_esc id_rec.name ++ "</code></td>"
       ++ "<td>" ++ (if id_rec.is_admin then "<span class=\"badge\" style=\"color:#7ee787\">admin</span>" else "<span class=\"badge\">member</span>") ++ "</td>"
-      ++ "<td><code>/live/" ++ pp_os_html_esc id_rec.name ++ "/</code></td></tr>"
+      ++ "<td><code>/live/" ++ pp_os_html_esc id_rec.name ++ "/</code></td>"
+      ++ "<td>" ++ del_btn ++ "</td></tr>"
     in
     let rows = bytes_join "" (list_map mk_row ids) in
+    let su_badge =
+      if su_en then "<span class=\"badge\" style=\"color:#7ee787\">OPEN (" ++ int_to_bytes su_hr ++ "/hr · cap " ++ int_to_bytes su_cap ++ ")</span>"
+      else "<span class=\"badge\">PAUSED (invite-only)</span>"
+    in
     let body =
       "<h1>Users &amp; Invitations</h1>"
       ++ "<p>Pricklypear is multi-user out of the box. Every user gets their own isolated <code>/notes</code> graph, <code>&lt;user&gt;/personal</code> code branch, <code>/live/&lt;user&gt;/*</code> apps, Erde thread, and X25519 sealed key vault.</p>"
       ++ notice_html
+      ++ "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Public Signups &amp; Abuse Guardrails</h2>"
+      ++ "<p>Current status: " ++ su_badge ++ " · Registered: <strong>" ++ int_to_bytes (list_len ids) ++ "</strong></p>"
+      ++ "<form method=\"post\" action=\"/users/signups\" style=\"display:flex;gap:.75rem;flex-wrap:wrap;align-items:end\">"
+      ++ "<input type=\"hidden\" name=\"csrf\" value=\"" ++ pp_os_html_esc meta_csrf ++ "\">"
+      ++ "<label>Public Signups<select name=\"enabled\"><option value=\"off\"" ++ (if not su_en then " selected" else "") ++ ">Paused (invite-only)</option><option value=\"on\"" ++ (if su_en then " selected" else "") ++ ">Open (/signup)</option></select></label>"
+      ++ "<label>Max / Hour<input name=\"max_per_hour\" type=\"number\" min=\"1\" max=\"200\" value=\"" ++ int_to_bytes su_hr ++ "\" style=\"width:110px\"></label>"
+      ++ "<label>Max Total Users<input name=\"max_users\" type=\"number\" min=\"1\" max=\"5000\" value=\"" ++ int_to_bytes su_cap ++ "\" style=\"width:120px\"></label>"
+      ++ "<button type=\"submit\">Save Guardrails</button></form></div>"
       ++ "<div class=\"grid\">"
       ++ "<div class=\"card\"><h2>Mint One-Time Invite Link</h2>"
       ++ "<p class=\"muted\">Generate a single-use invite token and send the link to a friend or teammate.</p>"
@@ -5076,9 +5479,33 @@ def pp_os_render_users_page ident meta_csrf notice_html =
       ++ "<button type=\"submit\">Create Account</button></form></div>"
       ++ "</div>"
       ++ "<h2>Registered Users (" ++ int_to_bytes (list_len ids) ++ ")</h2>"
-      ++ "<table><thead><tr><th>Username</th><th>Role</th><th>Live Apps Namespace</th></tr></thead><tbody>" ++ rows ++ "</tbody></table>"
+      ++ "<table><thead><tr><th>Username</th><th>Role</th><th>Live Apps Namespace</th><th>Moderation</th></tr></thead><tbody>" ++ rows ++ "</tbody></table>"
     in
     tcvm_pricklypear_resp_html 200 (pp_os_page_at "/users" "Users & Invitations" ident body)
+
+def pp_os_handle_users_signups req ident meta_csrf =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let en_s = ascii_lower (bytes_trim (pp_os_form_get form "enabled")) in
+    let en = en_s == "on" || en_s == "true" || en_s == "1" in
+    let max_hr = match bytes_to_int (bytes_trim (pp_os_form_get form "max_per_hour")) with | <"some" | n> when n > 0 -> clamp 1 200 n | _ -> 10 in
+    let max_u = match bytes_to_int (bytes_trim (pp_os_form_get form "max_users")) with | <"some" | n> when n > 0 -> clamp 1 5000 n | _ -> 250 in
+    let _ = pp_os_store_save pp_os_signups_cfg_root (<"signups_cfg" | en, max_hr, max_u>) in
+    pp_os_render_users_page ident meta_csrf "<p class=\"notice\">Updated public signup guardrails.</p>"
+
+def pp_os_handle_users_delete req ident meta_csrf =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let target = bytes_trim (pp_os_form_get form "username") in
+    match pp_os_delete_member_user target with
+    | <"ok" | u> ->
+        pp_os_render_users_page ident meta_csrf ("<p class=\"notice\">Revoked sessions and removed user <code>" ++ pp_os_html_esc u ++ "</code>.</p>")
+    | <"err" | reason> ->
+        pp_os_render_users_page ident meta_csrf ("<p class=\"err\">Could not remove user: " ++ pp_os_html_esc reason ++ "</p>")
 
 def pp_os_handle_users_invite req ident meta_csrf =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
@@ -6152,10 +6579,18 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
   cond
   | path == "/welcome" && (meth == "GET" || meth == "HEAD") ->
       tcvm_pricklypear_resp_html 200 (pp_os_render_welcome_page ident)
+  | path == "/signup" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_render_signup_page ident ""
+  | path == "/signup" && meth == "POST" ->
+      pp_os_handle_signup_post req ident
   | path == "/users" && (meth == "GET" || meth == "HEAD") ->
       pp_os_render_users_page ident meta_csrf ""
   | path == "/users/invite" && meth == "POST" ->
       pp_os_handle_users_invite req ident meta_csrf
+  | path == "/users/signups" && meth == "POST" ->
+      pp_os_handle_users_signups req ident meta_csrf
+  | path == "/users/delete" && meth == "POST" ->
+      pp_os_handle_users_delete req ident meta_csrf
   | path == "/invites/redeem" && (meth == "GET" || meth == "HEAD") ->
       pp_os_render_redeem_page req ident
   | path == "/api/branches" && (meth == "GET" || meth == "HEAD") ->
@@ -6349,6 +6784,7 @@ def pp_os_dispatch_req req raw_req =
         && meta_csrf != ""
         && not (pp_os_has_bearer_auth req)
         && path != "/login"
+        && path != "/signup"
         && path != "/invites/redeem"
         && path != "/api/feedback/intake"
       in
@@ -6648,6 +7084,44 @@ export def pp_os_set_mothership_intake mode_str =
   match pp_os_store_save pp_os_mothership_intake_root norm with
   | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"mothership_intake", jstr norm>; <"hash", jstr h>])
   | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_os_set_signups arg_str =
+  let raw = bytes_trim arg_str in
+  let <en, max_hr, max_u> =
+    match json_parse raw with
+    | <"ok" | doc> ->
+        let e = match jget_bool "enabled" doc with | <"some" | b> -> b | _ -> false in
+        let mh = match jget_int "max_per_hour" doc with | <"some" | n> when n > 0 -> clamp 1 200 n | _ -> 10 in
+        let mu = match jget_int "max_users" doc with | <"some" | n> when n > 0 -> clamp 1 5000 n | _ -> 250 in
+        <e, mh, mu>
+    | _ ->
+        let lt = ascii_lower raw in
+        <lt == "on" || lt == "true" || lt == "1", 10, 250>
+  in
+  match pp_os_store_save pp_os_signups_cfg_root (<"signups_cfg" | en, max_hr, max_u>) with
+  | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"enabled", jbool en>; <"max_per_hour", jint max_hr>; <"max_users", jint max_u>; <"hash", jstr h>])
+  | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_os_delete_user_cli target_u =
+  match pp_os_delete_member_user target_u with
+  | <"ok" | u> -> json_encode (jobj [<"ok", jbool true>; <"deleted", jstr u>])
+  | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_os_list_users_cli _ =
+  let ids = match prim("store.get_root", "os/identities") with
+    | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+    | _ -> []
+  in
+  let <en, mh, mu> = pp_os_signups_cfg <> in
+  let mk = fn r -> jobj [<"username", jstr r.name>; <"is_admin", jbool r.is_admin>] in
+  json_encode (jobj [
+    <"ok", jbool true>;
+    <"count", jint (list_len ids)>;
+    <"signups_enabled", jbool en>;
+    <"signups_max_per_hour", jint mh>;
+    <"signups_max_users", jint mu>;
+    <"users", jarr (list_map mk ids)>
+  ])
 
 export def pp_os_vault_set_pubkey pub_hex =
   let clean = ascii_lower (bytes_trim pub_hex) in

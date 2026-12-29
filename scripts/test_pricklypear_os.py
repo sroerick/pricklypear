@@ -156,7 +156,7 @@ def main() -> int:
 
         st, _, _, body = req(port, "GET", "/erde", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /erde agent console -> 200")
-        assert_true("Erde Agent Thread" in body and "erde/u/admin" in body, "/erde renders user namespace", body[:300])
+        assert_true('id="erde-pane"' in body and "erde/u/admin" in body and "Hi, I'm Erde." in body, "/erde renders clean chat UI + user namespace", body[:300])
 
         st, _, _, body = req(port, "POST", "/api/erde/config", json.dumps({
             "wire": "openai",
@@ -368,7 +368,14 @@ def main() -> int:
         assert_true("fs-shell-data" in body and "/static/filmstrip.js" in body, "GET / renders Filmstrip shell")
         assert_true('<aside id="fs-review-panel"' not in body and '"review_drawer":false' in body, "Untouched minimal install has NO review drawer")
         assert_true('id="fs-open-feedback"' in body and '/static/feedback.js' in body and 'data-mothership="https://pricklypear.rocks"' in body, "Untouched minimal install has universal feedback popup + mothership config")
+        assert_true('id="fs-app-tabs"' not in body and 'id="fs-open-pal"' not in body, "Topbar drops redundant launcher and 5 shortcut tabs")
+        assert_true('"/notes/welcome"' in body, "Minimal Filmstrip opens Welcome Note alongside Erde")
         assert_true('"/notes"' in body and '"/erde"' in body and '"/office"' not in body, "Untouched minimal install has core apps only (no hardcoded showcase apps)")
+
+        # Auto-seeded Welcome Note exists on first login
+        st, _, _, body = req(port2, "GET", "/notes/welcome", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "GET /notes/welcome auto-seeded -> 200")
+        assert_true("Welcome to Pricklypear" in body and "agent harness" in body, "Welcome note explains self-editing harness")
 
         # Pi + Roam Studio remains available at GET /studio
         st, _, _, body = req(
@@ -387,9 +394,10 @@ def main() -> int:
         # Static scripts & branch-gated floating feedback widget on /finance + SAMEORIGIN iframe header
         st, _, _, body = req(port2, "GET", "/static/feedback.js")
         assert_eq(st, 200, "GET /static/feedback.js -> 200")
-        assert_true("__ppFeedbackInit" in body, "feedback.js payload valid")
+        assert_true("__ppFeedbackInit" in body and "pp-fb-pick" in body and "cssSelectorFor" in body, "feedback.js payload valid with Pick Element")
         st, _, _, body = req(port2, "GET", "/static/filmstrip.js")
         assert_eq(st, 200, "GET /static/filmstrip.js -> 200")
+        assert_true("handleShellKey" in body and "Digit" in body, "filmstrip.js forwards shell shortcuts from iframes with e.code")
 
         st, hdrs_fin, _, body = req(port2, "GET", "/finance", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /finance -> 200")

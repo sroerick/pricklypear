@@ -254,4 +254,4 @@ curl -fsS -o /dev/null -w "bt=%{http_code} " http://127.0.0.1:18085/api/health
 curl -fsS -o /dev/null -w "blobs=%{http_code}\n" http://127.0.0.1:18086/api/drive/blobs/health
 ls -la /etc/pricklypear/vault.key /etc/pricklypear/vault.pub /etc/pricklypear/llm.env /etc/pricklypear/mail.env /etc/pricklypear/blobs.env
 systemctl is-active pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
-echo "==> Pricklypear OS v0.8.1 (system/main base + feedback popup/mothership + system/showcase + pp-blobd) is live!"
+echo "==> Pricklypear OS v0.8.2 (Welcome Note + Erde chat + Pick Element + fast branches) is live!"

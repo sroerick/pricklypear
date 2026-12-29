@@ -107,13 +107,15 @@ cmd_build() {
     --dep "$LIBS/core_bytes.tpack" \
     --dep "$LIBS/core_json.tpack" \
     --dep "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" \
+    --dep "$TPACK_REPOS/tcvm-pp-onetree/bundles/tcvm_pp_onetree.tpack" \
+    --dep "$TPACK_REPOS/tcvm-pp-notes/bundles/tcvm_pp_notes.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
     --dep "$ROOT/bundles/tcvm_crypto_aead.tpack" \
     --dep "$ROOT/bundles/pp_cas_sync.tpack" \
     --dep "$ROOT/bundles/pp_bugs.tpack" \
     --dep "$ROOT/bundles/pp_drive.tpack" \
     --dep "$ROOT/bundles/pp_htmx.tpack" \
-    pkg/pp_os_runtime 0.8.1 \
+    pkg/pp_os_runtime 0.8.2 \
     "$ROOT/packages/pp_os_runtime/pp_os_runtime.tuna" \
     "$ROOT/bundles/pp_os_runtime.tpack" \
     > "$ROOT/bundles/pp_os_runtime.manifest"
