@@ -46,8 +46,8 @@ done
 
 OS="$(uname -s)"
 ARCH="$(uname -m)"
-if [[ "$OS" != "Linux" || "$ARCH" != "x86_64" ]]; then
-  echo "Error: This self-contained Pricklypear executable targets Linux x86_64 (detected ${OS} ${ARCH})." >&2
+if [[ "$OS" != "Linux" || ( "$ARCH" != "x86_64" && "$ARCH" != "aarch64" && "$ARCH" != "arm64" ) ]]; then
+  echo "Error: This self-contained Pricklypear executable targets Linux x86_64/aarch64 (detected ${OS} ${ARCH})." >&2
   echo "On macOS / Windows, run Pricklypear via Docker: curl -fsSL https://pricklypear.rocks/install.sh | sh" >&2
   exit 1
 fi
@@ -90,6 +90,30 @@ fi
 
 TCVM="$RUNTIME_DIR/bin/tcvm"
 TPACKS_DIR="$RUNTIME_DIR/tpacks"
+
+if [[ "$ARCH" != "x86_64" ]]; then
+  if ("$TCVM" 2>&1 || true) | grep -q "usage: tcvm"; then
+    : # kernel binfmt_misc already handles x86_64 ELF execution transparently
+  else
+    EMU=""
+    for cand in qemu-x86_64-static qemu-x86_64 box64; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        EMU="$(command -v "$cand")"
+        break
+      fi
+    done
+    if [[ -z "$EMU" ]]; then
+      echo "Error: Running x86_64 tcvm on ${ARCH} requires qemu-x86_64-static (or box64)." >&2
+      echo "Install it on Arch/Omarchy: sudo pacman -S qemu-user-static qemu-user-static-binfmt" >&2
+      echo "Install it on Debian/Ubuntu: sudo apt-get install -y qemu-user-static" >&2
+      exit 1
+    fi
+    WRAP="$RUNTIME_DIR/bin/tcvm-emu"
+    printf '#!/bin/sh\nexec "%s" "%s" "$@"\n' "$EMU" "$TCVM" > "$WRAP"
+    chmod 0755 "$WRAP"
+    TCVM="$WRAP"
+  fi
+fi
 
 USER_NAME="admin"
 if [[ -f "$RUNTIME_DIR/snapshot/user" ]]; then
