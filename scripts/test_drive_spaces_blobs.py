@@ -720,6 +720,46 @@ def main() -> int:
             assert_eq(op_gc["orphan_blobs"], 0, "pp-blobd --gc reports 0 remaining orphans in Spaces")
             assert_eq(op_gc["kept_blobs"], 1, "pp-blobd --gc kept the 1 live blob (docs/plan.md)")
 
+            print("\n=== Test 10: pp-blobd Security Hardening (Download XSS/CRLF Neutralization & Session CSRF) ===")
+            # Upload HTML & SVG files via streaming upload-file and verify strict download headers
+            for fname, bad_mime, payload in (
+                ('evil.html', 'text/html', b'<html><script>alert(1)</script></html>'),
+                ('evil.svg', 'image/svg+xml', b'<svg onload="alert(1)"></svg>'),
+                ('crlf.txt', 'text/plain\r\nX-Injected: yes', b'hello crlf'),
+            ):
+                up_q = urllib.parse.urlencode({"path": f"sec/{fname}", "mime": bad_mime, "device": "web"})
+                st_u, _, ub = http_req(
+                    proxy_port, "POST", f"/api/drive/blobs/upload-file?{up_q}",
+                    body=payload,
+                    headers={"Authorization": f"Bearer {alice_tok}", "Content-Type": "application/octet-stream"},
+                )
+                assert_eq(st_u, 200, f"upload {fname} ({bad_mime!r}) -> 200", ub.decode("utf-8", "replace"))
+                st_d, rh_d, db = http_req(
+                    proxy_port, "GET", f"/api/drive/blobs/download?path={urllib.parse.quote('sec/' + fname)}",
+                    headers={"Authorization": f"Bearer {alice_tok}"},
+                )
+                assert_eq(st_d, 200, f"download sec/{fname} -> 200")
+                assert_eq(db, payload, f"download sec/{fname} payload exact")
+                ct_d = rh_d.get("content-type", "").lower()
+                assert_true("text/html" not in ct_d and "image/svg+xml" not in ct_d, f"sec/{fname} Content-Type neutralized", ct_d)
+                assert_eq(rh_d.get("x-content-type-options", "").lower(), "nosniff", f"sec/{fname} nosniff")
+                assert_true("sandbox" in rh_d.get("content-security-policy", "").lower(), f"sec/{fname} sandbox CSP", str(rh_d))
+                assert_true(rh_d.get("content-disposition", "").lower().startswith("attachment"), f"sec/{fname} Content-Disposition attachment", str(rh_d))
+                assert_eq(rh_d.get("cache-control", "").lower(), "private, no-store", f"sec/{fname} Cache-Control private, no-store")
+                assert_true("x-injected" not in rh_d, f"sec/{fname} zero injected headers", str(rh_d))
+
+            # Cookie-authenticated mutating request with forged X-CSRF-Token must be rejected (403) before S3/disk writes
+            st_csrf, _, csrf_b = http_req(
+                proxy_port, "POST", "/api/drive/blobs/presign",
+                body=json.dumps({"op": "put", "hashes": [sample_h]}).encode(),
+                headers={
+                    "Cookie": f"pp_sid={alice_tok}",
+                    "X-CSRF-Token": "forged-csrf-token-value",
+                    "Content-Type": "application/json",
+                },
+            )
+            assert_eq(st_csrf, 403, "cookie POST /api/drive/blobs/presign with forged CSRF rejected (403)", csrf_b.decode("utf-8", "replace"))
+
             print("\nALL 1:1 RAW BLOB + DIGITALOCEAN SPACES / S3 + GC E2E TESTS PASSED!")
             return 0
         finally:

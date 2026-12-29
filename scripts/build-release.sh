@@ -44,7 +44,7 @@ for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-blobs.service p
 done
 install -m 0755 "$ROOT/deploy/bt-demo-swarm.py" "$STAGE/deploy/bt-demo-swarm.py"
 
-echo "==> Packaging 21 minimal base .tpack bundles..."
+echo "==> Packaging 22 minimal base .tpack bundles..."
 copy_base() {
   local name="$1"; shift
   local src
@@ -54,6 +54,7 @@ copy_base() {
 
 copy_base core_std.tpack         "$LIBS/core_std.tpack"         "$VENDOR/tpacks/core_std.tpack"
 copy_base core_bytes.tpack       "$LIBS/core_bytes.tpack"       "$VENDOR/tpacks/core_bytes.tpack"
+copy_base core_crypto.tpack      "$LIBS/core_crypto.tpack"      "$VENDOR/tpacks/core_crypto.tpack"
 copy_base core_llm.tpack         "$LIBS/core_llm.tpack"         "$VENDOR/tpacks/core_llm.tpack"
 copy_base compiler.tpack         "$SEED/compiler.tpack"         "$VENDOR/tpacks/compiler.tpack"
 copy_base compiler-package.tpack "$SEED/compiler-package.tpack" "$VENDOR/tpacks/compiler-package.tpack"

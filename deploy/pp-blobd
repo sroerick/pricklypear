@@ -39,7 +39,23 @@ from typing import Any
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
-SAFE_RASTER_MIMES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+SAFE_DOWNLOAD_MIMES = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "text/plain",
+    "application/pdf",
+    "video/mp4",
+    "video/webm",
+    "video/ogg",
+    "audio/mpeg",
+    "audio/ogg",
+    "audio/wav",
+    "audio/webm",
+    "audio/flac",
+    "audio/mp4",
+})
 DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024          # 4 MiB raw chunks
 DEFAULT_MAX_CHUNK_BYTES = 16 * 1024 * 1024    # 16 MiB max single chunk
 DEFAULT_PRESIGN_TTL = 900                     # 15 min presigned URL lifetime
@@ -53,13 +69,26 @@ def is_hex64(s: Any) -> bool:
     return isinstance(s, str) and bool(HEX64_RE.match(s))
 
 
-def safe_download_mime(raw_mime: str) -> tuple[str, bool]:
+def safe_download_mime(raw_mime: str) -> str:
     m = (raw_mime or "").strip().lower().split(";", 1)[0].strip()
-    if m in SAFE_RASTER_MIMES:
-        return m, True
-    if m.startswith(("video/", "audio/", "text/plain")) or m == "application/pdf":
-        return m, False
-    return "application/octet-stream", False
+    if "\r" in m or "\n" in m:
+        return "application/octet-stream"
+    if m in SAFE_DOWNLOAD_MIMES:
+        return m
+    return "application/octet-stream"
+
+
+def sanitize_filename(raw_path: str) -> str:
+    base = os.path.basename(str(raw_path or ""))
+    cleaned = "".join(
+        ch for ch in base
+        if ch not in ('"', "\\", "\r", "\n", "\x00") and 0x20 <= ord(ch) < 0x7F
+    ).strip()
+    return cleaned or "file"
+
+
+def sanitize_header_val(val: str) -> str:
+    return str(val or "").replace("\r", "").replace("\n", "").strip()
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -159,9 +188,15 @@ class S3Signer:
         self._ssl_ctx = ssl.create_default_context()
 
     def object_key(self, user: str, sha256_hex: str) -> str:
+        if not USER_RE.match(user):
+            raise ValueError("invalid_user")
+        if not is_hex64(sha256_hex):
+            raise ValueError("invalid_hash")
         return f"{self.prefix}u/{user}/blobs/{sha256_hex[:2]}/{sha256_hex}"
 
     def user_prefix(self, user: str) -> str:
+        if not USER_RE.match(user):
+            raise ValueError("invalid_user")
         return f"{self.prefix}u/{user}/blobs/"
 
     def _endpoint_parts(self, base_url: str, key: str) -> tuple[str, str, int, str, str]:
@@ -437,7 +472,14 @@ class BlobStore:
             self.blob_dir.mkdir(parents=True, exist_ok=True)
 
     def _local_path(self, user: str, sha256_hex: str) -> Path:
-        return self.blob_dir / "u" / user / "blobs" / sha256_hex[:2] / sha256_hex
+        if not USER_RE.match(user):
+            raise ValueError("invalid_user")
+        if not is_hex64(sha256_hex):
+            raise ValueError("invalid_hash")
+        p = (self.blob_dir / "u" / user / "blobs" / sha256_hex[:2] / sha256_hex).resolve()
+        if not p.is_relative_to(self.blob_dir):
+            raise ValueError("path_traversal_blocked")
+        return p
 
     def _remember_present(self, user: str, sha256_hex: str) -> None:
         with self._lock:
@@ -761,21 +803,30 @@ def _core_request(
         conn.close()
 
 
-def authenticate_user(core_url: str, req_headers: Any) -> tuple[str | None, dict[str, str]]:
+def authenticate_user(
+    core_url: str,
+    req_headers: Any,
+    check_csrf: bool = False,
+) -> tuple[str | None, dict[str, str], int]:
     auth_hdrs: dict[str, str] = {}
     for k in ("Authorization", "Cookie", "X-CSRF-Token"):
         v = req_headers.get(k)
         if v:
             auth_hdrs[k] = v
     if not auth_hdrs.get("Authorization") and not auth_hdrs.get("Cookie"):
-        return None, auth_hdrs
-    st, rh, _ = _core_request(core_url, "GET", "/api/auth/check", auth_hdrs)
+        return None, auth_hdrs, 401
+    if check_csrf and not auth_hdrs.get("Authorization") and not auth_hdrs.get("X-CSRF-Token"):
+        return None, auth_hdrs, 403
+    check_path = "/api/auth/check?csrf=1" if (check_csrf and not auth_hdrs.get("Authorization")) else "/api/auth/check"
+    st, rh, _ = _core_request(core_url, "GET", check_path, auth_hdrs)
+    if st == 403:
+        return None, auth_hdrs, 403
     if st != 200:
-        return None, auth_hdrs
+        return None, auth_hdrs, 401
     user = (rh.get("x-pricklypear-user") or "").strip()
     if not USER_RE.match(user):
-        return None, auth_hdrs
-    return user, auth_hdrs
+        return None, auth_hdrs, 401
+    return user, auth_hdrs, 200
 
 
 def _parse_single_range(range_hdr: str, total_size: int) -> tuple[int, int] | None:
@@ -789,20 +840,23 @@ def _parse_single_range(range_hdr: str, total_size: int) -> tuple[int, int] | No
     a_s, b_s = a_s.strip(), b_s.strip()
     if not a_s and not b_s:
         return None
-    if not a_s:
-        suffix = int(b_s)
-        if suffix <= 0:
-            return None
-        start = max(0, total_size - suffix)
-        end = total_size - 1
-    else:
-        start = int(a_s)
-        end = int(b_s) if b_s else (total_size - 1)
-        if start < 0 or start >= total_size:
-            return (-1, -1)
-        end = min(end, total_size - 1)
-        if end < start:
-            return (-1, -1)
+    try:
+        if not a_s:
+            suffix = int(b_s)
+            if suffix <= 0:
+                return None
+            start = max(0, total_size - suffix)
+            end = total_size - 1
+        else:
+            start = int(a_s)
+            end = int(b_s) if b_s else (total_size - 1)
+            if start < 0 or start >= total_size:
+                return (-1, -1)
+            end = min(end, total_size - 1)
+            if end < start:
+                return (-1, -1)
+    except ValueError:
+        return None
     return (start, end)
 
 
@@ -854,15 +908,14 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
             return doc
 
         def _require_auth(self) -> tuple[str | None, dict[str, str]]:
-            user, auth_hdrs = authenticate_user(store.core_url, self.headers)
+            need_csrf = self.command in ("POST", "PUT", "DELETE")
+            user, auth_hdrs, status = authenticate_user(store.core_url, self.headers, check_csrf=need_csrf)
             if not user:
-                self._send_json(401, {"ok": False, "error": "unauthorized"})
+                if status == 403:
+                    self._send_json(403, {"ok": False, "error": "csrf_invalid"})
+                else:
+                    self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return None, auth_hdrs
-            # For cookie-authenticated mutating requests without Bearer, require X-CSRF-Token
-            if self.command in ("POST", "PUT", "DELETE") and not auth_hdrs.get("Authorization"):
-                if not auth_hdrs.get("X-CSRF-Token"):
-                    self._send_json(403, {"ok": False, "error": "csrf_token_required"})
-                    return None, auth_hdrs
             return user, auth_hdrs
 
         def do_HEAD(self) -> None:
@@ -913,7 +966,9 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Disposition", f'attachment; filename="{h}"')
                 self.send_header("X-Blob-SHA256", h)
+                self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
                 self.send_header("Cache-Control", "private, max-age=31536000, immutable")
                 self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
@@ -948,12 +1003,21 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
                 return
 
             if man.get("storage") == "inline":
-                # Proxy inline CAS file directly from core
+                # Proxy inline CAS file directly from core with hardened download headers
                 f_st, f_hdrs, f_body = _core_request(store.core_url, "GET", f"/api/drive/file?{m_query}", auth_hdrs)
+                fname_inl = sanitize_filename(str(man.get("path") or rel or "file"))
+                ct_inl = safe_download_mime(f_hdrs.get("content-type", ""))
+                disp_inl = sanitize_header_val(f_hdrs.get("content-disposition", ""))
+                if not disp_inl.lower().startswith("attachment"):
+                    disp_inl = f'attachment; filename="{fname_inl}"'
                 self.send_response(f_st)
-                for hk in ("content-type", "content-disposition", "x-drive-sha256", "content-security-policy", "x-content-type-options"):
-                    if hk in f_hdrs:
-                        self.send_header(hk.title(), f_hdrs[hk])
+                self.send_header("Content-Type", ct_inl)
+                self.send_header("Content-Disposition", disp_inl)
+                sha_inl = sanitize_header_val(f_hdrs.get("x-drive-sha256", ""))
+                if is_hex64(sha_inl):
+                    self.send_header("X-Drive-SHA256", sha_inl)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
                 self.send_header("Content-Length", str(len(f_body)))
                 self.send_header("Cache-Control", "private, no-store")
                 self.end_headers()
@@ -963,10 +1027,13 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
 
             total_size = int(man.get("size") or 0)
             chunk_size = int(man.get("chunk_size") or store.chunk_size)
+            if total_size < 0 or chunk_size <= 0:
+                self._send_json(500, {"ok": False, "error": "corrupt_blob_manifest"})
+                return
             blobs = list(man.get("blobs") or [])
             file_sha = str(man.get("sha256") or "")
-            safe_mime, is_raster = safe_download_mime(str(man.get("mime") or ""))
-            fname = os.path.basename(str(man.get("path") or "file")).replace('"', "").replace("\r", "").replace("\n", "")
+            safe_mime = safe_download_mime(str(man.get("mime") or ""))
+            fname = sanitize_filename(str(man.get("path") or "file"))
 
             range_hdr = self.headers.get("Range") or ""
             rng = _parse_single_range(range_hdr, total_size) if range_hdr else None
@@ -986,7 +1053,7 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
                 status_code = 200
                 out_len = total_size
 
-            # Verify first needed blob exists before sending 200/206 headers
+            # Verify all needed blob hashes and first needed blob before sending 200/206 headers
             chunks_to_stream: list[tuple[str, int, int]] = []
             if total_size > 0 and out_len > 0:
                 first_idx = start // chunk_size
@@ -995,11 +1062,15 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
                     self._send_json(500, {"ok": False, "error": "corrupt_blob_manifest"})
                     return
                 for idx in range(first_idx, last_idx + 1):
+                    bh = str(blobs[idx])
+                    if not is_hex64(bh):
+                        self._send_json(500, {"ok": False, "error": "corrupt_blob_manifest"})
+                        return
                     c_start_abs = idx * chunk_size
                     c_end_abs = min(total_size - 1, c_start_abs + chunk_size - 1)
                     s_off = max(start, c_start_abs) - c_start_abs
                     e_off = min(end, c_end_abs) - c_start_abs
-                    chunks_to_stream.append((str(blobs[idx]), s_off, e_off))
+                    chunks_to_stream.append((bh, s_off, e_off))
 
             first_data: bytes | None = None
             if chunks_to_stream:
@@ -1009,7 +1080,8 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
                     want_range = None if (s0 == 0 and e0 == full_len - 1) else (s0, e0)
                     first_data = store.get_blob(user, b0, byte_range=want_range)
                 except Exception as exc:
-                    self._send_json(502, {"ok": False, "error": f"blob_fetch_error: {exc}"})
+                    sys.stderr.write(f"[pp-blobd] blob_fetch_error: {exc}\n")
+                    self._send_json(502, {"ok": False, "error": "blob_fetch_error"})
                     return
                 if first_data is None:
                     self._send_json(404, {"ok": False, "error": "missing_blob_chunk"})
@@ -1021,9 +1093,9 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
             self.send_header("Accept-Ranges", "bytes")
             if status_code == 206:
                 self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
-            if not is_raster:
-                self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-            self.send_header("X-Drive-SHA256", file_sha)
+            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            if is_hex64(file_sha):
+                self.send_header("X-Drive-SHA256", file_sha)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", "sandbox; default-src 'none'")
             self.send_header("Cache-Control", "private, no-store")
@@ -1141,11 +1213,18 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
             doc = self._read_json_body()
             if doc is None:
                 return
-            dry_run = bool(doc.get("dry_run", False))
-            grace_seconds = int(doc.get("grace_seconds", DEFAULT_GC_GRACE_SECONDS))
-            empty_trash = bool(doc.get("empty_trash", False))
-            keep_commits = 1 if empty_trash else int(doc.get("keep_commits", 0) or 0)
-            retention_days = int(doc.get("retention_days", 0) or 0)
+            try:
+                dry_run = bool(doc.get("dry_run", False))
+                grace_seconds = int(doc.get("grace_seconds", DEFAULT_GC_GRACE_SECONDS))
+                empty_trash = bool(doc.get("empty_trash", False))
+                keep_commits = 1 if empty_trash else int(doc.get("keep_commits", 0) or 0)
+                retention_days = int(doc.get("retention_days", 0) or 0)
+            except (ValueError, TypeError):
+                self._send_json(400, {"ok": False, "error": "invalid_gc_params"})
+                return
+            if grace_seconds < 0 or keep_commits < 0 or retention_days < 0:
+                self._send_json(400, {"ok": False, "error": "invalid_gc_params"})
+                return
             want_prune = bool(doc.get("prune", False)) or empty_trash or keep_commits > 0 or retention_days > 0
 
             prune_res: dict[str, Any] | None = None
@@ -1262,6 +1341,7 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(c_body)))
             self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(c_body)
 

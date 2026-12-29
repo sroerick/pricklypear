@@ -25,7 +25,18 @@ Commands:
                                         Seed admin account & system/main branch in CAS store
   set-domain <store_dir> <domain>       Configure base domain for subdomain cookie/auth scoping (empty to clear)
   serve <store_dir> [port]              Run live tcvm serve VM (default port: 18080)
-  install-pkg <store_dir> <pkg.tpack>   Install an opt-in .tpack into the image (preserves CAS data)
+  install-pkg <store_dir> <pkg.tpack>   Add an opt-in .tpack to the CAS image (does not mount on any desktop yet)
+  branch <store_dir> fork <branch> [parent]
+                                        Fork a native CAS branch (e.g. system/showcase system/main)
+  branch <store_dir> ext <branch> <ext> <value>
+                                        Set a branch shell extension (review_drawer, feedback_widget, desktop_order)
+  app <store_dir> list [branch]         List effective apps installed on a branch (default: system/main)
+  app <store_dir> install <branch> <slug|manifest.json>
+                                        Install an app manifest or available .tpack plugin onto a branch
+  app <store_dir> uninstall <branch> <slug>
+                                        Uninstall (or tombstone) an app on a branch
+  app <store_dir> promote <slug> <src_branch> [dst_branch]
+                                        Promote an installed app from src_branch to dst_branch (default: system/main)
   erde-tick <store_dir> [user]          Run one capability-separated Erde worker tick (--authority worker)
   test                                  Run full minimal-OS + Erde + sealed profile vault + opt-in install tests
 EOF
@@ -211,6 +222,73 @@ cmd_install_pkg() {
   cmd_boot "$store" "$pkg"
 }
 
+cmd_branch() {
+  local store="${1:?missing store_dir}"
+  local sub="${2:?usage: branch <store_dir> <fork|ext> ...}"
+  shift 2
+  case "$sub" in
+    fork)
+      local br="${1:?missing branch (owner/name)}"
+      local parent="${2:-system/main}"
+      local payload
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"branch":sys.argv[1],"parent":sys.argv[2]}))' "$br" "$parent")"
+      "$TCVM" call "$store" --authority data pp_os_branch_fork_cli "$payload"
+      ;;
+    ext)
+      local br="${1:?missing branch (owner/name)}"
+      local ext="${2:?missing extension name}"
+      local val="${3:-on}"
+      local payload
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"branch":sys.argv[1],"extension":sys.argv[2],"value":sys.argv[3]}))' "$br" "$ext" "$val")"
+      "$TCVM" call "$store" --authority data pp_os_branch_ext_cli "$payload"
+      ;;
+    *)
+      echo "Unknown branch subcommand: $sub" >&2; exit 1
+      ;;
+  esac
+}
+
+cmd_app() {
+  local store="${1:?missing store_dir}"
+  local sub="${2:?usage: app <store_dir> <list|install|uninstall|promote> ...}"
+  shift 2
+  case "$sub" in
+    list)
+      local br="${1:-system/main}"
+      "$TCVM" call "$store" --authority data pp_os_app_list_cli "$br"
+      ;;
+    install)
+      local br="${1:?missing branch (owner/name)}"
+      local spec="${2:?missing slug or manifest.json}"
+      local payload
+      if [[ -f "$spec" ]]; then
+        payload="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[2])); d["branch"]=sys.argv[1]; print(json.dumps(d))' "$br" "$spec")"
+      else
+        payload="$(python3 -c 'import json,sys; print(json.dumps({"branch":sys.argv[1],"slug":sys.argv[2]}))' "$br" "$spec")"
+      fi
+      "$TCVM" call "$store" --authority data pp_os_app_install_cli "$payload"
+      ;;
+    uninstall)
+      local br="${1:?missing branch (owner/name)}"
+      local slug="${2:?missing slug}"
+      local payload
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"branch":sys.argv[1],"slug":sys.argv[2]}))' "$br" "$slug")"
+      "$TCVM" call "$store" --authority data pp_os_app_uninstall_cli "$payload"
+      ;;
+    promote)
+      local slug="${1:?missing slug}"
+      local src="${2:?missing src branch}"
+      local dst="${3:-system/main}"
+      local payload
+      payload="$(python3 -c 'import json,sys; print(json.dumps({"slug":sys.argv[1],"src":sys.argv[2],"dst":sys.argv[3]}))' "$slug" "$src" "$dst")"
+      "$TCVM" call "$store" --authority data pp_os_app_promote_cli "$payload"
+      ;;
+    *)
+      echo "Unknown app subcommand: $sub" >&2; exit 1
+      ;;
+  esac
+}
+
 cmd_erde_tick() {
   local store="${1:?missing store_dir}"
   local user="${2:-admin}"
@@ -225,6 +303,8 @@ case "${1:-help}" in
   set-domain)  shift; cmd_set_domain "$@" ;;
   serve)       shift; cmd_serve "$@" ;;
   install-pkg) shift; cmd_install_pkg "$@" ;;
+  branch)      shift; cmd_branch "$@" ;;
+  app)         shift; cmd_app "$@" ;;
   erde-tick)   shift; cmd_erde_tick "$@" ;;
   test)        shift; exec python3 "$ROOT/scripts/test_pricklypear_os.py" "$@" ;;
   *)           usage ;;

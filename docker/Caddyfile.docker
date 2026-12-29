@@ -2,6 +2,7 @@
 	encode gzip zstd
 	request_header -X-Pricklypear-User
 	request_header -X-Pricklypear-Admin
+	request_header -X-PP-Branch
 	@shutdown path_regexp shutdown (?i)^/(_?shutdown)(/|$)
 	respond @shutdown 403
 	header {
