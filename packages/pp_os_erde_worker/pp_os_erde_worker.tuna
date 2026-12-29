@@ -4,9 +4,9 @@
 -- `tcvm serve --authority data` web process.
 
 import "core/std" [
-  list_len, list_rev, list_map, list_filter, list_drop, list_mem, kv_get, kv_set, kv_del,
+  list_len, list_rev, list_append, list_map, list_filter, list_drop, list_mem, kv_get, kv_set, kv_del,
   bytes_len, bytes_slice, bytes_slice_from, bytes_at, bytes_find, bytes_trim,
-  bytes_join, bytes_split, bytes_starts_with, bytes_contains,
+  bytes_join, bytes_split, bytes_replace, bytes_starts_with, bytes_contains,
   bytes_sha256, int_to_bytes, dedup, sort_bytes, ascii_lower,
   is_digit, is_upper, is_lower, is_alnum, is_hex
 ]
@@ -15,6 +15,14 @@ import "core/json" [
 ]
 import "pkg/pp_bugs" [
   pp_bugs_create_from_json
+]
+import "pkg/pp_docs" [
+  pp_docs_topics,
+  pp_docs_get,
+  pp_docs_packages,
+  pp_docs_pkg_defs,
+  pp_docs_lookup,
+  pp_docs_search
 ]
 import "pkg/tcvm_pp_notes" [
   tcvm_pp_notes_docs_list,
@@ -53,7 +61,7 @@ def ew_default_policy_for user =
     "CORE CAPABILITIES:";
     "1. Roam Knowledge Graph (/notes): Use notes_list, notes_read, and notes_write to create and extend structured rose-tree outlines in CAS (with TODO/DONE states and tags).";
     "2. Live Self-Extending Apps (/live/" ++ user ++ "/<name>): Use tuna_compile, live_test, live_list, live_delete, app_install, app_uninstall, and open_pane to build, verify, mount onto the user's Filmstrip menu, clean up, and open persistent web apps side-by-side — zero restarts required.";
-    "3. Live Exploration & Feedback: Use tuna_eval, image_defs, image_call, and cas_get to inspect packages and test logic. If you hit a genuine Pricklypear OS papercut, missing capability, or platform bug while helping the user, call `file_feedback` to log a concise ticket to the user's CAS /feedback board.";
+    "3. Live Docs, Smalltalk Browser & Feedback: BEFORE guessing Tuna syntax, stdlib signatures, or OS APIs, call `docs_read(topic=\"tuna\"|\"tea\"|\"primitives\"|\"cas\"|\"tools\")` or `image_browse(def=...|package=...|query=...)` to read real built-in guides and exact function source code from the live image! Use `tuna_eval`, `image_defs`, `image_call`, and `cas_get` to test/inspect values. If you hit a genuine Pricklypear OS papercut, missing capability, or platform bug while helping the user, call `file_feedback` to log a concise ticket to the user's CAS /feedback board.";
     "";
     "PROTOCOL FOR BUILDING A LIVE APP (use the declarative TEA init/update/view pattern — ZERO manual POST/CAS/CSRF boilerplate!):";
     "Step 1 — Define 3 small functions in Tuna: `<app>_init`, `<app>_update state msg`, and `<app>_view state`.";
@@ -67,8 +75,12 @@ def ew_default_policy_for user =
     "    * String concatenation is `++` (NOT `^` or `+`).";
     "    * Equality is `==` and `!=` (NOT `=` or `<>`).";
     "    * Unit / empty value is `<>`. Lists use semicolons: `[1; 2; 3]` and cons `x :: xs`.";
+    "    * Records use semicolons: `{ count = 0; hist = [] }` and dot access `st.count`.";
     "    * Branching: `match expr with | pat -> body | _ -> fallback` or `if cond then a else b`.";
+    "    * Recursive helper inside a function: `let rec go xs acc = match xs with | [] -> acc | h :: t -> go t (h ++ acc) in go items \"\"`.";
     "    * Built-in primitives without imports: `prim(\"bytes.len\", s)`, `prim(\"bytes.slice\", s, off, len)`, `prim(\"bytes.concat\", a, b)`, `prim(\"bytes.find\", hay, needle)`, `prim(\"int.to_bytes\", n)`, `prim(\"bytes.to_int\", s)`.";
+    "    * When calling `cas_get`, always pass a full user-scoped root path like `data/u/" ++ user ++ "/<key>` or `data/u/" ++ user ++ "/app/<app>`.";
+    "    * To remove leftover or replaced live routes, call `live_delete` (never probe internal branch helpers).";
     "    * For quick syntax/logic checks, use `tuna_eval` (do NOT compile throwaway probe apps into `/live/`).";
     "  - MINIMAL WORKING TEA EXAMPLE (Counter):";
     "    ```tuna";
@@ -109,21 +121,106 @@ def ew_probe_int v =
   | <"vm" | "normal", s, _, _, _> -> <"some" | s>
   | _ -> <"none" |>
 
+def ew_is_text_bytes s =
+  let n = bytes_len s in
+  if n == 0 then false
+  else
+    let rec scan i =
+      if i >= n then true
+      else
+        let c = bytes_at s i in
+        if (c >= 32 && c != 127) || c == 9 || c == 10 || c == 13 then scan (i + 1)
+        else false
+    in
+    scan 0
+
+def ew_probe_text v =
+  if ew_probe_bytes v then ew_is_text_bytes v else false
+
+def ew_is_atom v =
+  v == <> || v == <<>> || ew_probe_text v
+  || (match ew_probe_int v with | <"some" | _> -> true | _ -> false)
+
+def ew_fmt_str s =
+  "\"" ++ (s |> bytes_replace "\\" "\\\\" |> bytes_replace "\"" "\\\"" |> bytes_replace "\n" "\\n") ++ "\""
+
+def ew_fmt_val max_depth root_v =
+  let rec go fuel work out =
+    match work with
+    | [] -> bytes_join "" (list_rev out)
+    | _ when fuel <= 0 -> bytes_join "" (list_rev ("..." :: out))
+    | <"lit" | s> :: rest -> go (fuel - 1) rest (s :: out)
+    | <"tail" | sep, close, d, cur> :: rest ->
+        if cur == <> then go (fuel - 1) rest (close :: out)
+        else if ew_is_atom cur then
+          go (fuel - 1) (<"lit" | " . "> :: <"val" | d, cur> :: <"lit" | close> :: rest) out
+        else
+          (match cur with
+           | <h, t> -> go (fuel - 1) (<"lit" | sep> :: <"val" | d, h> :: <"tail" | sep, close, d, t> :: rest) out
+           | _ -> go (fuel - 1) (<"lit" | " . "> :: <"val" | d, cur> :: <"lit" | close> :: rest) out)
+    | <"val" | d, v> :: rest ->
+        if d <= 0 then go (fuel - 1) rest ("..." :: out)
+        else if v == <> then go (fuel - 1) rest ("<>" :: out)
+        else if v == <<>> then go (fuel - 1) rest ("true" :: out)
+        else if ew_probe_text v then go (fuel - 1) rest (ew_fmt_str v :: out)
+        else
+          (match ew_probe_int v with
+           | <"some" | s> -> go (fuel - 1) rest (s :: out)
+           | _ ->
+               let d1 = d - 1 in
+               (match v with
+                | <a> ->
+                    go (fuel - 1) (<"lit" | "<"> :: <"val" | d1, a> :: <"lit" | ">"> :: rest) out
+                | <tag, tail_v> when tag != <> && ew_probe_text tag ->
+                    if tail_v == <> then
+                      go (fuel - 1) (<"lit" | "<"> :: <"lit" | ew_fmt_str tag> :: <"lit" | " |>"> :: rest) out
+                    else if ew_is_atom tail_v then
+                      go (fuel - 1) (<"lit" | "<"> :: <"lit" | ew_fmt_str tag> :: <"lit" | ", "> :: <"val" | d1, tail_v> :: <"lit" | ">"> :: rest) out
+                    else
+                      (match tail_v with
+                       | <h, t> ->
+                           go (fuel - 1) (<"lit" | "<"> :: <"lit" | ew_fmt_str tag> :: <"lit" | " | "> :: <"val" | d1, h> :: <"tail" | ", ", ">", d1, t> :: rest) out
+                       | _ ->
+                           go (fuel - 1) (<"lit" | "<"> :: <"lit" | ew_fmt_str tag> :: <"lit" | ", "> :: <"val" | d1, tail_v> :: <"lit" | ">"> :: rest) out)
+                | <a, b> ->
+                    if b == <> then
+                      go (fuel - 1) (<"lit" | "["> :: <"val" | d1, a> :: <"lit" | "]"> :: rest) out
+                    else if ew_is_atom b then
+                      go (fuel - 1) (<"lit" | "<"> :: <"val" | d1, a> :: <"lit" | ", "> :: <"val" | d1, b> :: <"lit" | ">"> :: rest) out
+                    else
+                      (match b with
+                       | <_, _> ->
+                           go (fuel - 1) (<"lit" | "["> :: <"val" | d1, a> :: <"tail" | "; ", "]", d1, b> :: rest) out
+                       | _ ->
+                           go (fuel - 1) (<"lit" | "<"> :: <"val" | d1, a> :: <"lit" | ", "> :: <"val" | d1, b> :: <"lit" | ">"> :: rest) out)
+                | _ -> go (fuel - 1) rest ("<>" :: out)))
+    | _ :: rest -> go (fuel - 1) rest out
+  in
+  go 256 [<"val" | max_depth, root_v>] []
+
 def ew_render_val v =
-  if ew_probe_bytes v then v
+  if ew_probe_text v then v
   else
     match ew_probe_int v with
     | <"some" | s> -> s
-    | _ ->
-        if v == <> then "<>"
-        else if v == <<>> then "true"
-        else "<tree:" ++ bytes_slice (prim("tree.hash", v)) 0 12 ++ ">"
+    | _ -> ew_fmt_val 6 v
+
+def ew_ends_with sfx s =
+  let n = bytes_len s in
+  let m = bytes_len sfx in
+  n >= m && bytes_slice s (n - m) m == sfx
 
 def ew_store_save rname val =
   let h = prim("store.put", val) in
   let prev = prim("store.get_root", rname) in
   if prim("store.cas_root", rname, prev, h) then <"ok" | h>
   else <"err" | "cas_conflict">
+
+def ew_tombstone_live_def user dname =
+  let r = "live/" ++ user ++ "/def/" ++ dname in
+  match prim("store.get_root", r) with
+  | <true, _> -> ew_store_save r (<"deleted" |>)
+  | _ -> <"ok" | "">
 
 def ew_max_src_bytes = 32768
 def ew_max_auth_hashes = 256
@@ -295,6 +392,7 @@ def ew_tool_tuna_compile user src =
         | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
         | _ -> []
       in
+      let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") defs in
       let rec save xs idx urls =
         match xs with
         | [] ->
@@ -304,7 +402,29 @@ def ew_tool_tuna_compile user src =
             let rec_obj = <"live_def" | dname, trimmed, fn_val> in
             (match ew_store_save ("live/" ++ user ++ "/def/" ++ dname) rec_obj with
              | <"ok" | dh> ->
-                 save rest (kv_set dname dh idx) (("/live/" ++ user ++ "/" ++ dname) :: urls)
+                 let idx1 = kv_set dname dh idx in
+                 let <idx2, url_str> =
+                   if ew_ends_with "_view" dname && bytes_len dname > 5 then
+                     let base = bytes_slice dname 0 (bytes_len dname - 5) in
+                     let idx_clean =
+                       if not (list_mem base dnames) then
+                         let _ = ew_tombstone_live_def user base in
+                         kv_del base idx1
+                       else idx1
+                     in
+                     <idx_clean, "/live/" ++ user ++ "/" ++ base ++ " (TEA " ++ dname ++ ")">
+                   else if not (ew_ends_with "_init" dname) && not (ew_ends_with "_update" dname) && not (ew_ends_with "_view" dname) then
+                     let idx_clean =
+                       if not (list_mem (dname ++ "_view") dnames) then
+                         let _ = ew_tombstone_live_def user (dname ++ "_view") in
+                         kv_del (dname ++ "_view") idx1
+                       else idx1
+                     in
+                     <idx_clean, "/live/" ++ user ++ "/" ++ dname>
+                   else
+                     <idx1, "/live/" ++ user ++ "/" ++ dname>
+                 in
+                 save rest idx2 (url_str :: urls)
              | <"err" | e> -> <"err" | e>)
         | _ :: rest -> save rest idx urls
       in
@@ -336,6 +456,14 @@ def ew_tool_live_list user =
   if items == [] then <"ok" | "no live apps compiled yet for " ++ user>
   else <"ok" | bytes_join "\n" (list_map fmt items)>
 
+def ew_load_live_def user dname =
+  match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname) with
+  | <true, dh> ->
+      (match prim("store.get", dh) with
+       | <true, <"live_def" | n, src, fn_val>> -> <"some" | n, src, fn_val>
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
 def ew_tool_live_test user tinp =
   let dname = bytes_trim (ew_str_or "def" tinp "") in
   let meth = ew_str_or "method" tinp "GET" in
@@ -345,68 +473,59 @@ def ew_tool_live_test user tinp =
   let val_in = ew_str_or "val" tinp "" in
   if dname == "" then <"err" | "missing def name">
   else
-    match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname) with
-    | <true, dh> ->
-        (match prim("store.get", dh) with
-         | <true, <"live_def" | _n, _src, fn_val>> ->
-             let req_rec = { method = meth; path = "/live/" ++ user ++ "/" ++ dname;
-                             query = query; body = body; user = user; is_admin = false } in
-             (match ew_step_sandbox user fn_val req_rec with
-              | <"ok" | val> ->
-                  let out = match val with
-                    | <"html" | s> when ew_probe_bytes s -> "html: " ++ s
-                    | <"json" | s> when ew_probe_bytes s -> "json: " ++ s
-                    | <"text" | s> when ew_probe_bytes s -> "text: " ++ s
-                    | <"redirect" | loc> when ew_probe_bytes loc -> "redirect: " ++ loc
-                    | _ -> ew_render_val val
-                  in
-                  let clipped = if bytes_len out > 600 then bytes_slice out 0 600 ++ "..." else out in
-                  <"ok" | "PASS " ++ meth ++ " /live/" ++ user ++ "/" ++ dname ++ " -> " ++ clipped>
-              | <"err" | e> -> <"err" | "runtime_error: " ++ e>)
-         | _ -> <"err" | "corrupt_live_def:" ++ dname>)
+    match ew_load_live_def user dname with
+    | <"some" | _n, _src, fn_val> ->
+        let req_rec = { method = meth; path = "/live/" ++ user ++ "/" ++ dname;
+                        query = query; body = body; user = user; is_admin = false } in
+        (match ew_step_sandbox user fn_val req_rec with
+         | <"ok" | val> ->
+             let out = match val with
+               | <"html" | s> when ew_probe_bytes s -> "html: " ++ s
+               | <"json" | s> when ew_probe_bytes s -> "json: " ++ s
+               | <"text" | s> when ew_probe_bytes s -> "text: " ++ s
+               | <"redirect" | loc> when ew_probe_bytes loc -> "redirect: " ++ loc
+               | _ -> ew_render_val val
+             in
+             let clipped = if bytes_len out > 600 then bytes_slice out 0 600 ++ "..." else out in
+             <"ok" | "PASS " ++ meth ++ " /live/" ++ user ++ "/" ++ dname ++ " -> " ++ clipped>
+         | <"err" | e> -> <"err" | "runtime_error: " ++ e>)
     | _ ->
-        (match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname ++ "_view") with
-         | <true, vh> ->
-             (match prim("store.get", vh) with
-              | <true, <"live_def" | _nv, _sv, fn_view>> ->
-                  let st_root = "data/u/" ++ user ++ "/app/" ++ dname in
-                  let cur_st =
-                    match prim("store.get_root", st_root) with
-                    | <true, sh> -> (match prim("store.get", sh) with | <true, v> -> v | _ -> <>)
-                    | _ ->
-                        (match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname ++ "_init") with
-                         | <true, ih> -> (match prim("store.get", ih) with | <true, <"live_def" | _ni, _si, iv>> -> iv | _ -> <>)
-                         | _ -> <>)
-                  in
-                  let next_res =
-                    if meth == "POST" then
-                      (match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname ++ "_update") with
-                       | <true, uh> ->
-                           (match prim("store.get", uh) with
-                            | <true, <"live_def" | _nu, _su, fn_upd>> ->
-                                let msg_rec = { act = act; val = val_in; body = body; query = query; user = user } in
-                                (match ew_step_sandbox user fn_upd cur_st with
-                                 | <"ok" | fn2> ->
-                                     (match ew_step_sandbox user fn2 msg_rec with
-                                      | <"ok" | st2> ->
-                                          let _ = ew_store_save st_root st2 in
-                                          <"ok" | st2>
-                                      | <"err" | e2> -> <"err" | "update_error: " ++ e2>)
-                                 | <"err" | e1> -> <"err" | "update_error: " ++ e1>)
-                            | _ -> <"ok" | cur_st>)
-                       | _ -> <"ok" | cur_st>)
-                    else <"ok" | cur_st>
-                  in
-                  (match next_res with
-                   | <"err" | e> -> <"err" | e>
-                   | <"ok" | st_now> ->
-                       (match ew_step_sandbox user fn_view st_now with
-                        | <"ok" | vout> ->
-                            let out = ew_render_val vout in
-                            let clipped = if bytes_len out > 600 then bytes_slice out 0 600 ++ "..." else out in
-                            <"ok" | "PASS TEA " ++ meth ++ " /live/" ++ user ++ "/" ++ dname ++ " -> " ++ clipped>
-                        | <"err" | e> -> <"err" | "view_error: " ++ e>))
-              | _ -> <"err" | "corrupt_live_def:" ++ dname ++ "_view">)
+        (match ew_load_live_def user (dname ++ "_view") with
+         | <"some" | _nv, _sv, fn_view> ->
+             let st_root = "data/u/" ++ user ++ "/app/" ++ dname in
+             let cur_st =
+               match prim("store.get_root", st_root) with
+               | <true, sh> -> (match prim("store.get", sh) with | <true, v> -> v | _ -> <>)
+               | _ ->
+                   (match ew_load_live_def user (dname ++ "_init") with
+                    | <"some" | _ni, _si, iv> -> iv
+                    | _ -> <>)
+             in
+             let next_res =
+               if meth == "POST" then
+                 (match ew_load_live_def user (dname ++ "_update") with
+                  | <"some" | _nu, _su, fn_upd> ->
+                      let msg_rec = { act = act; val = val_in; body = body; query = query; user = user } in
+                      (match ew_step_sandbox user fn_upd cur_st with
+                       | <"ok" | fn2> ->
+                           (match ew_step_sandbox user fn2 msg_rec with
+                            | <"ok" | st2> ->
+                                let _ = ew_store_save st_root st2 in
+                                <"ok" | st2>
+                            | <"err" | e2> -> <"err" | "update_error: " ++ e2>)
+                       | <"err" | e1> -> <"err" | "update_error: " ++ e1>)
+                  | _ -> <"ok" | cur_st>)
+               else <"ok" | cur_st>
+             in
+             (match next_res with
+              | <"err" | e> -> <"err" | e>
+              | <"ok" | st_now> ->
+                  (match ew_step_sandbox user fn_view st_now with
+                   | <"ok" | vout> ->
+                       let out = ew_render_val vout in
+                       let clipped = if bytes_len out > 600 then bytes_slice out 0 600 ++ "..." else out in
+                       <"ok" | "PASS TEA " ++ meth ++ " /live/" ++ user ++ "/" ++ dname ++ " -> " ++ clipped>
+                   | <"err" | e> -> <"err" | "view_error: " ++ e>))
          | _ -> <"err" | "live_def_not_found:" ++ dname>)
 
 def ew_indent n =
@@ -520,6 +639,7 @@ def ew_app_url_allowed user url =
 def ew_open_url_allowed user url =
   ew_app_url_allowed user url
   || url == "/notes" || url == "/drive" || url == "/pads" || url == "/repl"
+  || url == "/browser" || bytes_starts_with "/browser?" url
   || url == "/os" || url == "/packages" || url == "/profile"
 
 def ew_tool_app_install user tinp =
@@ -605,6 +725,14 @@ def ew_tool_live_delete user tinp =
   else
     let idx_root = "live/" ++ user ++ "/index" in
     let targets = [dname; dname ++ "_init"; dname ++ "_update"; dname ++ "_view"] in
+    let rec tomb_all xs =
+      match xs with
+      | [] -> <>
+      | t :: rest ->
+          let _ = ew_tombstone_live_def user t in
+          tomb_all rest
+    in
+    let _ = tomb_all targets in
     let rec drop_idx tries =
       if tries <= 0 then <"err" | "cas_conflict">
       else
@@ -622,8 +750,8 @@ def ew_tool_live_delete user tinp =
                  let nh = prim("store.put", next_xs) in
                  if prim("store.cas_root", idx_root, prev, nh) then
                    let _ = ew_tool_app_uninstall user (jobj [<"slug", jstr (ascii_lower dname)>]) in
-                   if removed_cnt == 0 then <"ok" | "no live defs matched '" ++ dname ++ "' (also checked menu)">
-                   else <"ok" | "deleted " ++ int_to_bytes removed_cnt ++ " live def(s) for '" ++ dname ++ "' and removed from menu">
+                   if removed_cnt == 0 then <"ok" | "deleted live route(s) for '" ++ dname ++ "' (not in index; tombstoned & checked menu)">
+                   else <"ok" | "deleted " ++ int_to_bytes removed_cnt ++ " live def(s) for '" ++ dname ++ "' (tombstoned & removed from menu)">
                  else drop_idx (tries - 1)
              | _ -> <"ok" | "no live index for " ++ user>)
         | _ -> <"ok" | "no live index for " ++ user>
@@ -660,6 +788,91 @@ def ew_tool_open_pane user tinp =
   let name = bytes_trim (ew_str_or "name" tinp (if slug != "" then slug else url)) in
   if not (ew_open_url_allowed user url) then <"err" | "invalid_pane_url">
   else <"ok" | "opened Filmstrip pane '" ++ name ++ "' (" ++ url ++ ")">
+
+def ew_tool_docs_read tinp =
+  let topic = ascii_lower (bytes_trim (ew_str_or "topic" tinp "index")) in
+  let eff = if topic == "" then "index" else topic in
+  match pp_docs_get eff with
+  | <"some" | _slug, title, body> -> <"ok" | "# " ++ title ++ "\n\n" ++ body>
+  | _ ->
+      let avail = bytes_join ", " (list_map (fn dm -> match dm with | <"doc_meta" | s, _, _> -> s | _ -> "") pp_docs_topics) in
+      <"err" | "doc_not_found:" ++ eff ++ " (available topics: " ++ avail ++ ")">
+
+def ew_tool_image_browse user tinp =
+  let dname = bytes_trim (ew_str_or "def" tinp "") in
+  let pkg = bytes_trim (ew_str_or "package" tinp "") in
+  let q = bytes_trim (ew_str_or "query" tinp "") in
+  if dname != "" then
+    if bytes_starts_with "pp_os_vault_" dname then <"err" | "capability_denied:vault_export">
+    else
+      let live_hit =
+        match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname) with
+        | <true, lh> ->
+            (match prim("store.get", lh) with
+             | <true, <"live_def" | dn, src, _>> -> <"some" | dn, src, lh>
+             | _ -> <"none" |>)
+        | _ ->
+            (match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname ++ "_view") with
+             | <true, vh> ->
+                 (match prim("store.get", vh) with
+                  | <true, <"live_def" | dn, src, _>> -> <"some" | dn, src, vh>
+                  | _ -> <"none" |>)
+             | _ -> <"none" |>)
+      in
+      (match live_hit with
+       | <"some" | dn, src, lh> ->
+           <"ok" | "live/" ++ user ++ "/" ++ dn ++ " (hash=" ++ bytes_slice lh 0 12 ++ ")\n\n" ++ src>
+       | _ ->
+           (match pp_docs_lookup dname with
+            | <"some" | p, nm, sg, sr> ->
+                let h_sfx =
+                  match prim("image.resolve", nm) with
+                  | <true, fv> -> " (vm_hash=" ++ bytes_slice (prim("tree.hash", fv)) 0 12 ++ ")"
+                  | _ -> ""
+                in
+                <"ok" | p ++ " :: " ++ nm ++ h_sfx ++ "\n" ++ sg ++ "\n\n" ++ sr>
+            | _ ->
+                (match prim("image.resolve", dname) with
+                 | <true, fv> ->
+                     <"ok" | "image :: " ++ dname ++ " (vm_hash=" ++ bytes_slice (prim("tree.hash", fv)) 0 12 ++ ") — exported in live VM image (no source snippet indexed)">
+                 | _ -> <"err" | "def_not_found:" ++ dname>)))
+  else if pkg != "" then
+    let lp = ascii_lower pkg in
+    if lp == "docs" then
+      let lines = list_map (fn dm -> match dm with | <"doc_meta" | s, t, sm> -> s ++ " :: " ++ t ++ " — " ++ sm | _ -> "") pp_docs_topics in
+      <"ok" | "Doc topics (use docs_read):\n" ++ bytes_join "\n" lines>
+    else if lp == "live" then
+      ew_tool_live_list user
+    else
+      let pdefs = pp_docs_pkg_defs pkg in
+      if pdefs == [] then
+        let avail = bytes_join ", " (list_map (fn pm -> match pm with | <"pkg_meta" | p, _, _> -> p | _ -> "") pp_docs_packages) in
+        <"err" | "package_not_found:" ++ pkg ++ " (available: docs, live, " ++ avail ++ ")">
+      else
+        let lines = list_map (fn dd -> match dd with | <"def_doc" | _, nm, sg, _> -> nm ++ " :: " ++ sg | _ -> "") pdefs in
+        <"ok" | pkg ++ " (" ++ int_to_bytes (list_len pdefs) ++ " defs):\n" ++ bytes_join "\n" lines>
+  else if q != "" then
+    let hits = pp_docs_search q 30 in
+    let doc_lines = list_map (fn h ->
+      match h with
+      | <"hit" | "doc", _, slug, desc> -> "[doc] " ++ slug ++ " — " ++ desc
+      | <"hit" | "def", p, nm, sg> -> "[" ++ p ++ "] " ++ nm ++ " :: " ++ sg
+      | _ -> ""
+    ) hits in
+    let ql = ascii_lower q in
+    let live_idx = match prim("store.get_root", "live/" ++ user ++ "/index") with
+      | <true, ih> -> (match prim("store.get", ih) with | <true, xs> -> xs | _ -> [])
+      | _ -> []
+    in
+    let live_hits = list_filter (fn kv -> match kv with | <dn, _> -> bytes_contains (ascii_lower dn) ql | _ -> false) live_idx in
+    let live_lines = list_map (fn kv -> match kv with | <dn, _> -> "[live/" ++ user ++ "] " ++ dn | _ -> "") live_hits in
+    let all_lines = list_append live_lines doc_lines in
+    if all_lines == [] then <"ok" | "no matches for '" ++ q ++ "' (try docs_read(topic=\"index\") or image_browse() to list packages)">
+    else <"ok" | "matches for '" ++ q ++ "':\n" ++ bytes_join "\n" all_lines>
+  else
+    let doc_lines = list_map (fn dm -> match dm with | <"doc_meta" | s, t, _> -> "  docs_read(\"" ++ s ++ "\") — " ++ t | _ -> "") pp_docs_topics in
+    let pkg_lines = list_map (fn pm -> match pm with | <"pkg_meta" | p, sm, cnt> -> "  " ++ p ++ " (" ++ int_to_bytes cnt ++ " defs) — " ++ sm | _ -> "") pp_docs_packages in
+    <"ok" | "BUILT-IN DOCS:\n" ++ bytes_join "\n" doc_lines ++ "\n\nBOOTED PACKAGES (use image_browse(package=...) or image_browse(def=...)):\n" ++ bytes_join "\n" pkg_lines>
 
 export def pp_os_erde_tools =
   let empty_schema = jobj [<"type", jstr "object">; <"properties", jobj []>] in
@@ -770,7 +983,25 @@ export def pp_os_erde_tools =
     ]>;
     <"required", jarr [jstr "title"; jstr "notes"]>
   ] in
+  let docs_read_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"topic", jobj [<"type", jstr "string">; <"description", jstr "Doc topic slug: index, tuna, tea, primitives, cas, or tools">]>
+    ]>;
+    <"required", jarr []>
+  ] in
+  let image_browse_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"def", jobj [<"type", jstr "string">; <"description", jstr "Inspect exact Tuna source, signature, and hash of a function or user live app def">]>;
+      <"package", jobj [<"type", jstr "string">; <"description", jstr "List exported functions and signatures in a package (e.g. core/std, core/json, pkg/pp_bugs, docs, live)">]>;
+      <"query", jobj [<"type", jstr "string">; <"description", jstr "Search across docs, packages, function signatures, and your live apps">]>
+    ]>;
+    <"required", jarr []>
+  ] in
   [
+    <"tool_def" | "docs_read", "Read built-in Pricklypear & Tuna reference documentation on demand (topics: index, tuna, tea, primitives, cas, tools)", docs_read_schema>;
+    <"tool_def" | "image_browse", "Smalltalk System Browser: list packages, search functions/docs, or read the exact Tuna source code of any booted def or user live app", image_browse_schema>;
     <"tool_def" | "notes_list", "List all Roam note documents in /notes for the current user", empty_schema>;
     <"tool_def" | "notes_read", "Read the full outline tree of a Roam note document in /notes", notes_read_schema>;
     <"tool_def" | "notes_write", "Create a Roam note document or append an outline node (with optional body, todo/done state, tags) in /notes", notes_write_schema>;
@@ -790,6 +1021,7 @@ export def pp_os_erde_tools =
 
 export def pp_os_erde_tool_names =
   [
+    "docs_read"; "image_browse";
     "notes_list"; "notes_read"; "notes_write";
     "tuna_compile"; "live_test"; "live_list"; "live_delete";
     "app_install"; "app_uninstall"; "open_pane"; "file_feedback";
@@ -798,6 +1030,10 @@ export def pp_os_erde_tool_names =
 
 export def pp_os_erde_exec_tool user tname tinp =
   match tname with
+  | "docs_read" ->
+      ew_tool_docs_read tinp
+  | "image_browse" ->
+      ew_tool_image_browse user tinp
   | "notes_list" ->
       ew_tool_notes_list user
   | "notes_read" ->
@@ -1099,6 +1335,7 @@ export def pp_os_erde_worker_claim_json user =
                     <"ok", jbool true>;
                     <"status", jstr "claimed">;
                     <"thread_id", jstr tid>;
+                    <"msg_count", jint (list_len th.messages)>;
                     <"prompt", jstr prompt>;
                     <"history", jarr (list_map ew_msg_to_json hist)>;
                     <"llm_cfg", cfg_json>;
@@ -1120,6 +1357,106 @@ export def pp_os_erde_worker_trace_json json_arg =
       else
         let ok = erde_thread_append_trace ("erde/u/" ++ who) tid kind label detail in
         json_encode (jobj [<"ok", jbool ok>])
+
+def ew_pending_add_id ns tid =
+  let rname = ns ++ "/pending" in
+  let prev = prim("store.get_root", rname) in
+  let cur_xs = match prev with
+    | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+    | _ -> []
+  in
+  if list_mem tid cur_xs then true
+  else
+    let nh = prim("store.put", list_append cur_xs [tid]) in
+    prim("store.cas_root", rname, prev, nh)
+
+def ew_pending_drop_id ns tid =
+  let rname = ns ++ "/pending" in
+  let prev = prim("store.get_root", rname) in
+  match prev with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, xs> ->
+           if not (list_mem tid xs) then true
+           else
+             let nh = prim("store.put", list_filter (fn x -> x != tid) xs) in
+             prim("store.cas_root", rname, prev, nh)
+       | _ -> true)
+  | _ -> true
+
+def ew_user_session_ids who =
+  match prim("store.get_root", "erde/u/" ++ who ++ "/sessions") with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, <"erde_sessions" | active, items>> ->
+           let sids = list_map (fn it -> match it with | <"sess" | sid, _> -> sid | _ -> "") items in
+           let non_empty = list_filter (fn s -> s != "") sids in
+           dedup (who :: active :: non_empty)
+       | _ -> [who])
+  | _ -> [who]
+
+export def pp_os_erde_worker_recover_json json_arg =
+  match json_parse json_arg with
+  | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
+  | <"ok" | doc> ->
+      let who = bytes_trim (ew_str_or "user" doc "") in
+      let req_tid = bytes_trim (ew_str_or "thread_id" doc "") in
+      if who == "" then
+        json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+      else
+        let ns = "erde/u/" ++ who in
+        let tids = if req_tid != "" then [req_tid] else ew_user_session_ids who in
+        let rec scan xs recov =
+          match xs with
+          | [] -> list_rev recov
+          | tid :: rest ->
+              let th = erde_thread_load ns tid in
+              if th.status == "running" then
+                let last_is_user =
+                  match list_rev th.messages with
+                  | <"msg" | "user", _> :: _ -> true
+                  | _ -> false
+                in
+                if last_is_user then
+                  let _ = erde_thread_set_status ns tid "pending" "Resuming after worker restart..." in
+                  let _ = ew_pending_add_id ns tid in
+                  scan rest ((tid ++ ":requeued") :: recov)
+                else
+                  let _ = erde_thread_set_status ns tid "idle" "" in
+                  scan rest ((tid ++ ":idled") :: recov)
+              else scan rest recov
+        in
+        let recovered = scan tids [] in
+        json_encode (jobj [
+          <"ok", jbool true>;
+          <"user", jstr who>;
+          <"recovered", jarr (list_map jstr recovered)>
+        ])
+
+export def pp_os_erde_worker_ack_followups_json json_arg =
+  match json_parse json_arg with
+  | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
+  | <"ok" | doc> ->
+      let who = bytes_trim (ew_str_or "user" doc "") in
+      let tid = bytes_trim (ew_str_or "thread_id" doc who) in
+      if who == "" then
+        json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+      else
+        let ns = "erde/u/" ++ who in
+        let th = erde_thread_load ns tid in
+        let eff_status =
+          if th.status == "pending" then
+            let _ = ew_pending_drop_id ns tid in
+            let _ = erde_thread_set_status ns tid "running" "Continuing with follow-up..." in
+            "running"
+          else th.status
+        in
+        json_encode (jobj [
+          <"ok", jbool true>;
+          <"thread_id", jstr tid>;
+          <"status", jstr eff_status>;
+          <"messages", jarr (list_map ew_msg_to_json th.messages)>
+        ])
 
 export def pp_os_erde_worker_finish_json json_arg =
   match json_parse json_arg with
@@ -1194,17 +1531,19 @@ export def pp_os_erde_worker_tick user =
                      "err:" ++ tid)))
 
 spec pp_os_erde_tools
-  "Exposes 15 OS/Roam/App-builder/Filmstrip/Feedback tools, enforces user CAS read/write isolation, validates LLM config and app URLs, and bounds thread history."
+  "Exposes 17 OS/Browser/Docs/Roam/App-builder/Filmstrip/Feedback tools, enforces user CAS read/write isolation, validates LLM config and app URLs, and bounds thread history."
   status implemented
   caps []
   accept "tool list and tool names align and validate app/pane URLs safely" =
-    list_len pp_os_erde_tools == 15 && list_len pp_os_erde_tool_names == 15
+    list_len pp_os_erde_tools == 17 && list_len pp_os_erde_tool_names == 17
     && ew_app_url_allowed "alice" "/live/alice/counter"
     && ew_app_url_allowed "alice" "/notes/daily"
     && not (ew_app_url_allowed "alice" "/live/bob/counter")
     && not (ew_app_url_allowed "alice" "javascript:alert(1)")
     && not (ew_app_url_allowed "alice" "//evil.com/x")
     && ew_open_url_allowed "alice" "/notes"
+    && ew_open_url_allowed "alice" "/browser"
+    && ew_open_url_allowed "alice" "/browser?doc=tuna"
     && ew_slug_valid "my-counter_1"
     && not (ew_slug_valid "../bad")
   accept "enforces per-user CAS root read/write isolation and safe root names" =
@@ -1238,6 +1577,13 @@ spec pp_os_erde_tools
       == <"err" | "invalid_key_env">
     && ew_runtime_llm_cfg (<"llm_cfg" | "openai", "https://api.openai.com/v1", "m", "bad_env", 4096>)
       == <"err" | "invalid_key_env">
+  accept "formats lists and compiler error trees readably without control-byte garbling" =
+    ew_render_val [2; 4; 6] == "[2; 4; 6]"
+    && ew_render_val (<"err" | "parse", "unexpected token">) == "<\"err\" | \"parse\", \"unexpected token\">"
+    && ew_render_val "hello" == "hello"
+    && ew_render_val 42 == "42"
+    && ew_ends_with "_view" "counter_view"
+    && not (ew_ends_with "_view" "counter")
   accept "caps thread history to last 16 messages in ew_split_last_user" =
     let rec mk_msgs k acc =
       if k <= 0 then acc

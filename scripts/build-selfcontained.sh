@@ -78,6 +78,7 @@ copy_base pp_cas_sync.tpack      "$ROOT/bundles/pp_cas_sync.tpack"
 copy_base pp_bugs.tpack          "$ROOT/bundles/pp_bugs.tpack"
 copy_base pp_drive.tpack         "$ROOT/bundles/pp_drive.tpack"
 copy_base pp_htmx.tpack          "$ROOT/bundles/pp_htmx.tpack"
+copy_base pp_docs.tpack          "$ROOT/bundles/pp_docs.tpack"
 copy_base tcvm_pricklypear.tpack "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" "$VENDOR/tpacks/tcvm_pricklypear.tpack"
 copy_base pp_os_runtime.tpack    "$ROOT/bundles/pp_os_runtime.tpack"
 for ef in core_journal core_grants tcvm_erde_prompt tcvm_erde_turn tcvm_erde_park tcvm_erde_schedule tcvm_erde_thread tcvm_erde_runner; do

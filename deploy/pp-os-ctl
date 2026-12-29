@@ -68,6 +68,7 @@ boot_image() {
     "$BASE_DIR/tpacks/pp_bugs.tpack"
     "$BASE_DIR/tpacks/pp_drive.tpack"
     "$BASE_DIR/tpacks/pp_htmx.tpack"
+    "$BASE_DIR/tpacks/pp_docs.tpack"
     "$BASE_DIR/tpacks/tcvm_pricklypear.tpack"
     "$BASE_DIR/tpacks/pp_os_runtime.tpack"
     "$BASE_DIR/tpacks/core_journal.tpack"

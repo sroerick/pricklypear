@@ -122,6 +122,7 @@ if [[ ! -f "$STORE_DIR/.pp_local_initialized" ]]; then
       "$TPACKS_DIR/pp_bugs.tpack" \
       "$TPACKS_DIR/pp_drive.tpack" \
       "$TPACKS_DIR/pp_htmx.tpack" \
+      "$TPACKS_DIR/pp_docs.tpack" \
       "$TPACKS_DIR/tcvm_pricklypear.tpack" \
       "$TPACKS_DIR/pp_os_runtime.tpack" \
       "$TPACKS_DIR/core_journal.tpack" \

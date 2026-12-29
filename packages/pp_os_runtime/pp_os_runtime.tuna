@@ -71,6 +71,7 @@ import "pkg/tcvm_erde_thread" [
   erde_thread_list_pending,
   erde_thread_post_user,
   erde_thread_clear,
+  erde_thread_set_status,
   erde_thread_get_llm_cfg,
   erde_thread_set_llm_cfg,
   erde_thread_get_policy,
@@ -135,8 +136,16 @@ import "pkg/pp_htmx" [
   pp_hx_optimistic_js,
   pp_hx_optimistic_css
 ]
+import "pkg/pp_docs" [
+  pp_docs_topics,
+  pp_docs_get,
+  pp_docs_packages,
+  pp_docs_pkg_defs,
+  pp_docs_lookup,
+  pp_docs_search
+]
 
-def pp_os_version = "0.9.4"
+def pp_os_version = "0.10.0"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -828,6 +837,12 @@ def pp_os_live_list user =
   | <"some" | _h, entries> -> entries
   | _ -> []
 
+def pp_os_tombstone_live_def user name =
+  let r = pp_os_live_def_root user name in
+  match prim("store.get_root", r) with
+  | <true, _> -> pp_os_store_save r (<"deleted" |>)
+  | _ -> <"ok" | "">
+
 def pp_os_compile_program ident src =
   let trimmed = bytes_trim src in
   if bytes_len trimmed == 0 then <"err" | "empty_source">
@@ -836,21 +851,38 @@ def pp_os_compile_program ident src =
     match prim("tuna.compile", "program", trimmed) with
     | <false, err> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err>
     | <true, defs> ->
-        let rec save_defs xs saved =
+        let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") defs in
+        let rec save_defs xs saved drops =
           match xs with
-          | [] -> <"ok" | list_rev saved>
+          | [] -> <"ok" | list_rev saved, drops>
           | <dname, fn_val> :: rest ->
               let rec_obj = <"live_def" | dname, trimmed, fn_val> in
               (match pp_os_store_save (pp_os_live_def_root ident.name dname) rec_obj with
-               | <"ok" | dh> -> save_defs rest (<dname, dh> :: saved)
+               | <"ok" | dh> ->
+                   let drops2 =
+                     if pp_os_ends_with "_view" dname && bytes_len dname > 5 then
+                       let base = bytes_slice dname 0 (bytes_len dname - 5) in
+                       if not (list_mem base dnames) then
+                         let _ = pp_os_tombstone_live_def ident.name base in
+                         base :: drops
+                       else drops
+                     else if not (pp_os_ends_with "_init" dname) && not (pp_os_ends_with "_update" dname) && not (pp_os_ends_with "_view" dname) then
+                       if not (list_mem (dname ++ "_view") dnames) then
+                         let _ = pp_os_tombstone_live_def ident.name (dname ++ "_view") in
+                         (dname ++ "_view") :: drops
+                       else drops
+                     else drops
+                   in
+                   save_defs rest (<dname, dh> :: saved) drops2
                | <"err" | tag> -> <"err" | tag>)
-          | _ :: rest -> save_defs rest saved
+          | _ :: rest -> save_defs rest saved drops
         in
-        (match save_defs defs [] with
+        (match save_defs defs [] [] with
          | <"err" | tag> -> <"err" | tag>
-         | <"ok" | saved> ->
+         | <"ok" | saved, drops> ->
              let merge_idx = fn idx ->
-               list_fold (fn acc kv -> match kv with | <dn, dh> -> kv_set dn dh acc | _ -> acc) idx saved
+               let idx1 = list_fold (fn acc d -> kv_del d acc) idx drops in
+               list_fold (fn acc kv -> match kv with | <dn, dh> -> kv_set dn dh acc | _ -> acc) idx1 saved
              in
              (match pp_os_store_update (pp_os_live_index_root ident.name) [] merge_idx with
               | <"ok" | idx_h, _> -> <"ok" | idx_h, saved>
@@ -1108,6 +1140,7 @@ def pp_os_header ident active_path =
   ++ pp_os_nav_link active_path "/drive" "Drive"
   ++ pp_os_nav_link active_path "/pads" "Pads"
   ++ pp_os_nav_link active_path "/erde" "Erde"
+  ++ pp_os_nav_link active_path "/browser" "Browser"
   ++ pp_os_nav_link active_path "/repl" "REPL"
   ++ pp_os_nav_link active_path "/packages" "Packages"
   ++ pp_os_nav_link active_path "/profile" "Keys"
@@ -1684,6 +1717,307 @@ def pp_os_agent_manifest _ =
       <"sync_prefix", jstr "/api/sync/">
     ]>
   ])
+
+def pp_os_live_def_source user name =
+  match pp_os_store_load (pp_os_live_def_root user name) with
+  | <"some" | h, <"live_def" | dn, src, _f>> -> <"some" | dn, src, h>
+  | _ -> <"none" |>
+
+def pp_os_browser_resolve_hash name =
+  if bytes_starts_with "pp_os_vault_" name then ""
+  else
+    match prim("image.resolve", name) with
+    | <true, fn_val> -> pp_os_short12 (prim("tree.hash", fn_val))
+    | _ -> ""
+
+def pp_os_render_browser_pane req ident =
+  let q_raw = bytes_trim (percent_decode (pp_os_query_get req.query "q")) in
+  let doc_q = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "doc"))) in
+  let pkg_q = bytes_trim (percent_decode (pp_os_query_get req.query "pkg")) in
+  let def_q = bytes_trim (percent_decode (pp_os_query_get req.query "def")) in
+  let live_q = bytes_trim (percent_decode (pp_os_query_get req.query "live")) in
+  let live_entries = if ident.id == "" then [] else pp_os_live_list ident.name in
+  let docs_list = pp_docs_topics in
+  let pkgs_list = pp_docs_packages in
+  -- Determine active pane-1 category ("docs", "live", or package name)
+  let active_cat =
+    if q_raw != "" then "__search__"
+    else if doc_q != "" then "docs"
+    else if live_q != "" then "live"
+    else if pkg_q != "" then pkg_q
+    else if def_q != "" then
+      (match pp_docs_lookup def_q with
+       | <"some" | p, _, _, _> -> p
+       | _ -> "core/std")
+    else "docs"
+  in
+  let active_doc =
+    if active_cat == "docs" && doc_q == "" then "index" else doc_q
+  in
+  let mk_cat_link href label cnt is_act =
+    let cls = if is_act then "br-item is-active" else "br-item" in
+    "<a class=\"" ++ cls ++ "\" href=\"" ++ href ++ "\" hx-get=\"" ++ href ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
+    ++ "<span>" ++ label ++ "</span><span class=\"br-cnt\">" ++ int_to_bytes cnt ++ "</span></a>"
+  in
+  let pkg_links =
+    bytes_join "" (list_map (fn pm ->
+      match pm with
+      | <"pkg_meta" | pname, _summ, cnt> ->
+          mk_cat_link ("/browser?pkg=" ++ pp_os_html_esc pname) (pp_os_html_esc pname) cnt (ascii_lower active_cat == ascii_lower pname)
+      | _ -> ""
+    ) pkgs_list)
+  in
+  let pane1_html =
+    "<div class=\"br-col\"><div class=\"br-col-h\">Packages &amp; Guides</div><div class=\"br-list\">"
+    ++ mk_cat_link "/browser?doc=index" "📖 Docs &amp; Guides" (list_len docs_list) (active_cat == "docs")
+    ++ mk_cat_link "/browser?pkg=__live__" "⚡ My Live Apps" (list_len live_entries) (active_cat == "live" || active_cat == "__live__")
+    ++ "<div class=\"br-sep\">Booted Packages</div>"
+    ++ pkg_links
+    ++ "</div></div>"
+  in
+  -- Pane 2: symbols / topics / search hits
+  let pane2_inner =
+    if active_cat == "__search__" then
+      let ql = ascii_lower q_raw in
+      let live_hits = list_filter (fn kv -> match kv with | <dn, _> -> bytes_contains (ascii_lower dn) ql | _ -> false) live_entries in
+      let live_hit_html = bytes_join "" (list_map (fn kv ->
+        match kv with
+        | <dn, _> ->
+            "<a class=\"br-item\" href=\"/browser?live=" ++ pp_os_html_esc dn ++ "\" hx-get=\"/browser?live=" ++ pp_os_html_esc dn ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
+            ++ "<span>⚡ " ++ pp_os_html_esc dn ++ "</span><span class=\"br-sub\">/live/" ++ pp_os_html_esc ident.name ++ "/" ++ pp_os_html_esc dn ++ "</span></a>"
+        | _ -> ""
+      ) live_hits) in
+      let hits = pp_docs_search q_raw 40 in
+      let doc_hit_html = bytes_join "" (list_map (fn h ->
+        match h with
+        | <"hit" | "doc", _, slug, desc> ->
+            "<a class=\"br-item\" href=\"/browser?doc=" ++ pp_os_html_esc slug ++ "\" hx-get=\"/browser?doc=" ++ pp_os_html_esc slug ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
+            ++ "<span>📖 " ++ pp_os_html_esc slug ++ "</span><span class=\"br-sub\">" ++ pp_os_html_esc desc ++ "</span></a>"
+        | <"hit" | "def", p, nm, sg> ->
+            "<a class=\"br-item\" href=\"/browser?pkg=" ++ pp_os_html_esc p ++ "&amp;def=" ++ pp_os_html_esc nm ++ "\" hx-get=\"/browser?pkg=" ++ pp_os_html_esc p ++ "&amp;def=" ++ pp_os_html_esc nm ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
+            ++ "<span>" ++ pp_os_html_esc nm ++ "</span><span class=\"br-sub\">" ++ pp_os_html_esc p ++ " · " ++ pp_os_html_esc sg ++ "</span></a>"
+        | _ -> ""
+      ) hits) in
+      if live_hit_html == "" && doc_hit_html == "" then "<div class=\"br-empty\">No matches for \"" ++ pp_os_html_esc q_raw ++ "\".</div>"
+      else live_hit_html ++ doc_hit_html
+    else if active_cat == "docs" then
+      bytes_join "" (list_map (fn dm ->
+        match dm with
+        | <"doc_meta" | slug, title, _summ> ->
+            let cls = if slug == active_doc then "br-item is-active" else "br-item" in
+            "<a class=\"" ++ cls ++ "\" href=\"/browser?doc=" ++ pp_os_html_esc slug ++ "\" hx-get=\"/browser?doc=" ++ pp_os_html_esc slug ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
+            ++ "<span>" ++ pp_os_html_esc title ++ "</span><span class=\"br-sub\">docs_read(\"" ++ pp_os_html_esc slug ++ "\")</span></a>"
+        | _ -> ""
+      ) docs_list)
+    else if active_cat == "live" || active_cat == "__live__" then
+      if live_entries == [] then "<div class=\"br-empty\">No compiled live apps yet. Ask Erde to build one or compile in /repl.</div>"
+      else
+        bytes_join "" (list_map (fn kv ->
+          match kv with
+          | <dn, dh> ->
+              let cls = if dn == live_q then "br-item is-active" else "br-item" in
+              "<a class=\"" ++ cls ++ "\" href=\"/browser?live=" ++ pp_os_html_esc dn ++ "\" hx-get=\"/browser?live=" ++ pp_os_html_esc dn ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
+              ++ "<span>" ++ pp_os_html_esc dn ++ "</span><span class=\"br-sub\">" ++ pp_os_short12 dh ++ "</span></a>"
+          | _ -> ""
+        ) live_entries)
+    else
+      let pdefs = pp_docs_pkg_defs active_cat in
+      if pdefs == [] then "<div class=\"br-empty\">No indexed defs in " ++ pp_os_html_esc active_cat ++ ".</div>"
+      else
+        bytes_join "" (list_map (fn dd ->
+          match dd with
+          | <"def_doc" | p, nm, sg, _sr> ->
+              let cls = if nm == def_q then "br-item is-active" else "br-item" in
+              "<a class=\"" ++ cls ++ "\" href=\"/browser?pkg=" ++ pp_os_html_esc p ++ "&amp;def=" ++ pp_os_html_esc nm ++ "\" hx-get=\"/browser?pkg=" ++ pp_os_html_esc p ++ "&amp;def=" ++ pp_os_html_esc nm ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
+              ++ "<span>" ++ pp_os_html_esc nm ++ "</span><span class=\"br-sub\">" ++ pp_os_html_esc sg ++ "</span></a>"
+          | _ -> ""
+        ) pdefs)
+  in
+  let pane2_title =
+    if active_cat == "__search__" then "Search: " ++ pp_os_html_esc q_raw
+    else if active_cat == "docs" then "Reference Guides"
+    else if active_cat == "live" || active_cat == "__live__" then "My Live Defs"
+    else pp_os_html_esc active_cat
+  in
+  let pane2_html =
+    "<div class=\"br-col\"><div class=\"br-col-h\">" ++ pane2_title ++ "</div><div class=\"br-list\">"
+    ++ pane2_inner ++ "</div></div>"
+  in
+  -- Pane 3: Inspector / Source / Docs
+  let pane3_inner =
+    if live_q != "" && ident.id != "" then
+      (match pp_os_live_def_source ident.name live_q with
+       | <"some" | dn, src, h> ->
+           let app_slug =
+             if pp_os_ends_with "_view" dn && bytes_len dn > 5 then bytes_slice dn 0 (bytes_len dn - 5)
+             else if pp_os_ends_with "_update" dn && bytes_len dn > 7 then bytes_slice dn 0 (bytes_len dn - 7)
+             else if pp_os_ends_with "_init" dn && bytes_len dn > 5 then bytes_slice dn 0 (bytes_len dn - 5)
+             else dn
+           in
+           let live_url = "/live/" ++ ident.name ++ "/" ++ app_slug in
+           "<div class=\"br-meta\"><span class=\"badge\">live/" ++ pp_os_html_esc ident.name ++ "</span> "
+           ++ "<span class=\"badge\">hash: " ++ pp_os_short12 h ++ "</span> "
+           ++ "<a class=\"badge\" href=\"" ++ pp_os_html_esc live_url ++ "\">Open " ++ pp_os_html_esc live_url ++ " ↗</a></div>"
+           ++ "<h2>" ++ pp_os_html_esc dn ++ "</h2>"
+           ++ "<pre class=\"br-src\"><code>" ++ pp_os_html_esc src ++ "</code></pre>"
+       | _ -> "<div class=\"br-empty\">Live def \"" ++ pp_os_html_esc live_q ++ "\" not found or deleted.</div>")
+    else if def_q != "" then
+      (match pp_docs_lookup def_q with
+       | <"some" | p, nm, sg, sr> ->
+           let live_h = pp_os_browser_resolve_hash nm in
+           let h_badge = if live_h == "" then "" else "<span class=\"badge\">vm hash: " ++ live_h ++ "</span> " in
+           "<div class=\"br-meta\"><span class=\"badge\">" ++ pp_os_html_esc p ++ "</span> "
+           ++ h_badge
+           ++ "<a class=\"badge\" href=\"/repl\">Try in REPL →</a></div>"
+           ++ "<h2>" ++ pp_os_html_esc nm ++ "</h2>"
+           ++ "<div class=\"br-sig\"><code>" ++ pp_os_html_esc sg ++ "</code></div>"
+           ++ "<pre class=\"br-src\"><code>" ++ pp_os_html_esc sr ++ "</code></pre>"
+       | _ ->
+           let live_h = pp_os_browser_resolve_hash def_q in
+           if live_h != "" then
+             "<div class=\"br-meta\"><span class=\"badge\">runtime image</span> <span class=\"badge\">vm hash: " ++ live_h ++ "</span></div>"
+             ++ "<h2>" ++ pp_os_html_esc def_q ++ "</h2>"
+             ++ "<p class=\"muted\">Exported in the live VM image (no source snippet indexed in pp_docs).</p>"
+           else "<div class=\"br-empty\">Definition \"" ++ pp_os_html_esc def_q ++ "\" not found.</div>")
+    else if active_cat == "docs" then
+      (match pp_docs_get active_doc with
+       | <"some" | slug, title, body> ->
+           "<div class=\"br-meta\"><span class=\"badge\">doc:" ++ pp_os_html_esc slug ++ "</span> "
+           ++ "<span class=\"badge\">agent tool: docs_read(\"" ++ pp_os_html_esc slug ++ "\")</span></div>"
+           ++ "<h2>" ++ pp_os_html_esc title ++ "</h2>"
+           ++ "<pre class=\"br-doc\">" ++ pp_os_html_esc body ++ "</pre>"
+       | _ -> "<div class=\"br-empty\">Select a guide from the middle column.</div>")
+    else if active_cat == "live" || active_cat == "__live__" then
+      "<div class=\"br-empty\">Select a compiled live app from the middle column to inspect its Tuna source, hash, and route.</div>"
+    else
+      let pkg_summ =
+        let rec find_s xs =
+          match xs with
+          | [] -> ""
+          | <"pkg_meta" | p, sm, _> :: rest -> if ascii_lower p == ascii_lower active_cat then sm else find_s rest
+          | _ :: rest -> find_s rest
+        in
+        find_s pkgs_list
+      in
+      let pdefs = pp_docs_pkg_defs active_cat in
+      "<div class=\"br-meta\"><span class=\"badge\">" ++ pp_os_html_esc active_cat ++ "</span> "
+      ++ "<span class=\"badge\">" ++ int_to_bytes (list_len pdefs) ++ " exported defs</span></div>"
+      ++ "<h2>" ++ pp_os_html_esc active_cat ++ "</h2>"
+      ++ "<p class=\"muted\">" ++ pp_os_html_esc pkg_summ ++ "</p>"
+      ++ "<p class=\"muted\">Select any function in the middle column to inspect its exact Tuna source code and live Merkle hash.</p>"
+  in
+  let pane3_html =
+    "<div class=\"br-col br-detail\"><div class=\"br-col-h\">Inspector &amp; Source</div><div class=\"br-detail-in\">"
+    ++ pane3_inner ++ "</div></div>"
+  in
+  "<style>"
+  ++ "#pp-browser{display:flex;flex-direction:column;gap:.65rem;height:calc(100vh - 5.2rem);min-height:420px}"
+  ++ ".br-top{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;padding:.45rem .7rem}"
+  ++ ".br-top h1{margin:0;font-size:1rem;white-space:nowrap;margin-right:.35rem}"
+  ++ ".br-search{display:flex;gap:.35rem;flex:1 1 240px;margin:0;padding:0;background:none;border:none}"
+  ++ ".br-search input{margin:0;flex:1 1 auto;padding:.32rem .55rem;font-size:.84rem}"
+  ++ ".br-search button{padding:.32rem .72rem;font-size:.82rem}"
+  ++ ".br-grid{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:220px 265px 1fr;gap:.6rem}"
+  ++ ".br-col{display:flex;flex-direction:column;min-height:0;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;overflow:hidden}"
+  ++ ".br-col-h{flex:0 0 auto;padding:.42rem .65rem;font-size:.74rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--pp-muted);border-bottom:1px solid var(--pp-border);background:var(--pp-bg)}"
+  ++ ".br-list{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.3rem;display:flex;flex-direction:column;gap:.16rem}"
+  ++ ".br-sep{font-size:.68rem;text-transform:uppercase;letter-spacing:.04em;color:var(--pp-muted);padding:.45rem .45rem .2rem}"
+  ++ ".br-item{display:flex;flex-direction:column;gap:.08rem;padding:.34rem .5rem;border-radius:6px;color:var(--pp-text);font-size:.81rem;text-decoration:none;border:1px solid transparent}"
+  ++ ".br-item:hover{background:var(--pp-surface-2);text-decoration:none}"
+  ++ ".br-item.is-active{background:rgba(56,139,253,.16);border-color:rgba(56,139,253,.45);color:var(--pp-text-strong);font-weight:600}"
+  ++ ".br-item>span:first-child{display:flex;justify-content:space-between;align-items:center;gap:.35rem}"
+  ++ ".br-cnt{font-size:.7rem;color:var(--pp-muted);margin-left:auto}"
+  ++ ".br-sub{font-size:.71rem;color:var(--pp-muted);font-family:var(--pp-font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+  ++ ".br-detail-in{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.75rem .9rem}"
+  ++ ".br-meta{display:flex;flex-wrap:wrap;gap:.35rem;margin-bottom:.5rem}"
+  ++ ".br-sig{margin:.35rem 0 .65rem;padding:.38rem .55rem;background:var(--pp-bg);border:1px solid var(--pp-border);border-radius:6px;font-size:.82rem}"
+  ++ ".br-src,.br-doc{margin:.4rem 0 0;padding:.75rem;font-size:.81rem;line-height:1.5;white-space:pre-wrap;word-break:break-word}"
+  ++ ".br-empty{padding:1rem;color:var(--pp-muted);font-size:.85rem}"
+  ++ "@media (max-width:860px){#pp-browser{height:auto}.br-grid{grid-template-columns:1fr}.br-col{max-height:360px}}"
+  ++ "</style>"
+  ++ "<div id=\"pp-browser\">"
+  ++ "<div class=\"br-top\">"
+  ++ "<h1>System Browser</h1>"
+  ++ "<form class=\"br-search\" method=\"get\" action=\"/browser\" hx-get=\"/browser\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
+  ++ "<input name=\"q\" value=\"" ++ pp_os_html_esc q_raw ++ "\" placeholder=\"Search functions, packages, docs, live apps…\" autocomplete=\"off\">"
+  ++ "<button type=\"submit\">Search</button>"
+  ++ "</form>"
+  ++ "<a class=\"pp-btn-ghost\" href=\"/api/browser\" target=\"_blank\">JSON API</a>"
+  ++ "</div>"
+  ++ "<div class=\"br-grid\">" ++ pane1_html ++ pane2_html ++ pane3_html ++ "</div>"
+  ++ "</div>"
+
+def pp_os_handle_browser req ident =
+  if req.htmx.is_hx then
+    tcvm_pricklypear_resp_html 200 (pp_os_render_browser_pane req ident)
+  else
+    tcvm_pricklypear_resp_html 200 (pp_os_page_at "/browser" "System Browser" ident (pp_os_render_browser_pane req ident))
+
+def pp_os_handle_api_browser req ident =
+  let q_raw = bytes_trim (percent_decode (pp_os_query_get req.query "q")) in
+  let doc_q = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "doc"))) in
+  let pkg_q = bytes_trim (percent_decode (pp_os_query_get req.query "pkg")) in
+  let def_q = bytes_trim (percent_decode (pp_os_query_get req.query "def")) in
+  if doc_q != "" then
+    (match pp_docs_get doc_q with
+     | <"some" | slug, title, body> ->
+         tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+           <"ok", jbool true>; <"kind", jstr "doc">;
+           <"slug", jstr slug>; <"title", jstr title>; <"body", jstr body>
+         ]))
+     | _ -> tcvm_pricklypear_resp_json 404 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "doc_not_found">])))
+  else if def_q != "" then
+    let user_live = if ident.id == "" then <"none" |> else pp_os_live_def_source ident.name def_q in
+    (match user_live with
+     | <"some" | dn, src, h> ->
+         tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+           <"ok", jbool true>; <"kind", jstr "live">;
+           <"package", jstr ("live/" ++ ident.name)>; <"name", jstr dn>;
+           <"hash", jstr h>; <"source", jstr src>
+         ]))
+     | _ ->
+         (match pp_docs_lookup def_q with
+          | <"some" | p, nm, sg, sr> ->
+              tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                <"ok", jbool true>; <"kind", jstr "def">;
+                <"package", jstr p>; <"name", jstr nm>;
+                <"signature", jstr sg>; <"hash", jstr (pp_os_browser_resolve_hash nm)>;
+                <"source", jstr sr>
+              ]))
+          | _ ->
+              let lh = pp_os_browser_resolve_hash def_q in
+              if lh != "" then
+                tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                  <"ok", jbool true>; <"kind", jstr "def">;
+                  <"package", jstr "image">; <"name", jstr def_q>;
+                  <"hash", jstr lh>; <"source", jstr "">
+                ]))
+              else tcvm_pricklypear_resp_json 404 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "def_not_found">]))))
+  else if pkg_q != "" then
+    let pdefs = pp_docs_pkg_defs pkg_q in
+    let mk_d = fn dd -> match dd with | <"def_doc" | p, nm, sg, _> -> jobj [<"package", jstr p>; <"name", jstr nm>; <"signature", jstr sg>] | _ -> jobj [] in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+      <"ok", jbool true>; <"kind", jstr "package">;
+      <"package", jstr pkg_q>; <"defs", jarr (list_map mk_d pdefs)>
+    ]))
+  else if q_raw != "" then
+    let hits = pp_docs_search q_raw 40 in
+    let mk_h = fn h -> match h with | <"hit" | k, p, nm, info> -> jobj [<"kind", jstr k>; <"package", jstr p>; <"name", jstr nm>; <"info", jstr info>] | _ -> jobj [] in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+      <"ok", jbool true>; <"kind", jstr "search">;
+      <"query", jstr q_raw>; <"results", jarr (list_map mk_h hits)>
+    ]))
+  else
+    let mk_doc = fn dm -> match dm with | <"doc_meta" | slug, title, summ> -> jobj [<"slug", jstr slug>; <"title", jstr title>; <"summary", jstr summ>] | _ -> jobj [] in
+    let mk_pkg = fn pm -> match pm with | <"pkg_meta" | p, summ, cnt> -> jobj [<"package", jstr p>; <"summary", jstr summ>; <"count", jint cnt>] | _ -> jobj [] in
+    let live_entries = if ident.id == "" then [] else pp_os_live_list ident.name in
+    let mk_live = fn kv -> match kv with | <dn, dh> -> jobj [<"name", jstr dn>; <"hash", jstr dh>] | _ -> jobj [] in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+      <"ok", jbool true>; <"kind", jstr "index">;
+      <"docs", jarr (list_map mk_doc pp_docs_topics)>;
+      <"packages", jarr (list_map mk_pkg pp_docs_packages)>;
+      <"live_apps", jarr (list_map mk_live live_entries)>
+    ]))
 
 def pp_os_handle_api_packages _ =
   let defs = prim("image.defs", <>) in
@@ -2405,6 +2739,12 @@ def pp_os_render_erde_pane ident notice_html =
       | _ -> ""
     ) sess_items)
   in
+  let stop_btn_html =
+    if is_busy then
+      "<form method=\"post\" action=\"/erde/stop\" hx-post=\"/erde/stop\" hx-target=\"#erde-pane\" class=\"pp-inline-form\">"
+      ++ "<button type=\"submit\" class=\"erde-ibtn erde-stop-btn\" title=\"Stop current run\">⏹ Stop</button></form>"
+    else ""
+  in
   let del_sess_html =
     if list_len sess_items > 1 then
       "<form method=\"post\" action=\"/erde/delete\" hx-post=\"/erde/delete\" hx-target=\"#erde-pane\" class=\"pp-inline-form\">"
@@ -2426,6 +2766,8 @@ def pp_os_render_erde_pane ident notice_html =
   ++ ".erde-head-acts{display:flex;align-items:center;gap:.3rem;flex:0 0 auto}"
   ++ ".erde-ibtn{background:transparent;color:var(--pp-muted);border:1px solid transparent;border-radius:6px;padding:.2rem .48rem;font-size:.75rem;cursor:pointer;font-family:inherit}"
   ++ ".erde-ibtn:hover,.erde-ibtn.is-open{background:var(--pp-bg);color:var(--pp-text);border-color:var(--pp-border)}"
+  ++ ".erde-stop-btn{color:var(--pp-err)!important;border-color:rgba(248,81,73,.4)!important}"
+  ++ ".erde-stop-btn:hover{background:rgba(248,81,73,.14)!important}"
   ++ "#erde-settings-drawer{flex:0 0 auto;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);padding:.7rem .85rem;max-height:52vh;overflow-y:auto}"
   ++ "#erde-settings-drawer[hidden]{display:none}"
   ++ ".erde-set-in{max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:.6rem}"
@@ -2490,6 +2832,7 @@ def pp_os_render_erde_pane ident notice_html =
   ++ "<button type=\"submit\" class=\"erde-ibtn\" title=\"Start a new chat session\">+ New</button></form>"
   ++ "</div>"
   ++ "<div class=\"erde-head-acts\">"
+  ++ "<span id=\"erde-stop-slot\">" ++ stop_btn_html ++ "</span>"
   ++ "<button type=\"button\" id=\"erde-settings-btn\" class=\"erde-ibtn\" title=\"Model &amp; Tool Settings\">⚙</button>"
   ++ del_sess_html
   ++ "<form method=\"post\" action=\"/erde/clear\" hx-post=\"/erde/clear\" hx-target=\"#erde-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#erde-msgs\" class=\"pp-inline-form\">"
@@ -2606,6 +2949,7 @@ def pp_os_handle_erde_stream req ident =
         [
           p_live;
           pp_os_mp_part bnd "#erde-status-badge" "textContent" "text/plain; charset=utf-8" "" badge;
+          pp_os_mp_part bnd "#erde-stop-slot" "innerHTML" "text/html; charset=utf-8" "" "";
           pp_os_mp_part bnd "#erde-banner-slot" "innerHTML" "text/html; charset=utf-8" "" banner;
           pp_os_mp_part bnd "#erde-stream-conn" "delete" "text/html; charset=utf-8" "erde:done" ""
         ]
@@ -2654,6 +2998,17 @@ def pp_os_handle_erde_clear req ident is_json =
     let tid = pp_os_erde_active_tid ident.name in
     let _ = erde_thread_clear (pp_os_erde_ns ident) tid in
     let _ = pp_os_store_save (pp_os_erde_meta_root ident.name tid) [] in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/erde"
+
+def pp_os_handle_erde_stop req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
+  else
+    let ns = pp_os_erde_ns ident in
+    let tid = pp_os_erde_active_tid ident.name in
+    let _ = erde_thread_set_status ns tid "idle" "Stopped by user" in
+    let _ = pp_os_store_update (ns ++ "/pending") [] (fn xs -> list_filter (fn x -> x != tid) xs) in
     if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
     else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
     else tcvm_pricklypear_resp_redirect "/erde"
@@ -3370,6 +3725,7 @@ def pp_os_default_main_apps =
     { slug = "drive"; name = "Drive"; subtitle = "CAS Files & Sync"; url = "/drive"; desktop = "Workspace"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "erde"; name = "Erde"; subtitle = "Self-Editing Workspace Agent"; url = "/erde"; desktop = "Workspace"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "pads"; name = "Pads"; subtitle = "Structured Scratchpads"; url = "/pads"; desktop = "Workspace"; order = 30; kind = "builtin"; checklist = []; source_branch = "system/main" };
+    { slug = "browser"; name = "Browser"; subtitle = "Smalltalk Image & Docs Browser"; url = "/browser"; desktop = "Workspace"; order = 35; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "repl"; name = "Live REPL"; subtitle = "In-VM Tuna Compiler"; url = "/repl"; desktop = "Workspace"; order = 40; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "os"; name = "OS Console"; subtitle = "Live VM & Loaded Packages"; url = "/os"; desktop = "System"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "packages"; name = "Packages"; subtitle = "Dynamic Image & Plugins"; url = "/packages"; desktop = "System"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" };
@@ -3385,7 +3741,20 @@ def pp_os_ensure_system_main_seeded _ =
         | <"some" | _> -> true
         | _ -> list_fold (fn acc kv -> acc || (match kv with | <k, _> -> bytes_starts_with "app:" k | _ -> false)) false m.defs
       in
-      if has_seed then <"ok" | "already_seeded">
+      if has_seed then
+        let _ =
+          match kv_get "meta:seeded_browser_v1" m.defs with
+          | <"some" | _> -> <>
+          | _ ->
+              let bref = <"ref" | "system", "main"> in
+              let b_app = { slug = "browser"; name = "Browser"; subtitle = "Smalltalk Image & Docs Browser"; url = "/browser"; desktop = "Workspace"; order = 35; kind = "builtin"; checklist = []; source_branch = "system/main" } in
+              let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                { kind = "def"; key = "app:browser"; value = pp_os_app_def_encode b_app } in
+              let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                { kind = "def"; key = "meta:seeded_browser_v1"; value = "1" } in
+              <>
+        in
+        <"ok" | "already_seeded">
       else
         let bref = <"ref" | "system", "main"> in
         let rec put_all xs =
@@ -7715,6 +8084,10 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       tcvm_pricklypear_resp_html 200 (pp_os_render_dashboard ident "")
   | path == "/packages" && (meth == "GET" || meth == "HEAD") ->
       tcvm_pricklypear_resp_html 200 (pp_os_render_packages_page ident "")
+  | path == "/browser" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_browser req ident
+  | path == "/api/browser" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_browser req ident
   | path == "/api/packages" && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_api_packages <>
   | path == "/packages/run" && meth == "POST" ->
@@ -7811,6 +8184,8 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_erde_post req ident false
   | path == "/erde/clear" && meth == "POST" ->
       pp_os_handle_erde_clear req ident false
+  | path == "/erde/stop" && meth == "POST" ->
+      pp_os_handle_erde_stop req ident false
   | path == "/erde/config" && meth == "POST" ->
       pp_os_handle_erde_config req ident false
   | path == "/api/erde/thread" && (meth == "GET" || meth == "HEAD") ->
@@ -7829,6 +8204,8 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_erde_post req ident true
   | path == "/api/erde/clear" && meth == "POST" ->
       pp_os_handle_erde_clear req ident true
+  | path == "/api/erde/stop" && meth == "POST" ->
+      pp_os_handle_erde_stop req ident true
   | path == "/api/erde/config" && meth == "POST" ->
       pp_os_handle_erde_config req ident true
   | path == "/rpc" && meth == "POST" ->

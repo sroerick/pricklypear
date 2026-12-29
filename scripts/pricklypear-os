@@ -102,6 +102,15 @@ cmd_build() {
     > "$ROOT/bundles/pp_htmx.manifest"
   "$TCVM" verify "$ROOT/bundles/pp_htmx.tpack"
 
+  python3 "$ROOT/scripts/gen_pp_docs.py"
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    pkg/pp_docs 0.1.0 \
+    "$ROOT/packages/pp_docs/pp_docs.tuna" \
+    "$ROOT/bundles/pp_docs.tpack" \
+    > "$ROOT/bundles/pp_docs.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_docs.tpack"
+
   env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
     --dep "$LIBS/core_std.tpack" \
     --dep "$LIBS/core_bytes.tpack" \
@@ -115,7 +124,8 @@ cmd_build() {
     --dep "$ROOT/bundles/pp_bugs.tpack" \
     --dep "$ROOT/bundles/pp_drive.tpack" \
     --dep "$ROOT/bundles/pp_htmx.tpack" \
-    pkg/pp_os_runtime 0.9.4 \
+    --dep "$ROOT/bundles/pp_docs.tpack" \
+    pkg/pp_os_runtime 0.10.0 \
     "$ROOT/packages/pp_os_runtime/pp_os_runtime.tuna" \
     "$ROOT/bundles/pp_os_runtime.tpack" \
     > "$ROOT/bundles/pp_os_runtime.manifest"
@@ -129,7 +139,8 @@ cmd_build() {
     --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_runner.tpack" \
     --dep "$ROOT/bundles/pp_bugs.tpack" \
-    pkg/pp_os_erde_worker 0.9.5 \
+    --dep "$ROOT/bundles/pp_docs.tpack" \
+    pkg/pp_os_erde_worker 0.10.0 \
     "$ROOT/packages/pp_os_erde_worker/pp_os_erde_worker.tuna" \
     "$ROOT/bundles/pp_os_erde_worker.tpack" \
     > "$ROOT/bundles/pp_os_erde_worker.manifest"
@@ -149,6 +160,7 @@ minimal_base_tpacks() {
     "$ROOT/bundles/pp_bugs.tpack"
     "$ROOT/bundles/pp_drive.tpack"
     "$ROOT/bundles/pp_htmx.tpack"
+    "$ROOT/bundles/pp_docs.tpack"
     "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack"
     "$ROOT/bundles/pp_os_runtime.tpack"
     "$ERDE_BUNDLES/core_journal.tpack"
