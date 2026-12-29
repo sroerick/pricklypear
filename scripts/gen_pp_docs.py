@@ -166,7 +166,7 @@ COMMON MISTAKES TO AVOID:
   2. Do NOT use `=` for equality or `<>` for inequality — use `==` and `!=` (`<>` is unit/Leaf!).
   3. Separate list and record elements with semicolons `;`, NOT commas `,`.
   4. Inside `<"tag" | a, b>` angle brackets, wrap expressions containing `>` (like `if n > 5 ...`) in parens or bind with `let` first.
-  5. Stand-alone live apps compiled via tuna_compile do NOT need `import` for primitives — call `prim("int.to_bytes", n)`, `prim("bytes.len", s)`, etc. directly, OR write tiny `let rec` helpers.""",
+  5. `tuna_eval` and `tuna_compile` automatically bind read-only `core/std`, `core/json`, and `pp_os_html_esc` helpers (e.g. `bytes_to_int`, `int_to_bytes`, `bytes_trim`, `bytes_split`, `bytes_join`, `bytes_replace`, `list_map`, `list_filter`, `list_rev`, `pp_os_html_esc`, `json_parse`, `json_encode`) with NO `import` needed (leading `import ...` headers are also accepted and stripped).""",
     ),
     (
         "tea",
@@ -183,6 +183,7 @@ WHAT THE RUNTIME DOES FOR YOU AUTOMATICALLY:
   - Routes GET & POST at /live/<user>/<app>
   - Loads & atomically CAS-saves state at data/u/<user>/app/<app>
   - Auto-injects route-scoped CSRF hidden tokens into every <form method="post">
+  - Auto-binds read-only `core/std` (`int_to_bytes`, `bytes_to_int`, `bytes_trim`, `bytes_split`, `bytes_join`, `list_map`, `list_filter`, etc.), `core/json`, and `pp_os_html_esc` — no `import` or manual decimal parsers needed!
   - Wraps your HTML fragment in Pricklypear's native dark/light theme (.card, buttons, inputs, tables)
   - Automatically tombstones any old raw `<app>` handler when `<app>_view` is compiled!
 
@@ -239,7 +240,14 @@ BYTES / STRINGS:
 
 INTEGERS:
   prim("int.to_bytes", n)              -> decimal ASCII string (e.g. 42 -> "42")
-  prim("bytes.to_int", s)              -> <"some" | n> or <"none" |>
+  prim("bytes.to_int", s)              -> <true, n> on valid decimal integer, or <> on invalid input
+    (Prefer auto-bound `bytes_to_int s` from core/std, which returns `<"some" | n>` or `<"none" |>`)
+
+AUTO-BOUND STDLIB HELPERS (available directly in tuna_eval & tuna_compile, no `import` needed):
+  bytes_to_int, int_to_bytes, bytes_trim, bytes_split, bytes_join, bytes_replace,
+  bytes_contains, bytes_starts_with, bytes_len, bytes_slice, bytes_slice_from,
+  ascii_lower, list_map, list_filter, list_len, list_rev, list_append, list_mem,
+  kv_get, kv_set, kv_del, pp_os_html_esc, json_parse, json_encode, jobj, jstr, jint, jget_str
 
 TREES & CAS STORE (sandboxed to user roots in live apps!):
   prim("tree.hash", v)                 -> 64-char hex Merkle hash of any value/function

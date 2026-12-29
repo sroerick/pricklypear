@@ -407,6 +407,7 @@ def http_req(
     content_type: str = "",
     extra_headers: dict[str, str] | None = None,
     opener: urllib.request.OpenerDirector | None = None,
+    timeout: float = 25.0,
 ) -> tuple[int, dict[str, str], bytes]:
     url = base_url.rstrip("/") + path
     hdrs: dict[str, str] = {"User-Agent": "pp-syncd/1.0"}
@@ -419,7 +420,7 @@ def http_req(
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)
     fn = opener.open if opener is not None else urllib.request.urlopen
     try:
-        with fn(req, timeout=25) as resp:
+        with fn(req, timeout=timeout) as resp:
             return resp.status, dict(resp.getheaders()), resp.read()
     except urllib.error.HTTPError as e:
         return e.code, dict(e.headers.items()), e.read()
@@ -520,7 +521,7 @@ def pull_remote_closure_into_local(base_url: str, token: str, root_name: str, re
                 refs = []
         else:
             qs = urllib.parse.urlencode({"root": root_name})
-            st, _, raw = http_req(base_url, "GET", f"/api/sync/object/{h}?{qs}", token=token)
+            st, _, raw = http_req(base_url, "GET", f"/api/sync/object/{h}?{qs}", token=token, timeout=120.0)
             if st != 200 or not raw:
                 raise RuntimeError(f"GET object {h[:12]} failed (HTTP {st})")
             actual, refs = verify_and_inspect_tpk3(raw)
@@ -558,7 +559,7 @@ def push_local_root_to_remote(
             continue
         raw = cp.read_bytes()
         b64_body = base64.b64encode(raw)
-        st2, _, r2 = http_req(base_url, "POST", "/api/sync/object", token=token, body=b64_body, content_type="text/plain")
+        st2, _, r2 = http_req(base_url, "POST", "/api/sync/object", token=token, body=b64_body, content_type="text/plain", timeout=120.0)
         if st2 not in (200, 201):
             return False, f"upload_object_{mh[:8]}_http_{st2}", uploaded
         uploaded += 1

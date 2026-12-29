@@ -737,6 +737,52 @@ def main() -> int:
         ll = horse_tool("admin", "live_list", {})
         assert_true(ll.get("ok") and "/live/admin/counter" in ll.get("output", ""), "Horse live_list lists compiled app", str(ll))
 
+        # Verify docs_read accurately documents prim("bytes.to_int", s) -> <true, n> and Horse auto-binds core/std + core/json + pp_os_html_esc!
+        doc_prim = horse_tool("admin", "docs_read", {"topic": "primitives"})
+        assert_true(
+            doc_prim.get("ok")
+            and '<true, n>' in doc_prim.get("output", "")
+            and 'bytes_to_int' in doc_prim.get("output", ""),
+            "docs_read(primitives) accurately documents prim(\"bytes.to_int\") -> <true, n> and auto-bound bytes_to_int",
+            str(doc_prim),
+        )
+        ev1 = horse_tool("admin", "tuna_eval", {"expr": 'match bytes_to_int "42" with | <"some" | n> -> n + 1 | _ -> -1'})
+        assert_true(ev1.get("ok") and ev1.get("output") == "43", "Horse tuna_eval auto-binds core/std bytes_to_int", str(ev1))
+        ev2 = horse_tool("admin", "tuna_eval", {"expr": '(match bytes_to_int "-7" with | <"some" | n> -> n * 2 | _ -> 0)'})
+        assert_true(ev2.get("ok") and ev2.get("output") == "-14", "Horse tuna_eval auto-binds parenthesized ML expr", str(ev2))
+        ev3 = horse_tool("admin", "tuna_eval", {"expr": 'bytes_join "," [bytes_trim " hi "; int_to_bytes 9; pp_os_html_esc "<ok>"]'})
+        assert_true(ev3.get("ok") and ev3.get("output") == "hi,9,&lt;ok&gt;", "Horse tuna_eval auto-binds core/std + pp_os_html_esc", str(ev3))
+        ev4 = horse_tool("admin", "tuna_eval", {"expr": "(+ 20 22)"})
+        assert_true(ev4.get("ok") and ev4.get("output") == "42", "Horse tuna_eval preserves Lisp fallback", str(ev4))
+        ev_blk = horse_tool("admin", "tuna_eval", {"expr": 'pp_os_vault_get_sealed "x"'})
+        assert_true(not ev_blk.get("ok"), "Horse tuna_eval refuses to auto-bind pp_os_vault_*", str(ev_blk))
+        ev_blk2 = horse_tool("admin", "tuna_eval", {"expr": 'prim("image.resolve", "pp_os_horse_worker_tick")'})
+        assert_true(not ev_blk2.get("ok") and "restricted_export" in ev_blk2.get("error", ""), "Horse sandbox blocks image.resolve on pp_os_horse_worker_*", str(ev_blk2))
+
+        score_src = (
+            'import "core/std" [bytes_to_int, int_to_bytes, bytes_trim]\n'
+            'export def score_init = { total = 0; log = [] }\n'
+            'export def score_update st msg =\n'
+            '  match msg.act with\n'
+            '  | "add" ->\n'
+            '      (match bytes_to_int (bytes_trim msg.val) with\n'
+            '       | <"some" | n> -> { total = st.total + n; log = ("+" ++ int_to_bytes n) :: st.log }\n'
+            '       | _ -> st)\n'
+            '  | _ -> st\n'
+            'export def score_view st =\n'
+            '  let items = bytes_join ", " (list_map pp_os_html_esc (list_rev st.log)) in\n'
+            '  "<div class=\\"card\\"><h1>Score: " ++ int_to_bytes st.total ++ "</h1><p>" ++ items ++ "</p></div>"\n'
+        )
+        tc_score = horse_tool("admin", "tuna_compile", {"src": score_src})
+        assert_true(tc_score.get("ok") and "/live/admin/score" in tc_score.get("output", ""), "Horse tuna_compile builds TEA app using auto-bound core/std & pp_os_html_esc", str(tc_score))
+        lt_sc0 = horse_tool("admin", "live_test", {"def": "score", "method": "GET"})
+        assert_true(lt_sc0.get("ok") and "Score: 0" in lt_sc0.get("output", ""), "Horse live_test GET score -> 0", str(lt_sc0))
+        lt_sc1 = horse_tool("admin", "live_test", {"def": "score", "method": "POST", "act": "add", "val": " 15 "})
+        assert_true(lt_sc1.get("ok") and "Score: 15" in lt_sc1.get("output", "") and "+15" in lt_sc1.get("output", ""), "Horse live_test POST score parsed decimal via bytes_to_int", str(lt_sc1))
+        st, _, _, body = req(port2, "GET", "/live/admin/score", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "GET /live/admin/score -> 200")
+        assert_true("Score: 15" in body and "+15" in body, "Web /live/admin/score renders closure compiled by Horse with core/std")
+
         st, _, _, body = req(port2, "GET", "/api/live", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /api/live -> 200")
         assert_true("counter" in body, "/api/live exposes compiled app to Studio")

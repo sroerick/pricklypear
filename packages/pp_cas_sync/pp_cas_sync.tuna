@@ -88,13 +88,17 @@ def read_varint bs pos limit =
   go pos 0 0
 
 def write_varint n =
-  let rec go v acc =
-    let lo = int_band v 127 in
-    let rest = int_shr v 7 in
-    if rest == 0 then bytes_join "" (list_rev (byte_of lo :: acc))
-    else go rest (byte_of (int_bor lo 128) :: acc)
-  in
-  go n []
+  if n < 128 then byte_of n
+  else if n < 16384 then
+    byte_of (int_bor (int_band n 127) 128) ++ byte_of (int_shr n 7)
+  else
+    let rec go v acc =
+      let lo = int_band v 127 in
+      let rest = int_shr v 7 in
+      if rest == 0 then bytes_join "" (list_rev (byte_of lo :: acc))
+      else go rest (byte_of (int_bor lo 128) :: acc)
+    in
+    go n []
 
 def node_of tbl id =
   if id == 0 then <"l" |>
@@ -246,27 +250,37 @@ def hbst_set h val tbl = hbst_set_kh (mk_kh h) val tbl
 def kh_or_empty t =
   if t == <> then <0, ""> else mk_kh (prim("tree.hash", t))
 
-def collect_step t rest seen =
-  match t with
-  | <> -> <rest, seen>
-  | <a> ->
-      let kh = mk_kh (prim("tree.hash", t)) in
+def collect_step item rest seen =
+  match item with
+  | <t, kh> ->
       if hbst_mem_kh kh seen then <rest, seen>
-      else <a :: rest, hbst_set_kh kh (<"s" | kh_or_empty a>) seen>
-  | <a, b> ->
-      let kh = mk_kh (prim("tree.hash", t)) in
-      if hbst_mem_kh kh seen then <rest, seen>
-      else <a :: b :: rest, hbst_set_kh kh (<"f" | kh_or_empty a, kh_or_empty b>) seen>
+      else
+        match t with
+        | <a> ->
+            if a == <> then <rest, hbst_set_kh kh (<"s" | <0, "">>) seen>
+            else
+              let kha = mk_kh (prim("tree.hash", a)) in
+              <<a, kha> :: rest, hbst_set_kh kh (<"s" | kha>) seen>
+        | <a, b> ->
+            let kha = kh_or_empty a in
+            let khb = kh_or_empty b in
+            let s1 = if b == <> then rest else <b, khb> :: rest in
+            let s2 = if a == <> then s1 else <a, kha> :: s1 in
+            <s2, hbst_set_kh kh (<"f" | kha, khb>) seen>
+        | _ -> <rest, seen>
+  | _ -> <rest, seen>
 
 def collect_nodes root_tree =
-  let rec go stk seen =
-    match stk with
-    | [] -> seen
-    | t :: rest ->
-        let <s1, seen1> = collect_step t rest seen in
-        go s1 seen1
-  in
-  go [root_tree] <>
+  if root_tree == <> then <>
+  else
+    let rec go stk seen =
+      match stk with
+      | [] -> seen
+      | item :: rest ->
+          let <s1, seen1> = collect_step item rest seen in
+          go s1 seen1
+    in
+    go [<root_tree, mk_kh (prim("tree.hash", root_tree))>] <>
 
 def rec number_bst tbl next_id =
   match tbl with
@@ -315,7 +329,7 @@ export def pp_cas_sync_tpk3_encode root_tree =
   let <numbered, next_id> = number_bst seen 1 in
   let ncount = next_id - 1 in
   let rh = prim("tree.hash", root_tree) in
-  let rid = id_of_kh numbered (kh_or_empty root_tree) in
+  let rid = if root_tree == <> then 0 else hbst_get_id_kh (mk_kh rh) numbered in
   let raw_hash = match hex_decode rh with | <"ok" | bs> -> bs | _ -> "" in
   let hdr = bytes_join "" ["TPK3"; u32_be ncount; u32_be rid; raw_hash] in
   let body = bytes_join "" (emit_bst_inorder numbered numbered []) in
@@ -390,6 +404,12 @@ export def pp_cas_sync_extract_refs root_tree =
   | <"pp_blob" | _, _> -> []
   | <"live_def" | _, _, _> -> []
   | <"live_src" | _, _> -> []
+  | <"deleted" |> -> []
+  | <"horse_thread", _> -> []
+  | <"erde_thread", _> -> []
+  | <"horse_sessions", _> -> []
+  | <"erde_sessions", _> -> []
+  | <"llm_cfg", _> -> []
   | _ ->
       let self_h = prim("tree.hash", root_tree) in
       let rec go stk visited found acc =

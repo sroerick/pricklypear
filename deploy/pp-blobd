@@ -780,6 +780,7 @@ def _core_request(
     auth_headers: dict[str, str],
     body: bytes = b"",
     content_type: str = "",
+    timeout: float = 15.0,
 ) -> tuple[int, dict[str, str], bytes]:
     u = urllib.parse.urlparse(core_url)
     host = u.hostname or "127.0.0.1"
@@ -794,9 +795,9 @@ def _core_request(
     if body:
         hdrs["Content-Length"] = str(len(body))
     if u.scheme == "https":
-        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=15)
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(host, port, timeout=timeout)
     else:
-        conn = http.client.HTTPConnection(host, port, timeout=15)
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
     try:
         conn.request(method, path, body=body if body else None, headers=hdrs)
         resp = conn.getresponse()
@@ -898,12 +899,25 @@ def _resolve_export_base_bin() -> Path | None:
 
 
 def _personal_root_for_export(rname: str, user: str) -> bool:
+    if rname.startswith(f"erde/u/{user}/meta/") or rname == f"erde/u/{user}/pending":
+        return False
     return (
         rname.startswith(f"branch/{user}/")
         or rname.startswith(f"repl/{user}/")
         or rname.startswith(f"data/u/{user}/")
+        or rname.startswith(f"data.u.{user}.")
         or rname.startswith(f"erde/u/{user}/")
         or rname.startswith(f"live/{user}/")
+    )
+
+
+def _root_needs_ref_walk(rname: str, user: str) -> bool:
+    """Leaf-only roots (compiled live defs, Horse threads/sessions, branch menu, REPL)
+    never link child CAS object hashes that aren't already in `root_hashes`."""
+    return (
+        rname.startswith(f"data/u/{user}/")
+        or rname.startswith(f"data.u.{user}.")
+        or rname == f"live/{user}/index"
     )
 
 
@@ -985,20 +999,27 @@ def build_personal_executable(
     # 2. Fetch ONLY reachable CAS objects for each personal root via /api/sync/object + /refs
     chunks: dict[str, bytes] = {}
     for rname, head_h in root_hashes.items():
+        walk_refs = _root_needs_ref_walk(rname, user)
         queue: list[str] = [head_h]
         seen: set[str] = {head_h}
         while queue:
             h = queue.pop(0)
             if h not in chunks:
                 oq = urllib.parse.urlencode({"root": rname})
-                ost, _, oraw = _core_request(store.core_url, "GET", f"/api/sync/object/{h}?{oq}", auth_hdrs)
+                ost, _, oraw = _core_request(
+                    store.core_url, "GET", f"/api/sync/object/{h}?{oq}", auth_hdrs, timeout=120.0
+                )
                 if ost != 200:
                     raise RuntimeError(f"sync object {h[:12]} failed ({ost})")
                 if not oraw:
                     raise RuntimeError(f"empty object {h[:12]}")
                 chunks[h] = oraw
+            if not walk_refs:
+                continue
             rq = urllib.parse.urlencode({"root": rname})
-            rst, _, rraw = _core_request(store.core_url, "GET", f"/api/sync/refs/{h}?{rq}", auth_hdrs)
+            rst, _, rraw = _core_request(
+                store.core_url, "GET", f"/api/sync/refs/{h}?{rq}", auth_hdrs, timeout=120.0
+            )
             if rst == 200:
                 for line in rraw.decode("utf-8", "replace").splitlines():
                     rs = line.strip()

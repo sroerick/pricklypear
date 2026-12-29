@@ -11,7 +11,10 @@ import "core/std" [
   is_digit, is_upper, is_lower, is_alnum, is_hex
 ]
 import "core/json" [
-  json_parse, json_encode, jobj, jstr, jint, jbool, jarr, jget_str, json_get
+  json_parse, json_encode, json_escape, json_get,
+  json_as_str, json_as_int, json_as_bool, json_as_arr, json_as_obj,
+  jobj, jstr, jint, jbool, jnull, jarr,
+  jget_str, jget_int, jget_bool, jget_arr, jget_obj
 ]
 import "pkg/pp_bugs" [
   pp_bugs_create_from_json
@@ -79,7 +82,7 @@ def ew_default_policy_for user =
     "    * Records use semicolons: `{ count = 0; hist = [] }` and dot access `st.count`.";
     "    * Branching: `match expr with | pat -> body | _ -> fallback` or `if cond then a else b`.";
     "    * Recursive helper inside a function: `let rec go xs acc = match xs with | [] -> acc | h :: t -> go t (h ++ acc) in go items \"\"`.";
-    "    * Built-in primitives without imports: `prim(\"bytes.len\", s)`, `prim(\"bytes.slice\", s, off, len)`, `prim(\"bytes.concat\", a, b)`, `prim(\"bytes.find\", hay, needle)`, `prim(\"int.to_bytes\", n)`, `prim(\"bytes.to_int\", s)`.";
+    "    * Standard library helpers (`core/std`, `core/json`, `pp_os_html_esc`) are AUTOMATICALLY bound in `tuna_eval` and `tuna_compile` with NO `import` needed — call `bytes_to_int s` (`<\"some\" | n>` or `<\"none\" |>`), `int_to_bytes n`, `bytes_trim`, `bytes_split`, `bytes_join`, `bytes_replace`, `bytes_contains`, `list_map`, `list_filter`, `list_len`, `list_rev`, `pp_os_html_esc`, `json_parse`, `json_encode` directly! (Raw `prim(\"bytes.to_int\", s)` returns `<true, n>` or `<>`, NOT `<\"some\" | n>` — prefer `bytes_to_int s`.)";
     "    * When calling `cas_get`, always pass a full user-scoped root path like `data/u/" ++ user ++ "/<key>` or `data/u/" ++ user ++ "/app/<app>`.";
     "    * To remove leftover or replaced live routes, call `live_delete` (never probe internal branch helpers).";
     "    * For quick syntax/logic checks, use `tuna_eval` (do NOT compile throwaway probe apps into `/live/`).";
@@ -294,6 +297,261 @@ def ew_collect_hashes root_v init_auth =
   in
   walk 1024 [root_v] init_auth
 
+def ew_def_blocked name =
+  bytes_starts_with "pp_os_vault_" name
+  || bytes_starts_with "pp_os_syncd_" name
+  || bytes_starts_with "pp_os_sync_token_" name
+  || bytes_starts_with "pp_os_horse_worker_" name
+  || bytes_starts_with "pp_os_horse_exec_" name
+  || bytes_starts_with "pp_os_factory_" name
+  || name == "pp_os_boot_admin"
+  || name == "pp_os_set_domain"
+  || name == "pp_os_set_mothership"
+  || name == "pp_os_set_mothership_intake"
+  || name == "handle_conn"
+  || name == "handle_data_conn"
+  || name == "pp_os_handle_raw"
+
+def ew_html_esc s =
+  s
+  |> bytes_replace "&" "&amp;"
+  |> bytes_replace "<" "&lt;"
+  |> bytes_replace ">" "&gt;"
+  |> bytes_replace "\"" "&quot;"
+  |> bytes_replace "'" "&#39;"
+
+def ew_short12 h =
+  if bytes_len h > 12 then bytes_slice h 0 12 else h
+
+def ew_is_ident_start c =
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+
+def ew_is_ident_char c =
+  ew_is_ident_start c || (c >= 48 && c <= 57)
+
+def ew_is_ws c =
+  c == 32 || c == 9 || c == 13 || c == 10
+
+def ew_is_tuna_kw w =
+  match w with
+  | "def" | "export" | "rec" | "let" | "in" | "match" | "with" | "when"
+  | "fn" | "if" | "then" | "else" | "cond" | "prim" | "true" | "false"
+  | "not" | "import" | "as" | "spec" | "caps" | "accept" | "status" | "_" -> true
+  | _ -> false
+
+def ew_repl_extra_binding name =
+  match name with
+  | "json_parse" -> <"some" | json_parse>
+  | "json_encode" -> <"some" | json_encode>
+  | "json_escape" -> <"some" | json_escape>
+  | "json_get" -> <"some" | json_get>
+  | "json_as_str" -> <"some" | json_as_str>
+  | "json_as_int" -> <"some" | json_as_int>
+  | "json_as_bool" -> <"some" | json_as_bool>
+  | "json_as_arr" -> <"some" | json_as_arr>
+  | "json_as_obj" -> <"some" | json_as_obj>
+  | "jobj" -> <"some" | jobj>
+  | "jstr" -> <"some" | jstr>
+  | "jint" -> <"some" | jint>
+  | "jbool" -> <"some" | jbool>
+  | "jnull" -> <"some" | jnull>
+  | "jarr" -> <"some" | jarr>
+  | "jget_str" -> <"some" | jget_str>
+  | "jget_int" -> <"some" | jget_int>
+  | "jget_bool" -> <"some" | jget_bool>
+  | "jget_arr" -> <"some" | jget_arr>
+  | "jget_obj" -> <"some" | jget_obj>
+  | "pp_os_html_esc" -> <"some" | ew_html_esc>
+  | "html_esc" -> <"some" | ew_html_esc>
+  | "pp_os_short12" -> <"some" | ew_short12>
+  | _ -> <"none" |>
+
+def ew_resolve_repl_binding name =
+  match ew_repl_extra_binding name with
+  | <"some" | v> -> <"some" | v>
+  | _ ->
+      if ew_def_blocked name then <"none" |>
+      else
+        match prim("image.resolve", name) with
+        | <true, v> -> <"some" | v>
+        | _ -> <"none" |>
+
+def ew_skip_str_lit s i n =
+  let rec go k =
+    if k >= n then n
+    else
+      let c = bytes_at s k in
+      if c == 92 then go (k + 2)
+      else if c == 34 then k + 1
+      else go (k + 1)
+  in
+  go i
+
+def ew_skip_line_comment s i n =
+  let rec go k =
+    if k >= n then n
+    else if bytes_at s k == 10 then k + 1
+    else go (k + 1)
+  in
+  go i
+
+def ew_scan_ident_end s i n =
+  let rec go k =
+    if k < n && ew_is_ident_char (bytes_at s k) then go (k + 1)
+    else k
+  in
+  go i
+
+def ew_scan_idents src =
+  let n = bytes_len src in
+  let rec go i acc =
+    if i >= n then list_rev acc
+    else
+      let c = bytes_at src i in
+      if c == 34 then go (ew_skip_str_lit src (i + 1) n) acc
+      else if c == 45 && i + 1 < n && bytes_at src (i + 1) == 45 then
+        go (ew_skip_line_comment src (i + 2) n) acc
+      else if c == 35 || c == 46 then
+        let j = ew_scan_ident_end src (i + 1) n in
+        go j acc
+      else if ew_is_ident_start c then
+        let j = ew_scan_ident_end src (i + 1) n in
+        let w = bytes_slice src i (j - i) in
+        let acc2 =
+          if ew_is_tuna_kw w || list_mem w acc then acc
+          else w :: acc
+        in
+        go j acc2
+      else go (i + 1) acc
+  in
+  go 0 []
+
+def ew_collect_bindings src exclude_names =
+  let ids = ew_scan_idents src in
+  let rec go xs acc cnt =
+    match xs with
+    | [] -> list_rev acc
+    | _ when cnt >= 64 -> list_rev acc
+    | nm :: rest ->
+        if list_mem nm exclude_names then go rest acc cnt
+        else
+          match ew_resolve_repl_binding nm with
+          | <"some" | v> -> go rest (<nm, v> :: acc) (cnt + 1)
+          | _ -> go rest acc cnt
+  in
+  go ids [] 0
+
+def ew_strip_imports src =
+  let n = bytes_len src in
+  let rec skip_ws_and_comments i =
+    if i >= n then n
+    else
+      let c = bytes_at src i in
+      if ew_is_ws c then skip_ws_and_comments (i + 1)
+      else if c == 45 && i + 1 < n && bytes_at src (i + 1) == 45 then
+        skip_ws_and_comments (ew_skip_line_comment src (i + 2) n)
+      else i
+  in
+  let rec skip_brackets i =
+    if i >= n then n
+    else
+      let c = bytes_at src i in
+      if c == 93 then i + 1
+      else if c == 34 then skip_brackets (ew_skip_str_lit src (i + 1) n)
+      else skip_brackets (i + 1)
+  in
+  let rec go i stripped =
+    let j = skip_ws_and_comments i in
+    if j + 7 <= n && bytes_slice src j 7 == "import " then
+      let k1 = skip_ws_and_comments (j + 7) in
+      let k2 =
+        if k1 < n && bytes_at src k1 == 34 then ew_skip_str_lit src (k1 + 1) n
+        else k1
+      in
+      let k3 = skip_ws_and_comments k2 in
+      let k4 =
+        if k3 < n && bytes_at src k3 == 91 then skip_brackets (k3 + 1)
+        else k3
+      in
+      go k4 true
+    else <stripped, bytes_slice_from src j>
+  in
+  go 0 false
+
+def ew_first_ident s =
+  let n = bytes_len s in
+  let rec skip i =
+    if i < n && ew_is_ws (bytes_at s i) then skip (i + 1) else i
+  in
+  let st = skip 0 in
+  if st < n && ew_is_ident_start (bytes_at s st) then
+    let en = ew_scan_ident_end s (st + 1) n in
+    bytes_slice s st (en - st)
+  else ""
+
+def ew_rewrite_program_defs src =
+  let lines = bytes_split "\n" src in
+  let rec go xs st chunks =
+    let <started, <all_d, exp_d>> = st in
+    match xs with
+    | [] ->
+        if all_d == [] then <"none" |>
+        else
+          let all_rev = list_rev all_d in
+          let out_names = if exp_d == [] then all_rev else list_rev exp_d in
+          let pairs = list_map (fn d -> "<\"" ++ d ++ "\", " ++ d ++ ">") out_names in
+          let tail = " in\n[" ++ bytes_join "; " pairs ++ "]" in
+          <"ok" | all_rev, bytes_join "\n" (list_rev (tail :: chunks))>
+    | line :: rest ->
+        let hdr =
+          if bytes_starts_with "export def rec " line then <"some" | true, true, bytes_slice_from line 15>
+          else if bytes_starts_with "export def " line then <"some" | true, false, bytes_slice_from line 11>
+          else if bytes_starts_with "def rec " line then <"some" | false, true, bytes_slice_from line 8>
+          else if bytes_starts_with "def " line then <"some" | false, false, bytes_slice_from line 4>
+          else <"none" |>
+        in
+        (match hdr with
+         | <"some" | is_exp, is_rec, after> ->
+             let dn = ew_first_ident after in
+             if dn == "" then go rest st (line :: chunks)
+             else
+               let kw = if is_rec then "let rec " else "let " in
+               let rewritten = kw ++ after in
+               let chunks2 = if started then rewritten :: " in" :: chunks else rewritten :: chunks in
+               let exp2 = if is_exp then dn :: exp_d else exp_d in
+               go rest (<true, <dn :: all_d, exp2>>) chunks2
+         | _ ->
+             go rest st (line :: chunks))
+  in
+  go lines (<false, <[], []>>) []
+
+def ew_build_env_wrapper bindings body_expr fallback_expr =
+  let rec build_pat xs idx =
+    match xs with
+    | [] -> "<>"
+    | _ :: rest -> "<__b" ++ int_to_bytes idx ++ ", " ++ build_pat rest (idx + 1) ++ ">"
+  in
+  let rec build_lets xs idx acc =
+    match xs with
+    | [] -> bytes_join "\n" (list_rev acc)
+    | <nm, _> :: rest ->
+        let line = "let " ++ nm ++ " = __b" ++ int_to_bytes idx ++ " in" in
+        build_lets rest (idx + 1) (line :: acc)
+  in
+  let rec build_val xs =
+    match xs with
+    | [] -> <>
+    | <_, v> :: rest -> <v, build_val rest>
+  in
+  let pat = build_pat bindings 0 in
+  let lets = build_lets bindings 0 [] in
+  let wrapped =
+    "fn __pp_env -> match __pp_env with\n| " ++ pat ++ " ->\n"
+    ++ (if lets == "" then "" else lets ++ "\n")
+    ++ body_expr ++ "\n| _ -> " ++ fallback_expr
+  in
+  <wrapped, build_val bindings>
+
 def ew_step_sandbox user fn_val arg_val =
   let init_vm = <"vm" | "run", fn_val, arg_val, <>, <>> in
   let rec go rounds auth vm_st =
@@ -308,6 +566,7 @@ def ew_step_sandbox user fn_val arg_val =
           go (rounds - 1) auth (<"vm" | "deliver", prim("image.defs", <>), <>, s, d>)
       | <"vm" | "pending", "image.resolve", nm, s, d> when ew_probe_bytes nm ->
           if bytes_starts_with "pp_os_vault_" nm then <"err" | "capability_denied:vault_export">
+          else if ew_def_blocked nm then <"err" | "capability_denied:restricted_export">
           else go (rounds - 1) auth (<"vm" | "deliver", prim("image.resolve", nm), <>, s, d>)
       | <"vm" | "pending", "store.get_root", rname, s, d> when ew_probe_bytes rname ->
           if ew_root_read_allowed user rname then
@@ -357,22 +616,46 @@ def ew_step_sandbox user fn_val arg_val =
   in
   go 12 [] init_vm
 
+def ew_eval_bound_wrapper user wrapped env_val =
+  match prim("tuna.compile", "expr", wrapped) with
+  | <false, err> -> <"err" | "compile_error: " ++ ew_render_val err>
+  | <true, outer_thunk> ->
+      (match ew_step_sandbox user outer_thunk <> with
+       | <"err" | reason> -> <"err" | "bind_error: " ++ reason>
+       | <"ok" | binder_fn> ->
+           (match ew_step_sandbox user binder_fn env_val with
+            | <"ok" | res> -> <"ok" | res>
+            | <"err" | reason> -> <"err" | "bind_error: " ++ reason>))
+  | _ -> <"err" | "compile_error">
+
+def ew_compile_lisp_eval trimmed fallback_err =
+  match prim("tuna.compile", "program", "(export def _eval (_) " ++ trimmed ++ ")") with
+  | <true, defs> ->
+      (match kv_get "_eval" defs with | <"some" | th> -> <"ok" | th> | _ -> <"err" | "no_entry">)
+  | <false, err2> -> <"err" | "compile_error: " ++ ew_render_val err2>
+  | _ -> <"err" | fallback_err>
+
 def ew_tool_tuna_eval user src =
   let trimmed = bytes_trim src in
   if bytes_len trimmed == 0 then <"err" | "empty expr">
   else if bytes_len trimmed > ew_max_src_bytes then <"err" | "source_too_large">
   else
+    let bindings = ew_collect_bindings trimmed [] in
     let comp =
-      match prim("tuna.compile", "expr", trimmed) with
-      | <true, thunk> -> <"ok" | thunk>
-      | <false, err1> when bytes_starts_with "(" trimmed ->
-          (match prim("tuna.compile", "program", "(export def _eval (_) " ++ trimmed ++ ")") with
-           | <true, defs> ->
-               (match kv_get "_eval" defs with | <"some" | th> -> <"ok" | th> | _ -> <"err" | "no_entry">)
-           | <false, err2> -> <"err" | "compile_error: " ++ ew_render_val err2>
-           | _ -> <"err" | "compile_error: " ++ ew_render_val err1>)
-      | <false, err1> -> <"err" | "compile_error: " ++ ew_render_val err1>
-      | _ -> <"err" | "compile_error">
+      if bindings == [] then
+        match prim("tuna.compile", "expr", trimmed) with
+        | <true, thunk> -> <"ok" | thunk>
+        | <false, err1> when bytes_starts_with "(" trimmed ->
+            ew_compile_lisp_eval trimmed ("compile_error: " ++ ew_render_val err1)
+        | <false, err1> -> <"err" | "compile_error: " ++ ew_render_val err1>
+        | _ -> <"err" | "compile_error">
+      else
+        let <wrapped, env_val> = ew_build_env_wrapper bindings ("(fn _ -> (" ++ trimmed ++ "))") "(fn _ -> <>)" in
+        match ew_eval_bound_wrapper user wrapped env_val with
+        | <"ok" | thunk> -> <"ok" | thunk>
+        | <"err" | err1> when bytes_starts_with "(" trimmed ->
+            ew_compile_lisp_eval trimmed err1
+        | <"err" | err1> -> <"err" | err1>
     in
     match comp with
     | <"err" | e> -> <"err" | e>
@@ -399,13 +682,38 @@ def rec ew_is_tea_entrypoint bases dname =
       if dname == b ++ "_init" || dname == b ++ "_update" || dname == b ++ "_view" || dname == b ++ "_merge" then true
       else ew_is_tea_entrypoint rest dname
 
+def ew_compile_program_defs user trimmed =
+  if bytes_starts_with "(" trimmed then
+    match prim("tuna.compile", "program", trimmed) with
+    | <true, defs> -> <"ok" | defs>
+    | <false, err_msg> -> <"err" | "compile_error: " ++ ew_render_val err_msg>
+    | _ -> <"err" | "compile_error">
+  else
+    let <had_imports, clean_src> = ew_strip_imports trimmed in
+    match ew_rewrite_program_defs clean_src with
+    | <"ok" | dnames, lets_body> ->
+        let bindings = ew_collect_bindings clean_src dnames in
+        if not had_imports && bindings == [] then
+          match prim("tuna.compile", "program", trimmed) with
+          | <true, defs> -> <"ok" | defs>
+          | <false, err_msg> -> <"err" | "compile_error: " ++ ew_render_val err_msg>
+          | _ -> <"err" | "compile_error">
+        else
+          let <wrapped, env_val> = ew_build_env_wrapper bindings lets_body "[]" in
+          ew_eval_bound_wrapper user wrapped env_val
+    | _ ->
+        match prim("tuna.compile", "program", trimmed) with
+        | <true, defs> -> <"ok" | defs>
+        | <false, err_msg> -> <"err" | "compile_error: " ++ ew_render_val err_msg>
+        | _ -> <"err" | "compile_error">
+
 def ew_tool_tuna_compile user src =
   let trimmed = bytes_trim src in
   if bytes_len trimmed == 0 then <"err" | "empty source">
   else if bytes_len trimmed > ew_max_src_bytes then <"err" | "source_too_large">
   else
-    match prim("tuna.compile", "program", trimmed) with
-  | <true, defs> ->
+    match ew_compile_program_defs user trimmed with
+  | <"ok" | defs> ->
       let idx_root = "live/" ++ user ++ "/index" in
       let cur_idx = match prim("store.get_root", idx_root) with
         | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
@@ -481,8 +789,7 @@ def ew_tool_tuna_compile user src =
         | _ :: rest -> save rest idx urls
       in
       save target_defs cur_idx []
-  | <false, err_msg> -> <"err" | "compile_error: " ++ ew_render_val err_msg>
-  | _ -> <"err" | "compile_error">
+  | <"err" | err_msg> -> <"err" | err_msg>
 
 def ew_tool_live_list user =
   let idx_root = "live/" ++ user ++ "/index" in
@@ -1117,6 +1424,7 @@ export def pp_os_horse_exec_tool user tname tinp =
       let def_name = ew_str_or "def" tinp "" in
       let arg = ew_str_or "arg" tinp "" in
       if bytes_starts_with "pp_os_vault_" def_name then <"err" | "capability_denied:vault_export">
+      else if ew_def_blocked def_name then <"err" | "capability_denied:restricted_export">
       else
         (match prim("image.resolve", def_name) with
          | <true, fn_val> ->
@@ -1652,3 +1960,20 @@ spec pp_os_horse_tools
         list_len hist == 16 && p == "latest"
         && (match hist with | <"msg" | "user", "m5"> :: _ -> true | _ -> false)
     | _ -> false
+  accept "scans identifiers, strips imports, rewrites defs, escapes HTML, and blocks restricted exports" =
+    ew_scan_idents "let x = bytes_to_int \"ignored\" in x.val -- bytes_join\n" == ["x"; "bytes_to_int"]
+    && (match ew_strip_imports "import \"core/std\" [bytes_to_int]\nexport def a = 1" with
+        | <true, rest> -> rest == "export def a = 1"
+        | _ -> false)
+    && (match ew_rewrite_program_defs "def h x = x + 1\nexport def f y = h y" with
+        | <"ok" | dnames, body> ->
+            dnames == ["h"; "f"]
+            && bytes_contains body "let h x = x + 1\n in\nlet f y = h y"
+            && bytes_contains body "[<\"f\", f>]"
+            && not (bytes_contains body "<\"h\", h>")
+        | _ -> false)
+    && ew_html_esc "<a \"b\">&'" == "&lt;a &quot;b&quot;&gt;&amp;&#39;"
+    && ew_def_blocked "pp_os_vault_get_sealed"
+    && ew_def_blocked "pp_os_horse_worker_tick"
+    && not (ew_def_blocked "bytes_to_int")
+    && not (ew_def_blocked "pp_tea_history")
