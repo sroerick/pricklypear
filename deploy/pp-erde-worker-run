@@ -1131,7 +1131,7 @@ def _stream_anthropic_step(
     ]
     payload: dict = {
         "model": model,
-        "max_tokens": max_tokens if max_tokens > 0 else 8192,
+        "max_tokens": max_tokens if max_tokens > 0 else 32768,
         "system": system_prompt,
         "messages": messages,
         "stream": True,
@@ -1478,7 +1478,8 @@ class ErdeStreamHub:
             base_url = str(cfg.get("base_url") or "")
             model = str(cfg.get("model") or "")
             key_env = str(cfg.get("key_env") or "")
-            max_tokens = int(cfg.get("max_tokens") or 32768)
+            raw_mt = cfg.get("max_tokens")
+            max_tokens = 32768 if raw_mt is None else int(raw_mt)
 
             if not _validate_stream_url(base_url):
                 msg = "Configured LLM base_url is not on the approved HTTPS provider allowlist."
