@@ -142,11 +142,17 @@ jobs:
             --cap-drop ALL --security-opt no-new-privileges:true \
             pricklypear-worker:test
 
-          for i in $(seq 1 20); do
+          for i in $(seq 1 60); do
             docker logs pp-worker 2>&1 | grep -Eq "Horse worker running|pp-horse-worker streaming server listening" && break
             sleep 0.5
           done
-          docker logs pp-worker 2>&1 | grep -Eq "Horse worker running|pp-horse-worker streaming server listening"
+          if ! docker logs pp-worker 2>&1 | grep -Eq "Horse worker running|pp-horse-worker streaming server listening"; then
+            echo "=== pp-worker logs ==="
+            docker logs pp-worker 2>&1 || true
+            echo "=== pp-web logs ==="
+            docker logs pp-web 2>&1 || true
+            exit 1
+          fi
 
           # Verify cross-container X25519 seal (web) -> unseal (worker)
           secret="sk-ci-sealed-secret-9999"

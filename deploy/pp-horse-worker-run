@@ -469,7 +469,7 @@ def _cas_read_active_tid(store_dir: str, user: str) -> str:
         return user
     _, rid, nodes = res
     top = nodes[rid]
-    if top[0] != "f" or _tpk3_decode_bytes(nodes, top[1]) != b"horse_sessions":
+    if top[0] != "f" or _tpk3_decode_bytes(nodes, top[1]) not in (b"horse_sessions", b"erde_sessions"):
         return user
     body = nodes[top[2]]
     if body[0] != "f":
