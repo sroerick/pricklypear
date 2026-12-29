@@ -291,9 +291,10 @@ RULES:
    at the same time, and Git 3-way rebase merges non-overlapping hunks cleanly.
 2. Tuna syntax reminders: string concat is `++`, equality is `==`/`!=`, unit is `<>`, 0-child rose tree is `<"none" |>`,
    lists and records use `;`, recursive top-level defs need `def rec`.
-3. `stage_and_snap(route=..., viewport=..., steps=[...])` AUTOMATICALLY boots an ephemeral local staging server with
-   your patched `.tpack`s and logs in as `admin` for you — do NOT add `/login` steps. Just pass the target route
-   (e.g. `"/"` for Filmstrip rail / pane sizing controls, or `"/notes/welcome"` for the Notes editor).
+3. `patch_file` applies edits in memory instantly without recompiling — batch all related edits first, then call
+   `stage_and_snap` (which compiles via incremental `tcvm pack`, boots an ephemeral local staging server, logs in as
+   `admin`, and captures a Chromium screenshot + DOM/console audit in one shot). Do NOT add `/login` steps; just pass
+   the target route (e.g. `"/"` for Filmstrip rail / pane sizing controls, or `"/notes/welcome"` for the Notes editor).
    Note: if the ticket contains `[element: ... | frame: /]`, snap `"/"` (the outer Filmstrip shell) too!
 4. ALWAYS verify with `stage_and_snap` on the bug's route + viewport after patching (ensure zero console/network errors).
 5. Once verified, call `submit_fix(summary=...)` to publish the immutable CAS candidate for mandatory review.
@@ -355,7 +356,7 @@ FIXER_TOOLS = [
     },
     {
         "name": "patch_file",
-        "description": "Replace an exact unique substring in a .tuna file and immediately verify compilation via incremental tcvm pack.",
+        "description": "Replace an exact unique substring in a .tuna file in memory (fast; tcvm pack compilation is deferred until stage_and_snap or submit_fix so you can batch related edits).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -368,7 +369,7 @@ FIXER_TOOLS = [
     },
     {
         "name": "stage_and_snap",
-        "description": "Boot a local ephemeral staging tcvm serve with your current edits and screenshot/audit a route via local Chromium CDP.",
+        "description": "Incrementally pack any pending edits, boot a local ephemeral staging tcvm serve (auto-logged in as admin), and screenshot/audit a route via local Chromium CDP.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -446,12 +447,67 @@ def _load_cas_sources(client: FactoryClient, repo_dir: Path = PP_ROOT) -> tuple[
     return base_sha, files
 
 
+def count_max_steps_exhaustions(ticket: dict[str, Any]) -> int:
+    """Count prior fixer max_steps exhaustion events recorded on this ticket."""
+    count = 0
+    for ev in ticket.get("events") or []:
+        note = str(ev.get("note") or "")
+        if "exceeded max_steps" in note:
+            count += 1
+    return count
+
+
+def choose_max_steps_disposition(
+    ticket: dict[str, Any],
+    max_step_retries: int,
+    model: str,
+    max_steps: int,
+) -> tuple[str, str]:
+    """Decide whether to requeue (`open`) or escalate (`needs_approval`) after max_steps exhaustion."""
+    cap = max(1, int(max_step_retries))
+    attempt_num = count_max_steps_exhaustions(ticket) + 1
+    if attempt_num < cap:
+        return (
+            "open",
+            f"Fixer lane ({model}) exceeded max_steps ({max_steps}) [attempt {attempt_num}/{cap}]; requeued",
+        )
+    return (
+        "needs_approval",
+        f"Fixer lane ({model}) exceeded max_steps ({max_steps}) [attempt {attempt_num}/{cap}]; escalated for human triage",
+    )
+
+
+def validate_review_note(verdict: str, note: str) -> tuple[bool, str]:
+    """Ensure `request_changes` reviews include a concrete, non-empty explanation."""
+    v = (verdict or "").strip().lower()
+    clean = (note or "").strip()
+    if v == "request_changes":
+        placeholder_notes = {
+            "",
+            "request_changes",
+            "request changes",
+            "changes_requested",
+            "changes requested",
+            "reject",
+            "rejected",
+            "no",
+            "n/a",
+        }
+        if clean.lower() in placeholder_notes or len(clean) < 12:
+            return (
+                False,
+                "error: request_changes requires a concrete, non-empty review note (>=12 chars) explaining the exact issues and required fixes; call record_review again with actionable feedback.",
+            )
+    return True, clean or v
+
+
 def run_fixer_lane(
     client: FactoryClient,
     job: dict[str, Any],
     base_url_override: str,
     api_key_override: str,
     max_steps: int,
+    max_step_retries: int = 2,
 ) -> tuple[bool, bool, str]:
     """Run one Fixer lane to completion. Returns (ok, is_429, summary_text)."""
     bug_id = str(job["bug_id"])
@@ -472,12 +528,24 @@ def run_fixer_lane(
         base_sha, base_files = _load_cas_sources(client)
         working_files: dict[str, str] = dict(base_files)
         dirty_paths: set[str] = set()
+        pack_dirty = False
         pack_dir = Path(tempfile.mkdtemp(prefix=f"pp-fix-{bug_id}-"))
         bundle_overrides: dict[str, Path] = {}
         before_png_hash = ""
         after_png_hash = ""
         submitted = False
         final_summary = ""
+
+        def _ensure_packed() -> tuple[bool, str]:
+            nonlocal pack_dirty, bundle_overrides
+            if not dirty_paths or not pack_dirty:
+                return True, ""
+            edited_map = {k: working_files[k] for k in dirty_paths}
+            ok_pk, pk_log, ov = pack_changed_packages(edited_map, pack_dir, verify=True)
+            if ok_pk:
+                bundle_overrides = ov
+                pack_dirty = False
+            return ok_pk, pk_log
 
         # Attach existing user screenshots (if any) to initial multimodal prompt
         user_parts: list[dict[str, Any]] = []
@@ -586,52 +654,52 @@ def run_fixer_lane(
                             prev_txt = working_files[p]
                             working_files[p] = prev_txt.replace(old, new, 1)
                             dirty_paths.add(p)
-                            edited_map = {k: working_files[k] for k in dirty_paths}
-                            ok_pk, pk_log, ov = pack_changed_packages(edited_map, pack_dir, verify=True)
-                            if ok_pk:
-                                bundle_overrides = ov
-                                result_str = f"OK patched {p} and compiled cleanly:\n{pk_log}"
-                            else:
-                                # Keep edit so agent can inspect/fix or revert; report full compiler diagnostic
-                                result_str = f"PATCH APPLIED TO {p} BUT COMPILE FAILED (fix before submitting):\n{pk_log}"
+                            pack_dirty = True
+                            result_str = f"OK patched {p} in memory (compile deferred until stage_and_snap / submit_fix)"
                     elif name == "stage_and_snap":
                         route = str(args.get("route") or ticket.get("route") or "/")
                         vp = str(args.get("viewport") or ticket.get("viewport") or "desktop")
                         steps = args.get("steps") or []
                         fp = bool(args.get("full_page") or False)
-                        snap = stage_and_snap(bundle_overrides, route=route, viewport=vp, extra_steps=steps, full_page=fp)
-                        if not snap.get("ok"):
-                            result_str = f"stage_and_snap error: {snap.get('error')}"
+                        ok_pk, pk_log = _ensure_packed()
+                        if not ok_pk:
+                            result_str = f"COMPILE FAILED before staging (fix your edits and retry stage_and_snap):\n{pk_log}"
                         else:
-                            png_b = snap.get("png_bytes") or b""
-                            h = ""
-                            if png_b:
-                                lbl = "before" if not dirty_paths else "after"
-                                h = client.put_png_blob(f"{bug_id}-{lbl}.png", png_b)
-                                if not dirty_paths and not before_png_hash:
-                                    before_png_hash = h
-                                elif dirty_paths:
-                                    after_png_hash = h
-                                pending_vision_imgs.append(base64.b64encode(png_b).decode("ascii"))
-                            summary_obj = {
-                                "ok": True,
-                                "blob_hash": h,
-                                "route": snap["route"],
-                                "viewport": snap["viewport"],
-                                "console_errors": snap["console_errors"],
-                                "network_errors": snap["network_errors"],
-                                "exceptions": snap["exceptions"],
-                                "step_errors": snap["step_errors"],
-                                "audit": snap["audit"],
-                            }
-                            result_str = json.dumps(summary_obj, indent=2)
+                            snap = stage_and_snap(bundle_overrides, route=route, viewport=vp, extra_steps=steps, full_page=fp)
+                            if not snap.get("ok"):
+                                result_str = f"stage_and_snap error: {snap.get('error')}"
+                            else:
+                                png_b = snap.get("png_bytes") or b""
+                                h = ""
+                                if png_b:
+                                    lbl = "before" if not dirty_paths else "after"
+                                    h = client.put_png_blob(f"{bug_id}-{lbl}.png", png_b)
+                                    if not dirty_paths and not before_png_hash:
+                                        before_png_hash = h
+                                    elif dirty_paths:
+                                        after_png_hash = h
+                                    pending_vision_imgs.append(base64.b64encode(png_b).decode("ascii"))
+                                summary_obj = {
+                                    "ok": True,
+                                    "blob_hash": h,
+                                    "route": snap["route"],
+                                    "viewport": snap["viewport"],
+                                    "console_errors": snap["console_errors"],
+                                    "network_errors": snap["network_errors"],
+                                    "exceptions": snap["exceptions"],
+                                    "step_errors": snap["step_errors"],
+                                    "audit": snap["audit"],
+                                }
+                                if pk_log:
+                                    summary_obj["compile_log"] = pk_log
+                                result_str = json.dumps(summary_obj, indent=2)
                     elif name == "submit_fix":
                         summary = str(args.get("summary") or "").strip()
                         if not dirty_paths:
                             result_str = "error: no files have been modified yet"
                         else:
                             edited_map = {k: working_files[k] for k in dirty_paths}
-                            ok_pk, pk_log, ov = pack_changed_packages(edited_map, pack_dir, verify=True)
+                            ok_pk, pk_log = _ensure_packed()
                             if not ok_pk:
                                 result_str = f"error: cannot submit until compile succeeds:\n{pk_log}"
                             else:
@@ -683,12 +751,13 @@ def run_fixer_lane(
 
                 if submitted:
                     return True, False, final_summary
-            # Exceeded max_steps without submitting: reopen ticket so another Erde lane can retry
+            # Exceeded max_steps without submitting: requeue up to max_step_retries, then escalate
+            next_st, next_note = choose_max_steps_disposition(ticket, max_step_retries, model, max_steps)
             try:
-                client.rpc("bugs.status", {"id": bug_id, "status": "open", "note": f"Fixer lane ({model}) exceeded max_steps ({max_steps}); requeued"})
+                client.rpc("bugs.status", {"id": bug_id, "status": next_st, "note": next_note})
             except Exception:
                 pass
-            return False, False, f"exceeded max_steps ({max_steps}) without submitting candidate"
+            return False, False, next_note
         finally:
             try:
                 import shutil
@@ -718,6 +787,7 @@ Your job:
    and introduces NO security regressions (CSRF, auth, capability boundaries, XSS).
 2. Visually inspect the after-screenshot (if provided) to confirm the fix looks clean.
 3. Call `record_review(verdict="approve" | "request_changes", note="...")` with a concrete, concise justification.
+   For `request_changes`, `note` MUST explain the exact defects and required fixes (empty or placeholder notes are rejected).
    NEVER approve an empty, broken, or unrelated diff.
 """
 
@@ -729,7 +799,7 @@ REVIEWER_TOOLS = [
             "type": "object",
             "properties": {
                 "verdict": {"type": "string", "enum": ["approve", "request_changes"]},
-                "note": {"type": "string", "description": "Concise review note or requested changes"},
+                "note": {"type": "string", "description": "Concrete review justification or actionable requested changes (required, non-empty)"},
             },
             "required": ["verdict", "note"],
         },
@@ -784,21 +854,38 @@ def run_reviewer_lane(
                     parts.append({"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}})
 
         messages: list[dict[str, Any]] = [{"role": "user", "content": parts}]
-        for _ in range(3):
+        for _ in range(4):
             text, tcalls = call_llm(cfg, REVIEWER_SYSTEM_PROMPT, messages, REVIEWER_TOOLS, max_tokens=2048)
+            oa_tc = [
+                {"id": tc["id"], "type": "function", "function": {"name": tc["name"], "arguments": json.dumps(tc["args"])}}
+                for tc in tcalls
+            ]
+            messages.append({"role": "assistant", "content": text or "", "tool_calls": oa_tc} if oa_tc else {"role": "assistant", "content": text or ""})
+
+            if not tcalls:
+                messages.append({"role": "user", "content": "Please call the `record_review` tool now with a concrete `note`."})
+                continue
+
             for tc in tcalls:
                 if tc["name"] == "record_review":
-                    verdict = str(tc["args"].get("verdict") or "request_changes")
-                    note = str(tc["args"].get("note") or text or verdict)
+                    verdict = str(tc["args"].get("verdict") or "request_changes").strip().lower()
+                    raw_note = str(tc["args"].get("note") or "").strip()
+                    if not raw_note and verdict == "approve" and (text or "").strip():
+                        raw_note = text.strip()
+                    ok_note, validated = validate_review_note(verdict, raw_note)
+                    if not ok_note:
+                        trace("review:rejected_empty_note", validated)
+                        messages.append({"role": "tool", "tool_call_id": tc["id"], "content": validated})
+                        continue
                     res = client.rpc(
                         "factory.record_review",
-                        {"bug_id": bug_id, "verdict": verdict, "note": note, "model": model},
+                        {"bug_id": bug_id, "verdict": verdict, "note": validated, "model": model},
                     )
-                    trace("review:record_review", f"{verdict} -> {res.get('next_status')}: {note[:140]}")
-                    return True, False, f"{verdict}: {note}"
-            messages.append({"role": "assistant", "content": text or ""})
-            messages.append({"role": "user", "content": "Please call the `record_review` tool now."})
-        return False, False, "reviewer did not call record_review"
+                    trace("review:record_review", f"{verdict} -> {res.get('next_status')}: {validated[:140]}")
+                    return True, False, f"{verdict}: {validated}"
+                else:
+                    messages.append({"role": "tool", "tool_call_id": tc["id"], "content": f"error: unknown tool {tc['name']}"})
+        return False, False, "reviewer did not call record_review with a valid note"
     except RateLimitError as exc:
         trace("rate_limited", str(exc))
         return False, True, str(exc)
@@ -837,6 +924,7 @@ def main() -> int:
     ap.add_argument("--auto-approve-reporters", default=os.environ.get("PP_FACTORY_AUTO_APPROVE", "admin,roerick"), help="Comma-separated reporter usernames whose fixes auto-approve after mandatory AI review (others hold at needs_approval; pass '*' for all)")
     ap.add_argument("--max-attempts", type=int, default=2, help="Max review-bounce retries before escalating to needs_approval")
     ap.add_argument("--max-steps", type=int, default=28, help="Max LLM tool turns per fixer job")
+    ap.add_argument("--max-step-retries", type=int, default=2, help="Max fixer max_steps exhaustion attempts before escalating to needs_approval")
     ap.add_argument("--llm-base-url", default=os.environ.get("PP_FACTORY_LLM_URL", ""), help="Optional explicit OpenAI/Anthropic base URL")
     ap.add_argument("--llm-api-key", default=os.environ.get("PP_FACTORY_LLM_KEY", ""), help="Optional explicit API key")
     ap.add_argument("--poll", type=float, default=3.0, help="Idle poll interval seconds")
@@ -877,7 +965,7 @@ def main() -> int:
         if role == "review":
             ok, is_429, msg = run_reviewer_lane(client, job, args.llm_base_url, args.llm_api_key)
         else:
-            ok, is_429, msg = run_fixer_lane(client, job, args.llm_base_url, args.llm_api_key, args.max_steps)
+            ok, is_429, msg = run_fixer_lane(client, job, args.llm_base_url, args.llm_api_key, args.max_steps, args.max_step_retries)
         try:
             client.rpc(
                 "factory.release_slot",

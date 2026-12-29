@@ -73,7 +73,126 @@ def init_temp_git_repo(repo_dir: Path) -> str:
     return subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(repo_dir), capture_output=True, text=True, check=True).stdout.strip()
 
 
+def test_worker_speedups_and_guards() -> None:
+    """Verify deferred tcvm pack, capped max_steps requeue/escalation, and non-empty request_changes review notes."""
+    wmod = load_module("pp_factory_worker_mod", SCRIPT_DIR / "pp-factory-worker")
+
+    # 1. Capped max_steps exhaustion: attempt 1/2 -> requeue open; attempt 2/2 -> escalate needs_approval
+    st1, note1 = wmod.choose_max_steps_disposition({"events": []}, max_step_retries=2, model="deepseek", max_steps=28)
+    assert st1 == "open" and "attempt 1/2" in note1, (st1, note1)
+    st2, note2 = wmod.choose_max_steps_disposition(
+        {"events": [{"note": note1}]}, max_step_retries=2, model="syn", max_steps=28
+    )
+    assert st2 == "needs_approval" and "attempt 2/2" in note2 and "escalated" in note2, (st2, note2)
+
+    # 2. Reject empty or placeholder request_changes notes; accept concrete feedback & approve
+    for bad in ("", "   ", "request_changes", "Request Changes", "reject", "fix it"):
+        ok, err = wmod.validate_review_note("request_changes", bad)
+        assert not ok and "error:" in err, f"expected rejection for {bad!r}, got {(ok, err)}"
+    ok_good, clean_good = wmod.validate_review_note("request_changes", "Missing null check on railEl when collapsed.")
+    assert ok_good and "Missing null check" in clean_good
+    ok_app, _ = wmod.validate_review_note("approve", "Looks good")
+    assert ok_app
+
+    # 3. Deferred packing: 3 sequential patch_file calls invoke pack_changed_packages 0 times;
+    #    stage_and_snap invokes it ONCE; submit_fix after clean snap invokes it 0 extra times!
+    pack_calls: list[dict] = []
+    rpc_calls: list[tuple[str, dict]] = []
+
+    class FakeClient:
+        def rpc(self, method: str, params: dict | None = None):
+            params = params or {}
+            rpc_calls.append((method, params))
+            if method == "bugs.get":
+                return {"item": {"id": "FB-9999", "app": "pricklypear-os", "verdict": "bug", "severity": "medium", "status": "in_progress", "route": "/feedback", "viewport": "desktop", "title": "Test", "notes": "Test", "events": [], "attachments": []}}
+            if method == "factory.get_src":
+                if params.get("path"):
+                    return {"content": "-- line1\n-- line2\n-- line3\n"}
+                return {"src": {"git_sha": "deadbeef1234", "files": [{"path": "packages/pp_app_inspector/pp_app_inspector.tuna"}]}}
+            return {"ok": True}
+
+        def get_blob_bytes(self, _h: str):
+            return None
+
+        def put_png_blob(self, _name: str, _raw: bytes) -> str:
+            return "a" * 64
+
+    orig_call_llm = wmod.call_llm
+    orig_resolve = wmod.resolve_llm_config
+    orig_pack = wmod.pack_changed_packages
+    orig_snap = wmod.stage_and_snap
+    wmod._SRC_CACHE.clear()
+
+    turns = iter([
+        ("", [
+            {"id": "t1", "name": "patch_file", "args": {"path": "packages/pp_app_inspector/pp_app_inspector.tuna", "old_text": "-- line1", "new_text": "-- patch1"}},
+            {"id": "t2", "name": "patch_file", "args": {"path": "packages/pp_app_inspector/pp_app_inspector.tuna", "old_text": "-- line2", "new_text": "-- patch2"}},
+            {"id": "t3", "name": "patch_file", "args": {"path": "packages/pp_app_inspector/pp_app_inspector.tuna", "old_text": "-- line3", "new_text": "-- patch3"}},
+        ]),
+        ("", [{"id": "t4", "name": "stage_and_snap", "args": {"route": "/feedback"}}]),
+        ("", [{"id": "t5", "name": "submit_fix", "args": {"summary": "Batched 3 patches cleanly"}}]),
+    ])
+    try:
+        wmod.resolve_llm_config = lambda m, u, k: {"wire": "openai", "base_url": "http://mock", "api_key": "k", "model": m}
+        wmod.call_llm = lambda cfg, sys_p, msgs, tools, max_tokens=8192: next(turns)
+
+        def fake_pack(edited, out_dir, verify=True):
+            pack_calls.append(dict(edited))
+            return True, "packed ok", {}
+
+        wmod.pack_changed_packages = fake_pack
+        wmod.stage_and_snap = lambda ov, route="/", viewport="desktop", extra_steps=None, full_page=False: {
+            "ok": True, "route": route, "viewport": viewport, "png_bytes": b"\x89PNG\r\n\x1a\nfake",
+            "console_errors": [], "network_errors": [], "exceptions": [], "step_errors": [], "audit": {},
+        }
+
+        ok, is_429, summary = wmod.run_fixer_lane(
+            FakeClient(),
+            {"bug_id": "FB-9999", "model": "mock-model", "thread_id": "FB-9999"},
+            "", "", max_steps=10, max_step_retries=2,
+        )
+        assert ok and not is_429 and "Batched 3 patches" in summary
+        assert len(pack_calls) == 1, f"expected exactly 1 deferred pack call across 3 patches + snap + submit, got {len(pack_calls)}"
+        assert "-- patch1" in pack_calls[0]["packages/pp_app_inspector/pp_app_inspector.tuna"]
+        assert "-- patch3" in pack_calls[0]["packages/pp_app_inspector/pp_app_inspector.tuna"]
+
+        # 4. Reviewer rejects empty request_changes note and retries until concrete note is given
+        rev_turns = iter([
+            ("", [{"id": "r1", "name": "record_review", "args": {"verdict": "request_changes", "note": ""}}]),
+            ("", [{"id": "r2", "name": "record_review", "args": {"verdict": "request_changes", "note": "request_changes"}}]),
+            ("", [{"id": "r3", "name": "record_review", "args": {"verdict": "request_changes", "note": "Collapsed rail click handler still highlights previous app."}}]),
+        ])
+        wmod.call_llm = lambda cfg, sys_p, msgs, tools, max_tokens=2048: next(rev_turns)
+        rev_rpcs: list[dict] = []
+
+        class FakeRevClient(FakeClient):
+            def rpc(self, method: str, params: dict | None = None):
+                params = params or {}
+                if method == "factory.get_candidate":
+                    return {"candidate": {"attempt": 1, "model": "m1", "base_sha": "abc", "summary": "s", "diff": "+x"}}
+                if method == "factory.record_review":
+                    rev_rpcs.append(params)
+                    return {"ok": True, "next_status": "open"}
+                return super().rpc(method, params)
+
+        rok, r429, rmsg = wmod.run_reviewer_lane(
+            FakeRevClient(),
+            {"bug_id": "FB-9999", "model": "mock-rev", "thread_id": "FB-9999-review"},
+            "", "",
+        )
+        assert rok and not r429 and len(rev_rpcs) == 1
+        assert "Collapsed rail click handler" in rev_rpcs[0]["note"]
+    finally:
+        wmod.call_llm = orig_call_llm
+        wmod.resolve_llm_config = orig_resolve
+        wmod.pack_changed_packages = orig_pack
+        wmod.stage_and_snap = orig_snap
+
+    print("PASS 0: worker deferred tcvm pack, capped max_steps escalation, and non-empty request_changes guard verified")
+
+
 def run_all_tests() -> None:
+    test_worker_speedups_and_guards()
     rel_mod = load_module("pp_factory_release_mod", SCRIPT_DIR / "pp-factory-release")
     worker_run_mod = load_module("pp_erde_worker_run_mod", PP_ROOT / "deploy" / "pp-erde-worker-run")
 
