@@ -289,27 +289,35 @@ def _make_v1_torrent(name: str, data: bytes, announce: str, piece_length: int = 
 
 def seed_bt() -> None:
     dl_dir = SUITE_DIR / "bt-downloads"
+    seed_dir = SUITE_DIR / "bt-seed-data"
     tor_dir = SUITE_DIR / "bt-torrents"
-    marker = tor_dir / ".seeded"
+    marker = tor_dir / ".seeded-v2"
     if marker.exists():
-        print("[seed] bt-torrents already seeded")
+        print("[seed] bt-torrents already seeded (v2)")
         return
-    print("[seed] generating sample .torrent files and verified payloads for Tuna BT...")
+    print("[seed] generating sample .torrent files and verified seed payloads for Tuna BT...")
     dl_dir.mkdir(parents=True, exist_ok=True)
+    seed_dir.mkdir(parents=True, exist_ok=True)
     tor_dir.mkdir(parents=True, exist_ok=True)
 
+    # Clear legacy v1 pre-populated downloads so live downloads transfer fresh files into bt-downloads
+    for old_name in ("pricklypear-sample-pack.txt", "tuna-town-snapshot.bin"):
+        (dl_dir / old_name).unlink(missing_ok=True)
+
+    tracker_url = "http://127.0.0.1:16969/announce"
+
     sample1 = (b"Pricklypear OS Tree Calculus Sample Pack\n" * 1600)
-    (dl_dir / "pricklypear-sample-pack.txt").write_bytes(sample1)
+    (seed_dir / "pricklypear-sample-pack.txt").write_bytes(sample1)
     (tor_dir / "pricklypear-sample-pack.torrent").write_bytes(
-        _make_v1_torrent("pricklypear-sample-pack.txt", sample1, "http://tracker.pricklypear.rocks:6969/announce")
+        _make_v1_torrent("pricklypear-sample-pack.txt", sample1, tracker_url)
     )
 
     sample2 = bytes(((i * 73 + (i >> 5)) & 0xFF) for i in range(65536))
-    (dl_dir / "tuna-town-snapshot.bin").write_bytes(sample2)
+    (seed_dir / "tuna-town-snapshot.bin").write_bytes(sample2)
     (tor_dir / "tuna-town-snapshot.torrent").write_bytes(
-        _make_v1_torrent("tuna-town-snapshot.bin", sample2, "http://tracker.pricklypear.rocks:6969/announce")
+        _make_v1_torrent("tuna-town-snapshot.bin", sample2, tracker_url)
     )
-    marker.write_text("seeded\n", encoding="utf-8")
+    marker.write_text("seeded-v2\n", encoding="utf-8")
 
 
 def main() -> int:

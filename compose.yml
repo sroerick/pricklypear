@@ -19,6 +19,8 @@ services:
       target: web
     platform: linux/amd64
     restart: unless-stopped
+    networks:
+      - core-net
     ports:
       - "${PP_BIND_ADDR:-127.0.0.1}:${PP_PORT:-8080}:18080"
     environment:
@@ -35,6 +37,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18080/api/health"]
       interval: 10s
@@ -50,6 +54,10 @@ services:
       target: worker
     platform: linux/amd64
     restart: unless-stopped
+    # Isolated on worker-egress only (communicates with web strictly via CAS volume,
+    # never able to reach showcase or internal web HTTP ports over the network).
+    networks:
+      - worker-egress
     depends_on:
       pricklypear:
         condition: service_healthy
@@ -67,6 +75,8 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
 
   # -------------------------------------------------------------------------
   # Opt-in Automatic HTTPS Reverse Proxy (--profile tls)
@@ -75,6 +85,9 @@ services:
     image: caddy:2-alpine
     profiles: ["tls", "showcase"]
     restart: unless-stopped
+    networks:
+      - core-net
+      - showcase-net
     depends_on:
       pricklypear:
         condition: service_healthy
@@ -93,9 +106,21 @@ services:
       - ./docker/Caddyfile.docker:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
       - caddy-config:/config
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+    pids_limit: 128
+    mem_limit: 256m
 
   # -------------------------------------------------------------------------
   # Opt-in Pure-Tuna Showcase Apps (--profile showcase)
+  # Each app gets its own isolated volume and sits on internal-only showcase-net.
   # -------------------------------------------------------------------------
   showcase-office:
     image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
@@ -106,73 +131,106 @@ services:
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped
+    networks:
+      - showcase-net
     command: ["office"]
     volumes:
-      - pricklypear-suite:/suite
+      - suite-office:/suite
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
 
   showcase-forge:
     image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped
+    networks:
+      - showcase-net
     command: ["forge"]
     volumes:
-      - pricklypear-suite:/suite
+      - suite-forge:/suite
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
 
   showcase-mail:
     image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped
+    networks:
+      - showcase-net
     command: ["mail"]
     environment:
       PP_DOMAIN: "${PP_DOMAIN:-localhost}"
       PP_MAIL_USER: "${PP_MAIL_USER:-admin}"
-      PP_MAIL_PASS: "${PP_MAIL_PASS:-change-me-mail-pass}"
+      PP_MAIL_PASS: "${PP_MAIL_PASS:-}"
     volumes:
-      - pricklypear-suite:/suite
+      - suite-mail:/suite
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
 
   showcase-music:
     image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped
+    networks:
+      - showcase-net
     command: ["music"]
     volumes:
-      - pricklypear-suite:/suite
+      - suite-music:/suite
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
 
   showcase-bt:
     image: ${PP_IMAGE_SHOWCASE:-ghcr.io/sroerick/pricklypear:showcase}
     platform: linux/amd64
     profiles: ["showcase"]
     restart: unless-stopped
+    networks:
+      - showcase-net
     command: ["bt"]
     volumes:
-      - pricklypear-suite:/suite
+      - suite-bt:/suite
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+
+networks:
+  core-net:
+    driver: bridge
+  worker-egress:
+    driver: bridge
+  showcase-net:
+    driver: bridge
+    internal: true
 
 volumes:
   pricklypear-data:
   pricklypear-vault:
-  pricklypear-suite:
+  suite-office:
+  suite-forge:
+  suite-mail:
+  suite-music:
+  suite-bt:
   caddy-data:
   caddy-config:

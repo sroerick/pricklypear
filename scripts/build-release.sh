@@ -38,23 +38,29 @@ install -m 0755 "$ROOT/deploy/seed-showcase.py" "$STAGE/bin/seed-showcase.py"
 
 echo "==> Packaging deploy configs and systemd units..."
 for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-erde-worker.service pricklypear-erde-worker.timer \
-         tuna-office.service tuna-git.service tuna-maild.service tuna-music.service tuna-bt.service; do
+         tuna-office.service tuna-git.service tuna-maild.service tuna-music.service tuna-bt.service tuna-bt-demo.service; do
   install -m 0644 "$ROOT/deploy/$f" "$STAGE/deploy/$f"
 done
+install -m 0755 "$ROOT/deploy/bt-demo-swarm.py" "$STAGE/deploy/bt-demo-swarm.py"
 
-echo "==> Packaging 16 minimal base .tpack bundles..."
+echo "==> Packaging 21 minimal base .tpack bundles..."
 copy_base() {
   local name="$1"; shift
   local src
   src="$(pick_file "$@")"
-  cp -f "$src" "$STAGE/tpacks/$name"
+  install -m 0644 "$src" "$STAGE/tpacks/$name"
 }
 
 copy_base core_std.tpack         "$LIBS/core_std.tpack"         "$VENDOR/tpacks/core_std.tpack"
+copy_base core_bytes.tpack       "$LIBS/core_bytes.tpack"       "$VENDOR/tpacks/core_bytes.tpack"
 copy_base core_llm.tpack         "$LIBS/core_llm.tpack"         "$VENDOR/tpacks/core_llm.tpack"
 copy_base compiler.tpack         "$SEED/compiler.tpack"         "$VENDOR/tpacks/compiler.tpack"
 copy_base compiler-package.tpack "$SEED/compiler-package.tpack" "$VENDOR/tpacks/compiler-package.tpack"
 copy_base tcvm_crypto_aead.tpack "$ROOT/bundles/tcvm_crypto_aead.tpack"
+copy_base pp_cas_sync.tpack      "$ROOT/bundles/pp_cas_sync.tpack"
+copy_base pp_bugs.tpack          "$ROOT/bundles/pp_bugs.tpack"
+copy_base pp_drive.tpack         "$ROOT/bundles/pp_drive.tpack"
+copy_base pp_htmx.tpack          "$ROOT/bundles/pp_htmx.tpack"
 copy_base tcvm_pricklypear.tpack "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" "$VENDOR/tpacks/tcvm_pricklypear.tpack"
 copy_base pp_os_runtime.tpack    "$ROOT/bundles/pp_os_runtime.tpack"
 for ef in core_journal core_grants tcvm_erde_prompt tcvm_erde_turn tcvm_erde_park tcvm_erde_schedule tcvm_erde_thread tcvm_erde_runner; do
@@ -63,7 +69,7 @@ done
 copy_base pp_os_erde_worker.tpack "$ROOT/bundles/pp_os_erde_worker.tpack"
 
 echo "==> Packaging opt-in catalog .tpack bundles..."
-cp -f "$ROOT/bundles/pp_app_inspector.tpack" "$STAGE/catalog/pp_app_inspector.tpack"
+install -m 0644 "$ROOT/bundles/pp_app_inspector.tpack" "$STAGE/catalog/pp_app_inspector.tpack"
 for pair in \
   "demo_plugin.tpack:$TSH_V0/plugins/demo_plugin.tpack" \
   "tcvm_lang_forth.tpack:$TPACK_REPOS/tcvm-lang-forth/bundles/tcvm_lang_forth.tpack" \
@@ -78,9 +84,9 @@ do
   cname="${pair%%:*}"
   csrc="${pair#*:}"
   if [[ -f "$csrc" ]]; then
-    cp -f "$csrc" "$STAGE/catalog/$cname"
+    install -m 0644 "$csrc" "$STAGE/catalog/$cname"
   elif [[ -f "$VENDOR/catalog/$cname" ]]; then
-    cp -f "$VENDOR/catalog/$cname" "$STAGE/catalog/$cname"
+    install -m 0644 "$VENDOR/catalog/$cname" "$STAGE/catalog/$cname"
   fi
 done
 
@@ -91,8 +97,11 @@ install -m 0755 "$(pick_file "$TPACK_REPOS/tcvm-mail-mta/tuna-maild" "$VENDOR/su
 install -m 0755 "$(pick_file "$REPO_ROOT/tuna-music/tuna-music" "$VENDOR/suite/bin/tuna-music")" "$STAGE/suite/bin/tuna-music"
 install -m 0755 "$(pick_file "$TPACK_REPOS/tcvm-bt-client/tuna-bt" "$VENDOR/suite/bin/tuna-bt")" "$STAGE/suite/bin/tuna-bt"
 
+# Normalize permissions and strip group/other write bits before archiving
+chmod -R go-w "$STAGE"
+
 mkdir -p "$ROOT/dist"
 OUT="$ROOT/dist/pricklypear-os-release.tar.gz"
-tar -C "$STAGE" -czf "$OUT" .
+tar -C "$STAGE" --owner=0 --group=0 --numeric-owner -czf "$OUT" .
 (cd "$ROOT/dist" && sha256sum pricklypear-os-release.tar.gz > pricklypear-os-release.tar.gz.sha256)
 ls -lh "$OUT" "${OUT}.sha256"

@@ -9,22 +9,32 @@ The public web server (`pricklypear-os.service`, user `pricklypear`) holds ONLY
 the X25519 public key in CAS and can never decrypt any user's profile key.
 
 For each user with a pending Erde CAS thread:
+  - Validates `base_url` against the approved HTTPS LLM provider allowlist and
+    validates `key_env` strictly before loading or injecting ANY secret.
   - If `llm_cfg.key_env` is `USER:<slot>`, fetches ONLY the sealed ciphertext
     envelope from CAS, unseals it in memory using `vault.key` (verifying
+    `version == "v1"`, non-zero X25519 shared secret, and
     `AAD = "pp-key:v1:<user>:<slot>"`), and passes it strictly via child env
     `TCVM_VAULT_USER_KEY=<secret>` into `tcvm call --authority worker`.
-  - Otherwise loads host fallback keys from `llm.env` as `TCVM_VAULT_*`.
+  - Otherwise injects ONLY the single authorized `TCVM_VAULT_<key_env>` entry
+    from `llm.env` / process env (never dumping all host keys into the child).
   - Inside `tcvm`, Law-2 `$VAULT` isolation ensures Tuna code and LLM prompts
     never see the plaintext secret and `_scrub_vault` scrubs HTTP responses.
 """
 
 from __future__ import annotations
 
+import datetime
+import fcntl
 import hashlib
 import json
 import os
+import re
+import stat
+import struct
 import subprocess
 import sys
+import urllib.parse
 
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
@@ -36,6 +46,589 @@ TCVM = os.environ.get("PP_TCVM_BIN", "/usr/local/bin/tcvm")
 STORE = os.environ.get("PP_STORE_DIR", "/var/lib/pricklypear/store")
 VAULT_KEY_PATH = os.environ.get("PP_VAULT_KEY", "/etc/pricklypear/vault.key")
 LLM_ENV_PATH = os.environ.get("PP_LLM_ENV", "/etc/pricklypear/llm.env")
+
+ALLOWED_LLM_HOSTS = frozenset({
+    "api.synthetic.new",
+    "api.openai.com",
+    "api.anthropic.com",
+    "openrouter.ai",
+    "generativelanguage.googleapis.com",
+})
+
+KEY_ENV_RE = re.compile(r"^(?:USER:[a-z0-9_-]{1,32}|[A-Z][A-Z0-9_]{0,63})$")
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Worker execution chain packages ALWAYS booted into system/main (must match read-only .tpack on disk)
+REQUIRED_WORKER_PACKAGES: dict[str, str] = {
+    "pp_os_erde_worker.tpack": "pkg/pp_os_erde_worker",
+    "tcvm_erde_runner.tpack": "pkg/tcvm_erde_runner",
+    "tcvm_erde_thread.tpack": "pkg/tcvm_erde_thread",
+    "tcvm_erde_turn.tpack": "core/erde_turn",
+    "tcvm_erde_prompt.tpack": "core/erde_prompt",
+    "tcvm_erde_park.tpack": "core/erde_park",
+    "tcvm_erde_schedule.tpack": "core/erde_schedule",
+    "core_journal.tpack": "core/journal",
+    "core_grants.tpack": "core/grants",
+    "core_llm.tpack": "core/llm",
+    "core_std.tpack": "core/std",
+    "core_bytes.tpack": "core/bytes",
+    "compiler.tpack": "core/compiler",
+    "compiler-package.tpack": "core/compiler-package",
+}
+
+# Optional / additional base packages verified whenever present on disk and/or in system/main
+OPTIONAL_TRUSTED_PACKAGES: dict[str, str] = {
+    "core_json.tpack": "core/json",
+    "core_crypto.tpack": "core/crypto",
+    "tcvm_pp_notes.tpack": "pkg/tcvm_pp_notes",
+    "tcvm_pp_onetree.tpack": "pkg/tcvm_pp_onetree",
+    "pp_os_runtime.tpack": "pkg/pp_os_runtime",
+    "tcvm_pricklypear.tpack": "pkg/tcvm_pricklypear",
+    "tcvm_crypto_aead.tpack": "pkg/tcvm_crypto_aead",
+    "pp_cas_sync.tpack": "pkg/pp_cas_sync",
+    "pp_bugs.tpack": "pkg/pp_bugs",
+    "pp_drive.tpack": "pkg/pp_drive",
+    "pp_htmx.tpack": "pkg/pp_htmx",
+}
+
+WORKER_OPTIONAL_PKG_NAMES = frozenset({
+    "core/json",
+    "pkg/tcvm_pp_notes",
+    "pkg/tcvm_pp_onetree",
+})
+
+PROTECTED_DEF_PREFIXES = (
+    "pp_os_erde_",
+    "pp_os_vault_",
+    "erde_",
+    "tcvm_erde_",
+    "llm_",
+    "journal_",
+    "grant_",
+    "notes_",
+    "onetree_",
+    "compile_",
+)
+
+
+class WorkerImageIntegrityError(RuntimeError):
+    """Raised when system/main or worker-chain packages fail fail-closed integrity checks."""
+
+
+def log_err(event: str, **fields: object) -> None:
+    rec = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "level": "error",
+        "event": event,
+    }
+    rec.update(fields)
+    print(json.dumps(rec, sort_keys=True), file=sys.stderr)
+
+
+def log_critical(event: str, **fields: object) -> None:
+    rec = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "level": "CRITICAL",
+        "event": event,
+    }
+    rec.update(fields)
+    print(json.dumps(rec, sort_keys=True), file=sys.stderr)
+
+
+def _read_regular_nofollow(path: str, max_bytes: int = 32 * 1024 * 1024) -> bytes:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise WorkerImageIntegrityError(f"cannot open {path}: {exc}") from exc
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise WorkerImageIntegrityError(f"not a regular file: {path}")
+        if fst.st_size > max_bytes:
+            raise WorkerImageIntegrityError(f"file exceeds size limit ({fst.st_size}B): {path}")
+        with os.fdopen(fd, "rb") as fp:
+            fd = -1
+            return fp.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _parse_tpk3(data: bytes, verify_merkle: bool = False) -> tuple[int, bytes, list[tuple]]:
+    if len(data) < 44 or data[:4] != b"TPK3":
+        raise WorkerImageIntegrityError("invalid TPK3 magic or truncated header")
+    ncount, root_id = struct.unpack(">II", data[4:12])
+    header_hash = data[12:44]
+    if root_id > ncount:
+        raise WorkerImageIntegrityError(f"TPK3 root_id {root_id} exceeds ncount {ncount}")
+    nodes: list[tuple] = [None] * (ncount + 1)  # type: ignore[list-item]
+    nodes[0] = ("l",)
+    pos = 44
+    limit = len(data)
+    for nid in range(1, ncount + 1):
+        if pos >= limit:
+            raise WorkerImageIntegrityError("truncated TPK3 node table")
+        tag = data[pos]
+        pos += 1
+        if tag == 1:
+            shift = 0
+            a = 0
+            while True:
+                if pos >= limit or shift > 28:
+                    raise WorkerImageIntegrityError("bad TPK3 varint")
+                b = data[pos]
+                pos += 1
+                a |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if a > ncount:
+                raise WorkerImageIntegrityError(f"TPK3 stem child {a} out of range")
+            nodes[nid] = ("s", a)
+        elif tag == 2:
+            shift = 0
+            a = 0
+            while True:
+                if pos >= limit or shift > 28:
+                    raise WorkerImageIntegrityError("bad TPK3 varint")
+                b = data[pos]
+                pos += 1
+                a |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            shift = 0
+            c = 0
+            while True:
+                if pos >= limit or shift > 28:
+                    raise WorkerImageIntegrityError("bad TPK3 varint")
+                b = data[pos]
+                pos += 1
+                c |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if a > ncount or c > ncount:
+                raise WorkerImageIntegrityError(f"TPK3 fork child ({a}, {c}) out of range")
+            nodes[nid] = ("f", a, c)
+        else:
+            raise WorkerImageIntegrityError(f"invalid TPK3 node tag {tag}")
+    if pos != limit:
+        raise WorkerImageIntegrityError(f"trailing bytes in TPK3 chunk ({limit - pos})")
+
+    if verify_merkle:
+        hashes: list[bytes | None] = [None] * (ncount + 1)
+        hashes[0] = hashlib.sha256(b"\x00").digest()
+        visiting = bytearray(ncount + 1)
+        stk: list[tuple[int, bool]] = [(root_id, False)]
+        while stk:
+            nid, done = stk.pop()
+            if hashes[nid] is not None:
+                continue
+            nd = nodes[nid]
+            if done:
+                visiting[nid] = 0
+                if nd[0] == "s":
+                    ha = hashes[nd[1]]
+                    assert ha is not None
+                    hashes[nid] = hashlib.sha256(b"\x01" + ha).digest()
+                else:
+                    ha = hashes[nd[1]]
+                    hb = hashes[nd[2]]
+                    assert ha is not None and hb is not None
+                    hashes[nid] = hashlib.sha256(b"\x02" + ha + hb).digest()
+            else:
+                if visiting[nid]:
+                    raise WorkerImageIntegrityError("cycle detected in TPK3 DAG")
+                visiting[nid] = 1
+                stk.append((nid, True))
+                if nd[0] == "s":
+                    if hashes[nd[1]] is None:
+                        stk.append((nd[1], False))
+                else:
+                    if hashes[nd[1]] is None:
+                        stk.append((nd[1], False))
+                    if hashes[nd[2]] is None:
+                        stk.append((nd[2], False))
+        if hashes[root_id] != header_hash:
+            raise WorkerImageIntegrityError(
+                f"TPK3 Merkle root mismatch: computed {hashes[root_id].hex() if hashes[root_id] else 'none'} "
+                f"!= header {header_hash.hex()}"
+            )
+    return root_id, header_hash, nodes
+
+
+def _tpk3_decode_bytes(nodes: list[tuple], nid: int) -> bytes | None:
+    out = bytearray()
+    cur = nid
+    steps = 0
+    while True:
+        steps += 1
+        if steps > 65536:
+            return None
+        nd = nodes[cur]
+        if nd[0] == "l":
+            return bytes(out)
+        if nd[0] != "f":
+            return None
+        bcur = nd[1]
+        bit = 0
+        acc = 0
+        while True:
+            bnd = nodes[bcur]
+            if bnd[0] == "l":
+                break
+            if bnd[0] != "f" or bit >= 8:
+                return None
+            h = nodes[bnd[1]]
+            if h[0] == "l":
+                pass
+            elif h[0] == "s" and h[1] == 0:
+                acc |= 1 << bit
+            else:
+                return None
+            bcur = bnd[2]
+            bit += 1
+        out.append(acc)
+        cur = nd[2]
+
+
+def _tpk3_unpack_pkg_meta(nodes: list[tuple], root_id: int) -> tuple[str, set[str]]:
+    # Fork("pkg", Fork(name, Fork(ver, Fork(deps, Fork(spec, defs_kv)))))
+    n0 = nodes[root_id]
+    if n0[0] != "f" or _tpk3_decode_bytes(nodes, n0[1]) != b"pkg":
+        raise WorkerImageIntegrityError("chunk root is not a TPK3 pkg")
+    n1 = nodes[n0[2]]
+    if n1[0] != "f":
+        raise WorkerImageIntegrityError("malformed pkg tuple (missing name)")
+    raw_name = _tpk3_decode_bytes(nodes, n1[1])
+    if raw_name is None:
+        raise WorkerImageIntegrityError("malformed pkg name bytes")
+    pkg_name = raw_name.decode("utf-8", errors="strict")
+
+    n2 = nodes[n1[2]]  # ver
+    if n2[0] != "f":
+        raise WorkerImageIntegrityError(f"malformed pkg tuple in {pkg_name}")
+    n3 = nodes[n2[2]]  # deps
+    if n3[0] != "f":
+        raise WorkerImageIntegrityError(f"malformed pkg tuple in {pkg_name}")
+    n4 = nodes[n3[2]]  # spec, defs_kv
+    if n4[0] != "f":
+        raise WorkerImageIntegrityError(f"malformed pkg tuple in {pkg_name}")
+    defs_cur = n4[2]
+
+    def_names: set[str] = set()
+    guard = 0
+    while nodes[defs_cur][0] == "f":
+        guard += 1
+        if guard > 65536:
+            raise WorkerImageIntegrityError(f"unbounded defs list in {pkg_name}")
+        pair = nodes[nodes[defs_cur][1]]
+        if pair[0] == "f":
+            dname = _tpk3_decode_bytes(nodes, pair[1])
+            if dname is not None:
+                def_names.add(dname.decode("utf-8", errors="replace"))
+        defs_cur = nodes[defs_cur][2]
+    return pkg_name, def_names
+
+
+def _discover_trusted_tpack_dirs() -> tuple[list[str], list[str]]:
+    env_dirs = os.environ.get("PP_TRUSTED_TPACKS_DIR", "").strip()
+    if env_dirs:
+        dirs = [d for d in env_dirs.split(os.pathsep) if d and os.path.isdir(d)]
+        if not dirs:
+            raise WorkerImageIntegrityError(
+                f"PP_TRUSTED_TPACKS_DIR set but no valid directory found: {env_dirs!r}"
+            )
+        return dirs, []
+
+    if os.path.isdir("/opt/pricklypear-os/tpacks"):
+        extra: list[str] = []
+        if os.path.isdir("/opt/pricklypear-os/catalog"):
+            extra.append("/opt/pricklypear-os/catalog")
+        plugins_dir = "/var/lib/pricklypear/plugins"
+        if os.path.isdir(plugins_dir):
+            try:
+                pst = os.stat(plugins_dir)
+                if pst.st_uid == 0 and (pst.st_mode & 0o022) == 0:
+                    extra.append(plugins_dir)
+            except OSError:
+                pass
+        return ["/opt/pricklypear-os/tpacks"], extra
+
+    script_dir = os.path.dirname(os.path.realpath(__file__))
+    root = os.path.dirname(script_dir)
+    repo_root = os.path.dirname(root)
+    tuna_native = os.environ.get("TUNA_NATIVE", os.path.join(repo_root, "tuna-native"))
+    tpack_repos = os.environ.get("TPACK_REPOS", os.path.join(repo_root, "tpack-repos"))
+    candidates = [
+        os.path.join(root, "bundles"),
+        os.path.join(tuna_native, "libraries"),
+        os.path.join(tuna_native, "seed"),
+        os.path.join(tpack_repos, "tcvm-erde", "bundles"),
+        os.path.join(tpack_repos, "tcvm-pp-notes", "bundles"),
+        os.path.join(tpack_repos, "tcvm-pp-onetree", "bundles"),
+        os.path.join(tpack_repos, "tcvm-pricklypear", "bundles"),
+    ]
+    primary = [d for d in candidates if os.path.isdir(d)]
+    if not primary:
+        raise WorkerImageIntegrityError(
+            "cannot locate immutable read-only .tpack directory "
+            "(checked PP_TRUSTED_TPACKS_DIR, /opt/pricklypear-os/tpacks, and dev repo layout)"
+        )
+    return primary, []
+
+
+def _read_tpack_header_and_sha(path: str) -> tuple[str, str]:
+    data = _read_regular_nofollow(path)
+    if len(data) < 44 or data[:4] != b"TPK3":
+        raise WorkerImageIntegrityError(f"trusted bundle is not valid TPK3: {path}")
+    return data[12:44].hex(), hashlib.sha256(data).hexdigest()
+
+
+def verify_worker_image_integrity(store_dir: str) -> dict[str, str]:
+    """Fail-closed verification that CAS `system/main` matches read-only trusted worker bundles.
+
+    Prevents a compromised web process (which has write access to `store_dir`) from
+    tampering with `system/main`, injecting overlay definitions, or swapping/shadowing
+    worker-chain packages to hijack `--authority worker`.
+    """
+    primary_dirs, extra_dirs = _discover_trusted_tpack_dirs()
+
+    # 1. Index expected root hashes & file SHA-256 digests from immutable read-only .tpack files
+    expected_by_pkg: dict[str, tuple[str, str, str]] = {}  # pkg_name -> (root_hash, file_sha256, path)
+    extra_trusted_by_hash: dict[str, str] = {}  # root_hash -> file_sha256
+
+    def find_bundle(fname: str) -> str | None:
+        for d in primary_dirs:
+            p = os.path.join(d, fname)
+            if os.path.isfile(p):
+                return p
+        return None
+
+    missing_required: list[str] = []
+    for fname, pkg_name in REQUIRED_WORKER_PACKAGES.items():
+        path = find_bundle(fname)
+        if path is None:
+            missing_required.append(fname)
+            continue
+        root_h, file_sha = _read_tpack_header_and_sha(path)
+        expected_by_pkg[pkg_name] = (root_h, file_sha, path)
+
+    if missing_required:
+        raise WorkerImageIntegrityError(
+            f"missing required trusted on-disk .tpack bundles: {', '.join(sorted(missing_required))}"
+        )
+
+    for fname, pkg_name in OPTIONAL_TRUSTED_PACKAGES.items():
+        path = find_bundle(fname)
+        if path is not None:
+            root_h, file_sha = _read_tpack_header_and_sha(path)
+            expected_by_pkg[pkg_name] = (root_h, file_sha, path)
+
+    for d in extra_dirs:
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fname in entries:
+            if not fname.endswith(".tpack"):
+                continue
+            p = os.path.join(d, fname)
+            if not os.path.isfile(p):
+                continue
+            try:
+                rh, fsha = _read_tpack_header_and_sha(p)
+                extra_trusted_by_hash[rh] = fsha
+            except WorkerImageIntegrityError:
+                continue
+
+    # 2. Read & cryptographically verify <store_dir>/roots/system_2fmain.root -> TPK3 image root
+    root_file = os.path.join(store_dir, "roots", "system_2fmain.root")
+    root_h = _read_regular_nofollow(root_file, max_bytes=256).decode("ascii", errors="strict").strip()
+    if not HEX64_RE.fullmatch(root_h):
+        raise WorkerImageIntegrityError(f"invalid system/main root hash: {root_h!r}")
+
+    image_chunk_path = os.path.join(store_dir, "chunks", root_h[:2], f"{root_h}.tpack")
+    image_data = _read_regular_nofollow(image_chunk_path)
+    img_root_id, img_header_hash, img_nodes = _parse_tpk3(image_data, verify_merkle=True)
+    if img_header_hash.hex() != root_h:
+        raise WorkerImageIntegrityError(
+            f"system/main chunk header hash {img_header_hash.hex()} != root {root_h}"
+        )
+
+    # 3. Unpack Fork("image", Fork(core_pkgs_kv, Fork(overlay_defs_kv, prev)))
+    top = img_nodes[img_root_id]
+    if top[0] != "f" or _tpk3_decode_bytes(img_nodes, top[1]) != b"image":
+        raise WorkerImageIntegrityError("system/main root is not a TPK3 image")
+    body = img_nodes[top[2]]
+    if body[0] != "f":
+        raise WorkerImageIntegrityError("malformed system/main image body")
+    core_pkgs_cur = body[1]
+    tail = img_nodes[body[2]]
+    if tail[0] != "f":
+        raise WorkerImageIntegrityError("malformed system/main image tail")
+    overlay_defs_id = tail[1]
+    if overlay_defs_id != 0:
+        raise WorkerImageIntegrityError(
+            "refusing to run worker: system/main contains non-empty overlay_defs overrides"
+        )
+
+    # 4. Walk core_pkgs_kv and reject malformed or duplicate package definitions
+    image_pkgs: dict[str, str] = {}
+    guard = 0
+    while img_nodes[core_pkgs_cur][0] == "f":
+        guard += 1
+        if guard > 256:
+            raise WorkerImageIntegrityError("system/main core_pkgs list exceeds safety limit")
+        entry = img_nodes[img_nodes[core_pkgs_cur][1]]
+        if entry[0] != "f":
+            raise WorkerImageIntegrityError("malformed package entry in system/main")
+        raw_pname = _tpk3_decode_bytes(img_nodes, entry[1])
+        raw_phash = _tpk3_decode_bytes(img_nodes, entry[2])
+        if raw_pname is None or raw_phash is None:
+            raise WorkerImageIntegrityError("unreadable package entry in system/main")
+        pname = raw_pname.decode("utf-8", errors="strict")
+        phash = raw_phash.decode("ascii", errors="strict")
+        if not HEX64_RE.fullmatch(phash):
+            raise WorkerImageIntegrityError(f"invalid package hash for {pname!r}: {phash!r}")
+        if pname in image_pkgs:
+            raise WorkerImageIntegrityError(f"duplicate package definition in system/main: {pname!r}")
+        image_pkgs[pname] = phash
+        core_pkgs_cur = img_nodes[core_pkgs_cur][2]
+    if img_nodes[core_pkgs_cur][0] != "l":
+        raise WorkerImageIntegrityError("non-canonical list terminator in system/main core_pkgs")
+
+    # 5. Require every worker-chain package to be present with its exact expected Merkle root hash
+    for req_pkg in REQUIRED_WORKER_PACKAGES.values():
+        exp_h, _, _ = expected_by_pkg[req_pkg]
+        got_h = image_pkgs.get(req_pkg)
+        if got_h is None:
+            raise WorkerImageIntegrityError(
+                f"required worker-chain package missing from system/main: {req_pkg}"
+            )
+        if got_h != exp_h:
+            raise WorkerImageIntegrityError(
+                f"worker-chain package hash mismatch for {req_pkg}: "
+                f"store={got_h} != expected={exp_h}"
+            )
+
+    # 6. Verify every chunk referenced by system/main against read-only disk (or inspect extra plugins)
+    for pname, phash in image_pkgs.items():
+        chunk_path = os.path.join(store_dir, "chunks", phash[:2], f"{phash}.tpack")
+        chunk_data = _read_regular_nofollow(chunk_path)
+        if len(chunk_data) < 44 or chunk_data[:4] != b"TPK3":
+            raise WorkerImageIntegrityError(f"package chunk {pname} ({phash}) is not valid TPK3")
+        if chunk_data[12:44].hex() != phash:
+            raise WorkerImageIntegrityError(
+                f"package chunk header hash mismatch for {pname}: "
+                f"{chunk_data[12:44].hex()} != {phash}"
+            )
+        chunk_sha = hashlib.sha256(chunk_data).hexdigest()
+
+        if pname in expected_by_pkg:
+            exp_h, exp_sha, _ = expected_by_pkg[pname]
+            if phash != exp_h:
+                raise WorkerImageIntegrityError(
+                    f"trusted package hash mismatch for {pname}: store={phash} != expected={exp_h}"
+                )
+            if chunk_sha != exp_sha:
+                # Fallback to full Merkle verification if encoding differs from on-disk bytes
+                prid, phdr, pnodes = _parse_tpk3(chunk_data, verify_merkle=True)
+                if phdr.hex() != exp_h:
+                    raise WorkerImageIntegrityError(f"tampered chunk for {pname}: {phash}")
+                inner_name, _ = _tpk3_unpack_pkg_meta(pnodes, prid)
+                if inner_name != pname:
+                    raise WorkerImageIntegrityError(
+                        f"package name mismatch in chunk {phash}: {inner_name!r} != {pname!r}"
+                    )
+        elif pname in WORKER_OPTIONAL_PKG_NAMES:
+            raise WorkerImageIntegrityError(
+                f"worker-adjacent package {pname} present in system/main without trusted on-disk .tpack"
+            )
+        elif phash in extra_trusted_by_hash and chunk_sha == extra_trusted_by_hash[phash]:
+            # Verified read-only catalog/plugin bundle
+            continue
+        else:
+            # Extra/opt-in package not in read-only base/catalog dirs: full Merkle + anti-shadowing check
+            prid, phdr, pnodes = _parse_tpk3(chunk_data, verify_merkle=True)
+            if phdr.hex() != phash:
+                raise WorkerImageIntegrityError(f"tampered extra chunk for {pname}: {phash}")
+            inner_name, def_names = _tpk3_unpack_pkg_meta(pnodes, prid)
+            if inner_name != pname:
+                raise WorkerImageIntegrityError(
+                    f"extra package name spoofing: image={pname!r} != chunk={inner_name!r}"
+                )
+            if inner_name in expected_by_pkg or inner_name in WORKER_OPTIONAL_PKG_NAMES:
+                raise WorkerImageIntegrityError(
+                    f"extra package spoofs protected package name: {inner_name!r}"
+                )
+            for dname in def_names:
+                if dname.startswith(PROTECTED_DEF_PREFIXES):
+                    raise WorkerImageIntegrityError(
+                        f"untrusted package {pname!r} attempts to shadow protected worker def {dname!r}"
+                    )
+
+    return image_pkgs
+
+
+def validate_base_url(base_url: str | None) -> bool:
+    if not isinstance(base_url, str) or not (8 < len(base_url) <= 256):
+        return False
+    for ch in base_url:
+        code = ord(ch)
+        if code <= 32 or code >= 127 or ch in "#\\@?":
+            return False
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.scheme != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in ALLOWED_LLM_HOSTS:
+        return False
+    if ".." in (parsed.path or ""):
+        return False
+    return True
+
+
+def validate_key_env(key_env: str | None) -> bool:
+    return isinstance(key_env, str) and bool(KEY_ENV_RE.fullmatch(key_env))
+
+
+def read_vault_private_key(path: str) -> str:
+    st = os.stat(path)
+    if not stat.S_ISREG(st.st_mode):
+        raise PermissionError(f"vault key is not a regular file: {path}")
+    if (st.st_mode & 0o077) != 0:
+        raise PermissionError(
+            f"refusing to load vault key {path} with insecure mode "
+            f"{oct(stat.S_IMODE(st.st_mode))}; expected 0600"
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode) or (fst.st_mode & 0o077) != 0:
+            raise PermissionError(
+                f"refusing to load vault key {path} with insecure mode "
+                f"{oct(stat.S_IMODE(fst.st_mode))}; expected 0600"
+            )
+        with os.fdopen(fd, "r", encoding="utf-8") as fp:
+            fd = -1
+            return fp.read().strip()
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def load_host_vault_env(path: str) -> dict[str, str]:
@@ -62,6 +655,8 @@ def load_host_vault_env(path: str) -> dict[str, str]:
 
 
 def unseal_envelope(priv_hex: str, env_doc: dict, expected_user: str, expected_slot: str) -> str:
+    if env_doc.get("version") != "v1":
+        raise ValueError(f"unsupported sealed envelope version: {env_doc.get('version')!r}")
     priv = X25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex.strip()))
     host_pub = priv.public_key().public_bytes_raw()
     if env_doc.get("host_pub_hex", "").lower() != host_pub.hex():
@@ -72,13 +667,21 @@ def unseal_envelope(priv_hex: str, env_doc: dict, expected_user: str, expected_s
     eph_pub = bytes.fromhex(env_doc["eph_pub_hex"])
     nonce = bytes.fromhex(env_doc["nonce_hex"])
     ct = bytes.fromhex(env_doc["ct_hex"])
+    if len(eph_pub) != 32:
+        raise ValueError("sealed envelope eph_pub invalid length")
+    if len(nonce) != 12:
+        raise ValueError("sealed envelope nonce invalid length")
     shared = priv.exchange(X25519PublicKey.from_public_bytes(eph_pub))
+    if not any(shared):
+        raise ValueError("sealed envelope produced all-zero X25519 shared secret")
     aead_key = hashlib.sha256(b"pp-sealed-key:v1:" + shared + eph_pub + host_pub).digest()
     pt = ChaCha20Poly1305(aead_key).decrypt(nonce, ct, expected_aad)
     return pt.decode("utf-8")
 
 
 def tcvm_call(authority: str, def_name: str, arg: str, extra_env: dict[str, str] | None = None) -> str:
+    if authority == "worker":
+        verify_worker_image_integrity(STORE)
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")}
     if extra_env:
         env.update(extra_env)
@@ -95,22 +698,80 @@ def tcvm_call(authority: str, def_name: str, arg: str, extra_env: dict[str, str]
     return res.stdout.strip()
 
 
-def drain_user(user: str, key_env: str) -> str:
+def fail_pending(user: str, reason: str) -> None:
+    payload = json.dumps({"user": user, "reason": reason})
+    try:
+        tcvm_call("data", "pp_os_erde_worker_fail_pending", payload)
+    except Exception as exc:
+        log_err("fail_pending_error", user=user, reason=reason, error=str(exc))
+
+
+def resolve_user_llm_cfg(user: str, key_env: str, base_url: str | None) -> tuple[str, str]:
+    eff_key_env = key_env or ""
+    eff_base_url = base_url or ""
+    if eff_base_url and eff_key_env:
+        return eff_key_env, eff_base_url
+    raw = tcvm_call("data", "pp_os_erde_worker_get_llm_cfg", user)
+    doc = json.loads(raw)
+    if doc.get("ok"):
+        if not eff_base_url:
+            eff_base_url = str(doc.get("base_url", ""))
+        if not eff_key_env:
+            eff_key_env = str(doc.get("key_env", ""))
+    return eff_key_env, eff_base_url
+
+
+def drain_user(user: str, key_env: str, base_url: str | None = None) -> str:
+    eff_key_env, eff_base_url = resolve_user_llm_cfg(user, key_env, base_url)
+
+    if not validate_key_env(eff_key_env):
+        log_err("invalid_key_env", user=user)
+        fail_pending(user, "invalid_key_env")
+        return f"err:{user}:invalid_key_env"
+
+    if not validate_base_url(eff_base_url):
+        log_err("disallowed_base_url", user=user, base_url=eff_base_url)
+        fail_pending(user, "disallowed_base_url")
+        return f"err:{user}:disallowed_base_url"
+
     vault_env: dict[str, str] = {}
-    if key_env.startswith("USER:"):
-        slot = key_env[5:].strip().lower()
+    if eff_key_env.startswith("USER:"):
+        slot = eff_key_env[5:]
         if not os.path.isfile(VAULT_KEY_PATH):
+            log_err("missing_vault_key", user=user, slot=slot)
+            fail_pending(user, "missing_vault_key")
             return f"err:{user}:missing_vault_key"
+        try:
+            priv_hex = read_vault_private_key(VAULT_KEY_PATH)
+        except PermissionError as exc:
+            log_err("insecure_vault_key_perms", user=user, error=str(exc))
+            fail_pending(user, "insecure_vault_key_perms")
+            return f"err:{user}:insecure_vault_key_perms"
+
         raw = tcvm_call("data", "pp_os_vault_get_sealed", f"{user}:{slot}")
         doc = json.loads(raw)
         if not doc.get("ok"):
-            return f"err:{user}:sealed_key_{doc.get('error', 'missing')}"
-        with open(VAULT_KEY_PATH, "r", encoding="utf-8") as fp:
-            priv_hex = fp.read().strip()
-        secret = unseal_envelope(priv_hex, doc, user, slot)
+            err_tag = f"sealed_key_{doc.get('error', 'missing')}"
+            log_err(err_tag, user=user, slot=slot)
+            fail_pending(user, err_tag)
+            return f"err:{user}:{err_tag}"
+        try:
+            secret = unseal_envelope(priv_hex, doc, user, slot)
+        except Exception as exc:
+            log_err("unseal_failed", user=user, slot=slot, error=str(exc))
+            fail_pending(user, "unseal_failed")
+            return f"err:{user}:unseal_failed"
         vault_env["TCVM_VAULT_USER_KEY"] = secret
     else:
-        vault_env.update(load_host_vault_env(LLM_ENV_PATH))
+        target_var = "TCVM_VAULT_" + eff_key_env
+        host_env = load_host_vault_env(LLM_ENV_PATH)
+        secret = host_env.get(target_var, "")
+        host_env.clear()
+        if not secret:
+            log_err("missing_host_key", user=user, key_env=eff_key_env)
+            fail_pending(user, "missing_host_key")
+            return f"err:{user}:missing_host_key"
+        vault_env[target_var] = secret
 
     try:
         return tcvm_call("worker", "pp_os_erde_worker_tick", user, extra_env=vault_env)
@@ -119,20 +780,28 @@ def drain_user(user: str, key_env: str) -> str:
 
 
 def cmd_init_vault(key_path: str, pub_path: str) -> int:
-    if not os.path.isfile(key_path):
+    if not os.path.exists(key_path):
         priv = X25519PrivateKey.generate()
         priv_hex = priv.private_bytes_raw().hex()
         pub_hex = priv.public_key().public_bytes_raw().hex()
         os.makedirs(os.path.dirname(key_path) or ".", exist_ok=True)
-        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(priv_hex + "\n")
+        fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fst = os.fstat(fd)
+            if (fst.st_mode & 0o077) != 0:
+                raise PermissionError(f"failed to enforce 0600 on {key_path}")
+            with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                fd = -1
+                fp.write(priv_hex + "\n")
+        finally:
+            if fd >= 0:
+                os.close(fd)
         with open(pub_path, "w", encoding="utf-8") as fp:
             fp.write(pub_hex + "\n")
         os.chmod(pub_path, 0o644)
     else:
-        with open(key_path, "r", encoding="utf-8") as fp:
-            priv_hex = fp.read().strip()
+        priv_hex = read_vault_private_key(key_path)
         priv = X25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
         pub_hex = priv.public_key().public_bytes_raw().hex()
         with open(pub_path, "w", encoding="utf-8") as fp:
@@ -145,13 +814,18 @@ def cmd_init_vault(key_path: str, pub_path: str) -> int:
 
 
 def cmd_unseal_test(user: str, slot: str) -> int:
+    if os.environ.get("PP_ALLOW_UNSEAL_TEST") != "1":
+        print(
+            "ERROR: --unseal-test is disabled; set PP_ALLOW_UNSEAL_TEST=1 to enable.",
+            file=sys.stderr,
+        )
+        return 2
     raw = tcvm_call("data", "pp_os_vault_get_sealed", f"{user}:{slot}")
     doc = json.loads(raw)
     if not doc.get("ok"):
         print(raw)
         return 1
-    with open(VAULT_KEY_PATH, "r", encoding="utf-8") as fp:
-        priv_hex = fp.read().strip()
+    priv_hex = read_vault_private_key(VAULT_KEY_PATH)
     pt = unseal_envelope(priv_hex, doc, user, slot)
     print(pt)
     return 0
@@ -165,19 +839,50 @@ def main() -> int:
     if len(sys.argv) >= 4 and sys.argv[1] == "--unseal-test":
         return cmd_unseal_test(sys.argv[2], sys.argv[3])
 
-    raw = tcvm_call("data", "pp_os_vault_list_users", "")
-    doc = json.loads(raw)
-    users = doc.get("users", [])
-    ran = []
-    for u in users:
-        if int(u.get("pending_count", 0)) > 0:
-            res = drain_user(u["user"], u.get("key_env", ""))
-            ran.append(f"{u['user']}:{res}")
-    if ran:
-        print(" ".join(ran))
-    else:
-        print("idle")
-    return 0
+    lock_path = os.path.join(STORE, ".erde-worker.lock")
+    lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("busy")
+            return 0
+
+        try:
+            verify_worker_image_integrity(STORE)
+        except WorkerImageIntegrityError as exc:
+            log_critical("worker_image_integrity_failed", store=STORE, error=str(exc))
+            return 1
+
+        raw = tcvm_call("data", "pp_os_vault_list_users", "")
+        doc = json.loads(raw)
+        users = doc.get("users", [])
+        ran = []
+        for u in users:
+            uname = u.get("user", "")
+            if not uname:
+                continue
+            try:
+                if int(u.get("pending_count", 0)) > 0:
+                    res = drain_user(uname, u.get("key_env", ""), u.get("base_url"))
+                    ran.append(f"{uname}:{res}")
+            except WorkerImageIntegrityError as exc:
+                log_critical("worker_image_integrity_failed", store=STORE, user=uname, error=str(exc))
+                return 1
+            except Exception as exc:
+                log_err("drain_user_error", user=uname, error=str(exc))
+                ran.append(f"{uname}:err:exception")
+        if ran:
+            print(" ".join(ran))
+        else:
+            print("idle")
+        return 0
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(lock_fd)
 
 
 if __name__ == "__main__":

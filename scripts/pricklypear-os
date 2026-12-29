@@ -36,6 +36,8 @@ cmd_build() {
 
   env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
     --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    --dep "$LIBS/core_crypto.tpack" \
     pkg/tcvm_crypto_aead 0.2.0 \
     "$TPACK_REPOS/tcvm-crypto-aead/packages/tcvm_crypto_aead/tcvm_crypto_aead.tuna" \
     "$ROOT/bundles/tcvm_crypto_aead.tpack" \
@@ -52,10 +54,52 @@ cmd_build() {
 
   env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
     --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    pkg/pp_cas_sync 0.1.0 \
+    "$ROOT/packages/pp_cas_sync/pp_cas_sync.tuna" \
+    "$ROOT/bundles/pp_cas_sync.tpack" \
+    > "$ROOT/bundles/pp_cas_sync.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_cas_sync.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    pkg/pp_bugs 0.1.0 \
+    "$ROOT/packages/pp_bugs/pp_bugs.tuna" \
+    "$ROOT/bundles/pp_bugs.tpack" \
+    > "$ROOT/bundles/pp_bugs.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_bugs.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    pkg/pp_drive 0.1.0 \
+    "$ROOT/packages/pp_drive/pp_drive.tuna" \
+    "$ROOT/bundles/pp_drive.tpack" \
+    > "$ROOT/bundles/pp_drive.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_drive.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    pkg/pp_htmx 0.1.0 \
+    "$ROOT/packages/pp_htmx/pp_htmx.tuna" \
+    "$ROOT/bundles/pp_htmx.tpack" \
+    > "$ROOT/bundles/pp_htmx.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_htmx.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
     --dep "$LIBS/core_json.tpack" \
     --dep "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
     --dep "$ROOT/bundles/tcvm_crypto_aead.tpack" \
+    --dep "$ROOT/bundles/pp_cas_sync.tpack" \
+    --dep "$ROOT/bundles/pp_bugs.tpack" \
+    --dep "$ROOT/bundles/pp_drive.tpack" \
+    --dep "$ROOT/bundles/pp_htmx.tpack" \
     pkg/pp_os_runtime 0.7.0 \
     "$ROOT/packages/pp_os_runtime/pp_os_runtime.tuna" \
     "$ROOT/bundles/pp_os_runtime.tpack" \
@@ -79,10 +123,16 @@ cmd_build() {
 minimal_base_tpacks() {
   local list=(
     "$LIBS/core_std.tpack"
+    "$LIBS/core_bytes.tpack"
+    "$LIBS/core_crypto.tpack"
     "$LIBS/core_llm.tpack"
     "$SEED/compiler.tpack"
     "$SEED/compiler-package.tpack"
     "$ROOT/bundles/tcvm_crypto_aead.tpack"
+    "$ROOT/bundles/pp_cas_sync.tpack"
+    "$ROOT/bundles/pp_bugs.tpack"
+    "$ROOT/bundles/pp_drive.tpack"
+    "$ROOT/bundles/pp_htmx.tpack"
     "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack"
     "$ROOT/bundles/pp_os_runtime.tpack"
     "$ERDE_BUNDLES/core_journal.tpack"
@@ -115,7 +165,7 @@ cmd_boot() {
   for extra in "$@"; do
     local abs
     abs="$(realpath "$extra")"
-    if ! grep -Fxq "$abs" "$store/extra_tpacks.list" 2>/dev/null; then
+    if ! grep -Fxq -- "$abs" "$store/extra_tpacks.list" 2>/dev/null; then
       printf '%s\n' "$abs" >> "$store/extra_tpacks.list"
       tpacks+=("$abs")
     fi

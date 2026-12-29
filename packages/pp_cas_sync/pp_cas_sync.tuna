@@ -1,0 +1,501 @@
+-- pkg/pp_cas_sync: Pure-Tuna TPK3 CAS Object Codec & Merkle Sync Engine (caps [store]).
+-- Encodes/decodes live Tree Calculus values in canonical TPK3 binary format
+-- (byte-identical to `tcvm` on-disk `<store>/chunks/<xx>/<hash>.tpack` files),
+-- verifies SHA-256 Merkle hashes on ingest, and extracts linked CAS refs.
+
+import "core/std" [
+  list_rev, list_len, bytes_len, bytes_at, bytes_slice, bytes_starts_with,
+  bytes_cmp, bytes_join, bytes_trim, int_band, int_shr, int_shl, int_bor
+]
+import "core/bytes" [
+  byte_of, u32_be, read_u32_be, hex_encode, hex_decode,
+  base64_encode, base64_decode
+]
+
+-- ============================================================================
+-- 1. Constants, Hex64 Validation & Whitespace Stripping
+-- ============================================================================
+
+def tpk3_max_bytes = 2097152
+def tpk3_max_nodes = 262144
+
+def is_hex_lower_byte b =
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+
+export def pp_cas_sync_is_hex64 s =
+  if bytes_len s != 64 then false
+  else
+    let rec go i =
+      cond
+      | i >= 64 -> true
+      | is_hex_lower_byte (bytes_at s i) -> go (i + 1)
+      | _ -> false
+    in
+    go 0
+
+def strip_b64_ws s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at s i in
+      if b == 32 || b == 9 || b == 10 || b == 13 then go (i + 1) acc
+      else go (i + 1) (byte_of b :: acc)
+  in
+  go 0 []
+
+-- ============================================================================
+-- 2. O(log N) Radix Trie & Cycle-Safe TPK3 Decoder
+-- ============================================================================
+
+def trie_empty = <>
+
+def rec trie_get t k =
+  match t with
+  | <> -> <"none" |>
+  | <"t" | v, l, r> ->
+      (cond
+       | k == 0 -> v
+       | int_band k 1 == 0 -> trie_get l (int_shr k 1)
+       | _ -> trie_get r (int_shr k 1))
+  | _ -> <"none" |>
+
+def rec trie_set t k val =
+  if k == 0 then
+    match t with
+    | <"t" | _, l, r> -> <"t" | <"some" | val>, l, r>
+    | _ -> <"t" | <"some" | val>, <>, <>>
+  else
+    let bit = int_band k 1 in
+    let k2 = int_shr k 1 in
+    match t with
+    | <"t" | v, l, r> ->
+        if bit == 0 then <"t" | v, trie_set l k2 val, r>
+        else <"t" | v, l, trie_set r k2 val>
+    | _ ->
+        if bit == 0 then <"t" | <"none" |>, trie_set <> k2 val, <>>
+        else <"t" | <"none" |>, <>, trie_set <> k2 val>
+
+def read_varint bs pos limit =
+  let rec go p shift acc =
+    if p >= limit || shift > 28 then <"err" | "bad_varint">
+    else
+      let b = bytes_at bs p in
+      let acc2 = acc + int_shl (int_band b 127) shift in
+      if int_band b 128 == 0 then <"ok" | acc2, p + 1>
+      else go (p + 1) (shift + 7) acc2
+  in
+  go pos 0 0
+
+def write_varint n =
+  let rec go v acc =
+    let lo = int_band v 127 in
+    let rest = int_shr v 7 in
+    if rest == 0 then bytes_join "" (list_rev (byte_of lo :: acc))
+    else go rest (byte_of (int_bor lo 128) :: acc)
+  in
+  go n []
+
+def node_of tbl id =
+  if id == 0 then <"l" |>
+  else
+    match trie_get tbl id with
+    | <"some" | nd> -> nd
+    | _ -> <"l" |>
+
+def parse_one_node bs pos limit ncount =
+  let tag = bytes_at bs pos in
+  match tag with
+  | 1 ->
+      (match read_varint bs (pos + 1) limit with
+       | <"ok" | a, p2> ->
+           if a >= 0 && a <= ncount then <"ok" | <"s" | a>, p2>
+           else <"err" | "ref_out_of_range">
+       | err -> err)
+  | 2 ->
+      (match read_varint bs (pos + 1) limit with
+       | <"ok" | a, p2> ->
+           (match read_varint bs p2 limit with
+            | <"ok" | b, p3> ->
+                if a >= 0 && a <= ncount && b >= 0 && b <= ncount then
+                  <"ok" | <"f" | a, b>, p3>
+                else <"err" | "ref_out_of_range">
+            | err -> err)
+       | err -> err)
+  | _ -> <"err" | "invalid_tpk3_tag">
+
+def parse_tpk3_nodes bs ncount =
+  let limit = bytes_len bs in
+  let rec go id pos tbl =
+    cond
+    | id > ncount && pos == limit -> <"ok" | tbl>
+    | id > ncount -> <"err" | "trailing_bytes">
+    | pos >= limit -> <"err" | "truncated_tpk3">
+    | _ ->
+        (match parse_one_node bs pos limit ncount with
+         | <"ok" | nd, p2> -> go (id + 1) p2 (trie_set tbl id nd)
+         | err -> err)
+  in
+  go 1 44 trie_empty
+
+def memo_val memo id =
+  match trie_get memo id with
+  | <"some" | <"d" | x>> -> x
+  | _ -> <>
+
+def hydrate_root tbl root_id =
+  let rec loop stk memo =
+    match stk with
+    | [] -> <"ok" | memo_val memo root_id>
+    | <"v" | id> :: rest ->
+        if id == 0 then loop rest (trie_set memo 0 (<"d" | <>>))
+        else
+          (match trie_get memo id with
+           | <"some" | <"d" | _>> -> loop rest memo
+           | <"some" | <"g" |>> -> <"err" | "cycle_in_tpk3">
+           | _ ->
+               let m1 = trie_set memo id (<"g" |>) in
+               (match node_of tbl id with
+                | <"l" |> -> loop rest (trie_set memo id (<"d" | <>>))
+                | <"s" | a> -> loop (<"v" | a> :: <"ps" | id, a> :: rest) m1
+                | <"f" | a, b> -> loop (<"v" | a> :: <"v" | b> :: <"pf" | id, a, b> :: rest) m1))
+    | <"ps" | id, a> :: rest ->
+        let va = memo_val memo a in
+        loop rest (trie_set memo id (<"d" | <va>>))
+    | <"pf" | id, a, b> :: rest ->
+        let va = memo_val memo a in
+        let vb = memo_val memo b in
+        loop rest (trie_set memo id (<"d" | <va, vb>>))
+    | _ :: rest -> loop rest memo
+  in
+  loop [<"v" | root_id>] trie_empty
+
+def decode_tpk3_body bs ncount root_id =
+  cond
+  | ncount < 0 || root_id < 0 || root_id > ncount -> <"err" | "invalid_tpk3_bounds">
+  | ncount > tpk3_max_nodes -> <"err" | "tpk3_too_large">
+  | _ ->
+      let hdr_hex = hex_encode (bytes_slice bs 12 32) in
+      let? tbl = parse_tpk3_nodes bs ncount in
+      let? tr = hydrate_root tbl root_id in
+      let actual = prim("tree.hash", tr) in
+      if actual == hdr_hex then <"ok" | actual, tr>
+      else <"err" | "hash_mismatch">
+
+export def pp_cas_sync_tpk3_decode bs =
+  let n = bytes_len bs in
+  cond
+  | n > tpk3_max_bytes -> <"err" | "tpk3_too_large">
+  | n < 44 || not (bytes_starts_with "TPK3" bs) -> <"err" | "invalid_tpk3_header">
+  | _ ->
+      (match <read_u32_be bs 4, read_u32_be bs 8> with
+       | << "ok" | ncount>, <"ok" | root_id>> -> decode_tpk3_body bs ncount root_id
+       | _ -> <"err" | "invalid_tpk3_header">)
+
+-- ============================================================================
+-- 3. Canonical TPK3 Encoder (Strictly Merkle-Hash Sorted, Byte-Identical)
+-- ============================================================================
+
+def rec hbst_mem h tbl =
+  match tbl with
+  | <> -> false
+  | <"b" | k, _, l, r> ->
+      let c = bytes_cmp h k in
+      (cond
+       | c == 0 -> true
+       | c < 0 -> hbst_mem h l
+       | _ -> hbst_mem h r)
+  | _ -> false
+
+def rec hbst_set h val tbl =
+  match tbl with
+  | <> -> <"b" | h, val, <>, <>>
+  | <"b" | k, v, l, r> ->
+      let c = bytes_cmp h k in
+      (cond
+       | c == 0 -> <"b" | k, val, l, r>
+       | c < 0 -> <"b" | k, v, hbst_set h val l, r>
+       | _ -> <"b" | k, v, l, hbst_set h val r>)
+  | _ -> <"b" | h, val, <>, <>>
+
+def hash_or_empty t =
+  if t == <> then "" else prim("tree.hash", t)
+
+def collect_step t rest seen =
+  match t with
+  | <> -> <rest, seen>
+  | <a> ->
+      let h = prim("tree.hash", t) in
+      if hbst_mem h seen then <rest, seen>
+      else <a :: rest, hbst_set h (<"s" | hash_or_empty a>) seen>
+  | <a, b> ->
+      let h = prim("tree.hash", t) in
+      if hbst_mem h seen then <rest, seen>
+      else <a :: b :: rest, hbst_set h (<"f" | hash_or_empty a, hash_or_empty b>) seen>
+
+def collect_nodes root_tree =
+  let rec go stk seen =
+    match stk with
+    | [] -> seen
+    | t :: rest ->
+        let <s1, seen1> = collect_step t rest seen in
+        go s1 seen1
+  in
+  go [root_tree] <>
+
+def rec number_bst tbl next_id =
+  match tbl with
+  | <> -> <<>, next_id>
+  | <"b" | k, desc, l, r> ->
+      let <l1, id1> = number_bst l next_id in
+      let <r1, id2> = number_bst r (id1 + 1) in
+      << "b" | k, <id1, desc>, l1, r1 >, id2>
+  | _ -> <<>, next_id>
+
+def rec hbst_get_id h tbl =
+  match tbl with
+  | <> -> 0
+  | <"b" | k, <id, _>, l, r> ->
+      let c = bytes_cmp h k in
+      (cond
+       | c == 0 -> id
+       | c < 0 -> hbst_get_id h l
+       | _ -> hbst_get_id h r)
+  | _ -> 0
+
+def id_of_hash idmap h =
+  if h == "" then 0 else hbst_get_id h idmap
+
+def encode_one_node idmap desc =
+  match desc with
+  | <"s" | ha> ->
+      bytes_join "" [byte_of 1; write_varint (id_of_hash idmap ha)]
+  | <"f" | ha, hb> ->
+      bytes_join "" [byte_of 2; write_varint (id_of_hash idmap ha); write_varint (id_of_hash idmap hb)]
+  | _ -> ""
+
+def rec emit_bst_inorder idmap tbl acc =
+  match tbl with
+  | <> -> acc
+  | <"b" | _, <_, desc>, l, r> ->
+      let acc1 = emit_bst_inorder idmap r acc in
+      let chunk = encode_one_node idmap desc in
+      emit_bst_inorder idmap l (chunk :: acc1)
+  | _ -> acc
+
+export def pp_cas_sync_tpk3_encode root_tree =
+  let seen = collect_nodes root_tree in
+  let <numbered, next_id> = number_bst seen 1 in
+  let ncount = next_id - 1 in
+  let rh = prim("tree.hash", root_tree) in
+  let rid = id_of_hash numbered (hash_or_empty root_tree) in
+  let raw_hash = match hex_decode rh with | <"ok" | bs> -> bs | _ -> "" in
+  let hdr = bytes_join "" ["TPK3"; u32_be ncount; u32_be rid; raw_hash] in
+  let body = bytes_join "" (emit_bst_inorder numbered numbered []) in
+  hdr ++ body
+
+-- ============================================================================
+-- 4. Embedded Hex64 CAS Reference Extractor (O(N) DAG walk)
+-- ============================================================================
+
+def decode_hex_byte t =
+  let rec go cur shift acc =
+    match cur with
+    | <> ->
+        if is_hex_lower_byte acc then <"some" | acc> else <"none" |>
+    | <bit, rest> ->
+        if shift >= 8 then <"none" |>
+        else
+          (match bit with
+           | <> -> go rest (shift + 1) acc
+           | <<>> -> go rest (shift + 1) (int_bor acc (int_shl 1 shift))
+           | _ -> <"none" |>)
+    | _ -> <"none" |>
+  in
+  go t 0 0
+
+def try_read_hex64 t =
+  let rec go cur cnt acc =
+    if cnt == 64 then
+      match cur with
+      | <> -> <"some" | bytes_join "" (list_rev acc)>
+      | _ -> <"none" |>
+    else
+      match cur with
+      | <hd, tl> ->
+          (match decode_hex_byte hd with
+           | <"some" | b> -> go tl (cnt + 1) (byte_of b :: acc)
+           | _ -> <"none" |>)
+      | _ -> <"none" |>
+  in
+  go t 0 []
+
+def store_has_hash h =
+  match prim("store.get", h) with
+  | <true, _> -> true
+  | _ -> false
+
+def extract_fork_step self_h t a b rest vis2 found acc =
+  match try_read_hex64 t with
+  | <"some" | cand> ->
+      if cand != self_h && not (hbst_mem cand found) && store_has_hash cand then
+        <rest, vis2, hbst_set cand 1 found, cand :: acc>
+      else
+        <rest, vis2, found, acc>
+  | _ -> <a :: b :: rest, vis2, found, acc>
+
+def extract_node_step self_h t rest visited found acc =
+  match t with
+  | <> -> <rest, visited, found, acc>
+  | <a> ->
+      let h = prim("tree.hash", t) in
+      if hbst_mem h visited then <rest, visited, found, acc>
+      else <a :: rest, hbst_set h 1 visited, found, acc>
+  | <a, b> ->
+      let h = prim("tree.hash", t) in
+      if hbst_mem h visited then <rest, visited, found, acc>
+      else extract_fork_step self_h t a b rest (hbst_set h 1 visited) found acc
+
+export def pp_cas_sync_extract_refs root_tree =
+  match root_tree with
+  | <"pp_drive_chunk" | _> -> []
+  | <"pp_blob" | _, _> -> []
+  | _ ->
+      let self_h = prim("tree.hash", root_tree) in
+      let rec go stk visited found acc =
+        match stk with
+        | [] -> list_rev acc
+        | t :: rest ->
+            let <s2, v2, f2, a2> = extract_node_step self_h t rest visited found acc in
+            go s2 v2 f2 a2
+      in
+      go [root_tree] <> <> []
+
+-- ============================================================================
+-- 5. Store-Backed CAS Object Sync Primitives (caps [store])
+-- ============================================================================
+
+export def pp_cas_sync_get_object hex_hash =
+  let h = bytes_trim hex_hash in
+  if not (pp_cas_sync_is_hex64 h) then <"err" | "bad_hash">
+  else
+    match prim("store.get", h) with
+    | <true, tr> -> <"ok" | pp_cas_sync_tpk3_encode tr>
+    | _ -> <"err" | "not_found">
+
+export def pp_cas_sync_get_object_b64 hex_hash =
+  match pp_cas_sync_get_object hex_hash with
+  | <"ok" | bs> -> <"ok" | base64_encode bs>
+  | err -> err
+
+export def pp_cas_sync_put_object_raw bs =
+  match pp_cas_sync_tpk3_decode bs with
+  | <"err" | e> -> <"err" | e>
+  | <"ok" | expected_hex, tr> ->
+      let stored_hex = prim("store.put", tr) in
+      if stored_hex == expected_hex then <"ok" | stored_hex>
+      else <"err" | "store_hash_mismatch">
+
+export def pp_cas_sync_put_object_b64 b64 =
+  let clean = strip_b64_ws b64 in
+  if clean == "" then <"err" | "empty_payload">
+  else
+    match base64_decode clean with
+    | <"err" | _> -> <"err" | "invalid_base64">
+    | <"ok" | bs> -> pp_cas_sync_put_object_raw bs
+
+export def pp_cas_sync_object_refs hex_hash =
+  let h = bytes_trim hex_hash in
+  if not (pp_cas_sync_is_hex64 h) then <"err" | "bad_hash">
+  else
+    match prim("store.get", h) with
+    | <true, tr> -> <"ok" | pp_cas_sync_extract_refs tr>
+    | _ -> <"err" | "not_found">
+
+-- ============================================================================
+-- 6. Verification Specs (`tcvm verify`)
+-- ============================================================================
+
+def test_roundtrip val =
+  let bs = pp_cas_sync_tpk3_encode val in
+  match pp_cas_sync_tpk3_decode bs with
+  | <"ok" | h, tr> -> tr == val && h == prim("tree.hash", val)
+  | _ -> false
+
+def test_tamper_rejected val =
+  let bs = pp_cas_sync_tpk3_encode val in
+  let b12 = bytes_at bs 12 in
+  let flipped = if b12 == 0 then 1 else 0 in
+  let bad = bytes_slice bs 0 12 ++ byte_of flipped ++ bytes_slice bs 13 (bytes_len bs - 13) in
+  match pp_cas_sync_tpk3_decode bad with
+  | <"err" | "hash_mismatch"> -> true
+  | _ -> false
+
+def test_roundtrip_primitives _ =
+  test_roundtrip <>
+  && test_roundtrip (<<>>)
+  && test_roundtrip (<"hello">)
+  && test_roundtrip (<[1; 2; 3]>)
+
+def test_roundtrip_record _ =
+  test_roundtrip (<{ id = "FB-0001"; tags = ["cas"; "sync"]; n = 99 }>)
+
+def test_tamper_all _ =
+  test_tamper_rejected (<{ a = 1; b = "ok" }>)
+  && (match pp_cas_sync_tpk3_decode "nope" with | <"err" | _> -> true | _ -> false)
+
+def zero_hash_32 =
+  match hex_decode "0000000000000000000000000000000000000000000000000000000000000000" with
+  | <"ok" | bs> -> bs
+  | _ -> ""
+
+def test_cyclic_rejected _ =
+  let self_cycle = bytes_join "" [
+    "TPK3"; u32_be 1; u32_be 1; zero_hash_32; byte_of 1; byte_of 1
+  ] in
+  let mutual_cycle = bytes_join "" [
+    "TPK3"; u32_be 2; u32_be 1; zero_hash_32; byte_of 1; byte_of 2; byte_of 1; byte_of 1
+  ] in
+  let too_many_nodes = bytes_join "" [
+    "TPK3"; u32_be 300000; u32_be 1; zero_hash_32
+  ] in
+  bytes_len self_cycle == 46
+  && pp_cas_sync_tpk3_decode self_cycle == <"err" | "cycle_in_tpk3">
+  && pp_cas_sync_tpk3_decode mutual_cycle == <"err" | "cycle_in_tpk3">
+  && pp_cas_sync_tpk3_decode too_many_nodes == <"err" | "tpk3_too_large">
+
+def test_store_sync_roundtrip_step _ =
+  let child = { kind = "bug_event"; msg = "initial report"; seq = 1 } in
+  let child_h = prim("store.put", child) in
+  let parent = { id = "FB-0001"; head = child_h; tags = ["ux"; "cas"] } in
+  let parent_h = prim("store.put", parent) in
+  let? b64 = pp_cas_sync_get_object_b64 parent_h in
+  let? h2 = pp_cas_sync_put_object_b64 b64 in
+  match pp_cas_sync_object_refs parent_h with
+  | <"ok" | refs> -> <"ok" | h2 == parent_h && refs == [child_h]>
+  | _ -> <"ok" | false>
+
+def test_store_sync_roundtrip _ =
+  match test_store_sync_roundtrip_step <> with
+  | <"ok" | true> -> true
+  | _ -> false
+
+spec pp_cas_sync_tpk3_encode
+  "Canonical TPK3 round-trip, tamper rejection, and cycle/cap rejection for arbitrary Tree Calculus values."
+  status implemented
+  caps []
+  accept "round-trips Leaf, Stem, strings, and lists" =
+    test_roundtrip_primitives <>
+  accept "round-trips nested records" =
+    test_roundtrip_record <>
+  accept "rejects corrupt header hash and bad magic" =
+    test_tamper_all <>
+  accept "rejects 46-byte cyclic TPK3, mutual cycles, and oversized node counts" =
+    test_cyclic_rejected <>
+
+spec pp_cas_sync_put_object_b64
+  "Store-backed base64 TPK3 put/get round-trip and linked CAS reference extraction."
+  status implemented
+  caps [store]
+  accept [store] "exports, re-ingests, and extracts referenced CAS hashes" =
+    test_store_sync_roundtrip <>

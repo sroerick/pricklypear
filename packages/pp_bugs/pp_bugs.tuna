@@ -1,0 +1,916 @@
+-- pkg/pp_bugs: CAS-Native Bug & Human Feedback Engine (caps [store]).
+-- Unifies Pricklypear OS web feedback (`/feedback`, `/api/feedback`, floating
+-- drawer) and structured QA / UI-review reports (`bugctl.py`, `run_review.py`)
+-- into a single content-addressed Merkle DAG under `data/bugs/index`:
+--   - Index root `data/bugs/index`: atomic reload-merge-CAS loop (zero lost updates).
+--   - Per-ticket immutable event chain (`created`, `status_changed`, `commented`,
+--     `attachment_added`) stored via `store.put` and linked by `prev` hex64 hash.
+--   - Genesis hash cached on index entry so >512 events never lose genesis metadata.
+--   - Binary attachments (PNG screenshots, logs) stored as separate CAS blobs
+--     `<"pp_blob" | mime, raw_bytes>` referenced only by hash + metadata.
+--   - Automatic one-time lazy migration from legacy `data/feedback/items`.
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold,
+  bytes_len, bytes_at, bytes_slice, bytes_split_once, bytes_join,
+  bytes_trim, int_to_bytes, ascii_lower
+]
+import "core/bytes" [byte_of, base64_decode]
+import "core/json" [
+  json_parse, json_encode, json_get, json_as_str, json_as_arr, json_as_obj,
+  jobj, jstr, jint, jbool, jarr, jget_str, jget_int, jget_arr
+]
+
+-- ============================================================================
+-- 1. Constants, Validation, Normalization & Pure Helpers
+-- ============================================================================
+
+export def pp_bugs_index_root = "data/bugs/index"
+def pp_bugs_legacy_items_root = "data/feedback/items"
+def pp_bugs_legacy_seq_root = "data/feedback/seq"
+def pp_bugs_clock_root = "os/clock_ns"
+
+def max_title_len = 256
+def max_text_len = 16384
+def max_list_items = 64
+def max_attachments = 16
+def max_blob_bytes = 1048576
+def max_b64_bytes = 1400000
+def max_mime_len = 128
+
+def is_hex_lower_byte b =
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+
+export def pp_bugs_is_hex64 s =
+  if bytes_len s != 64 then false
+  else
+    let rec go i =
+      cond
+      | i >= 64 -> true
+      | is_hex_lower_byte (bytes_at s i) -> go (i + 1)
+      | _ -> false
+    in
+    go 0
+
+def strip_b64_ws s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at s i in
+      if b == 32 || b == 9 || b == 10 || b == 13 then go (i + 1) acc
+      else go (i + 1) (byte_of b :: acc)
+  in
+  go 0 []
+
+def mime_valid m =
+  let n = bytes_len m in
+  if n == 0 || n > max_mime_len then false
+  else
+    let rec go i =
+      cond
+      | i >= n -> true
+      | bytes_at m i < 32 || bytes_at m i >= 127 -> false
+      | _ -> go (i + 1)
+    in
+    go 0
+
+def pad4 n =
+  let s = int_to_bytes n in
+  match bytes_len s with
+  | 1 -> "000" ++ s
+  | 2 -> "00" ++ s
+  | 3 -> "0" ++ s
+  | _ -> s
+
+export def pp_bugs_norm_verdict v =
+  match ascii_lower (bytes_trim v) with
+  | "on_track" | "on-track" | "approve" | "approved" | "good" -> "on_track"
+  | "needs_polish" | "needs-polish" | "polish" | "changes" | "needs_changes" -> "needs_polish"
+  | "idea" | "suggestion" | "feature" -> "idea"
+  | _ -> "bug"
+
+export def pp_bugs_norm_severity s =
+  match ascii_lower (bytes_trim s) with
+  | "blocker" -> "blocker"
+  | "high" -> "high"
+  | "low" -> "low"
+  | "nit" -> "nit"
+  | _ -> "medium"
+
+export def pp_bugs_norm_status s =
+  match ascii_lower (bytes_trim s) with
+  | "open" -> "open"
+  | "triaged" -> "triaged"
+  | "fixed" -> "fixed"
+  | "verified" -> "verified"
+  | "approved" -> "approved"
+  | "wontfix" -> "wontfix"
+  | _ -> "open"
+
+def default_title verdict notes =
+  let trimmed = bytes_trim notes in
+  if bytes_len trimmed == 0 then
+    match verdict with
+    | "on_track" -> "On the right track"
+    | "needs_polish" -> "Needs polish"
+    | "idea" -> "Feature idea"
+    | _ -> "Issue reported"
+  else
+    let first_ln = match bytes_split_once "\n" trimmed with
+      | <"some" | a, _> -> bytes_trim a
+      | _ -> trimmed
+    in
+    if bytes_len first_ln <= 72 then first_ln else bytes_slice first_ln 0 72
+
+def last_dot_pos name =
+  let n = bytes_len name in
+  let rec go i =
+    cond
+    | i <= 0 -> -1
+    | bytes_at name i == 46 -> i
+    | _ -> go (i - 1)
+  in
+  if n <= 1 then -1 else go (n - 1)
+
+def guess_mime name =
+  let low = ascii_lower (bytes_trim name) in
+  let dot = last_dot_pos low in
+  if dot <= 0 then "application/octet-stream"
+  else
+    match bytes_slice low dot (bytes_len low - dot) with
+    | ".png" -> "image/png"
+    | ".jpg" | ".jpeg" -> "image/jpeg"
+    | ".webp" -> "image/webp"
+    | ".svg" -> "image/svg+xml"
+    | ".json" -> "application/json"
+    | ".txt" | ".log" | ".md" -> "text/plain; charset=utf-8"
+    | _ -> "application/octet-stream"
+
+def jstr_or key obj fallback =
+  match jget_str key obj with
+  | <"some" | s> -> s
+  | _ -> fallback
+
+def jstr_list key obj =
+  match jget_arr key obj with
+  | <"some" | xs> ->
+      list_filter (fn s -> s != "")
+        (list_map (fn el -> match json_as_str el with | <"some" | s> -> bytes_trim s | _ -> "") xs)
+  | _ -> []
+
+def str_list_total_bytes xs =
+  list_fold (fn acc s -> acc + bytes_len s) 0 xs
+
+def rec rev_onto xs acc =
+  match xs with
+  | [] -> acc
+  | hd :: tl -> rev_onto tl (hd :: acc)
+
+def next_clock_ns _ =
+  let base = 1798336000000000000 in
+  let rec retry n =
+    if n <= 0 then base
+    else
+      let prev = prim("store.get_root", pp_bugs_clock_root) in
+      let cur = match prev with
+        | <true, h> -> (match prim("store.get", h) with | <true, v> -> v | _ -> base)
+        | _ -> base
+      in
+      let nxt = cur + 1000000000 in
+      let nh = prim("store.put", nxt) in
+      if prim("store.cas_root", pp_bugs_clock_root, prev, nh) then nxt
+      else retry (n - 1)
+  in
+  retry 4
+
+-- ============================================================================
+-- 2. Content-Addressed Attachment Blobs (`<"pp_blob" | mime, raw_bytes>`)
+-- ============================================================================
+
+export def pp_bugs_put_blob_raw mime raw_bytes =
+  let sz = bytes_len raw_bytes in
+  if sz > max_blob_bytes then <"err" | "blob_too_large">
+  else
+    let m = bytes_trim mime in
+    cond
+    | m == "" ->
+        let h = prim("store.put", <"pp_blob" | "application/octet-stream", raw_bytes>) in
+        <"ok" | { hash = h; mime = "application/octet-stream"; bytes = sz }>
+    | not (mime_valid m) -> <"err" | "invalid_mime">
+    | _ ->
+        let h = prim("store.put", <"pp_blob" | m, raw_bytes>) in
+        <"ok" | { hash = h; mime = m; bytes = sz }>
+
+export def pp_bugs_put_blob_b64 name mime b64 =
+  let clean = strip_b64_ws b64 in
+  cond
+  | clean == "" -> <"err" | "empty_blob">
+  | bytes_len clean > max_b64_bytes -> <"err" | "blob_too_large">
+  | _ ->
+      let? raw = match base64_decode clean with
+        | <"ok" | bs> -> <"ok" | bs>
+        | _ -> <"err" | "invalid_base64">
+      in
+      let mt = bytes_trim mime in
+      let m = if mt == "" then guess_mime name else mt in
+      let? info = pp_bugs_put_blob_raw m raw in
+      let nt = bytes_trim name in
+      let nm = if nt == "" then bytes_slice info.hash 0 12 ++ ".bin" else nt in
+      <"ok" | { name = nm; mime = info.mime; hash = info.hash; bytes = info.bytes }>
+
+export def pp_bugs_get_blob hex_hash =
+  let h = bytes_trim hex_hash in
+  if not (pp_bugs_is_hex64 h) then <"err" | "bad_hash">
+  else
+    match prim("store.get", h) with
+    | <true, <"pp_blob" | mime, raw>> -> <"ok" | mime, raw>
+    | <true, _> -> <"err" | "not_a_blob">
+    | _ -> <"err" | "not_found">
+
+def ingest_b64_strict xs count_so_far acc =
+  let rec go ys cnt cur =
+    match ys with
+    | [] -> <"ok" | cur, cnt>
+    | y :: rest ->
+        if cnt >= max_attachments then <"err" | "too_many_attachments">
+        else
+          let nm = jstr_or "name" y "" in
+          let mm = jstr_or "mime" y "" in
+          let d64 = jstr_or "data_b64" y "" in
+          let? att = pp_bugs_put_blob_b64 nm mm d64 in
+          go rest (cnt + 1) (att :: cur)
+  in
+  go xs count_so_far acc
+
+def ingest_refs_strict xs count_so_far acc =
+  let rec go ys cnt cur =
+    match ys with
+    | [] -> <"ok" | cur, cnt>
+    | y :: rest ->
+        if cnt >= max_attachments then <"err" | "too_many_attachments">
+        else
+          let h = bytes_trim (jstr_or "hash" y "") in
+          if not (pp_bugs_is_hex64 h) then <"err" | "invalid_attachment_hash">
+          else
+            let nm = jstr_or "name" y (bytes_slice h 0 12) in
+            let mm_raw = jstr_or "mime" y (guess_mime nm) in
+            if not (mime_valid (bytes_trim mm_raw)) then <"err" | "invalid_mime">
+            else
+              let sz = match jget_int "bytes" y with | <"some" | n> -> n | _ -> 0 in
+              go rest (cnt + 1) ({ name = nm; mime = bytes_trim mm_raw; hash = h; bytes = sz } :: cur)
+  in
+  go xs count_so_far acc
+
+def ingest_attachments_strict doc =
+  let ref_xs = match jget_arr "attachments" doc with | <"some" | xs> -> xs | _ -> [] in
+  let b64_xs = match jget_arr "attachments_b64" doc with | <"some" | xs> -> xs | _ -> [] in
+  match ingest_refs_strict ref_xs 0 [] with
+  | <"err" | e> -> <"err" | e>
+  | <"ok" | rev1, cnt1> ->
+      (match ingest_b64_strict b64_xs cnt1 rev1 with
+       | <"err" | e> -> <"err" | e>
+       | <"ok" | rev2, _cnt2> -> <"ok" | list_rev rev2>)
+
+export def pp_bugs_ingest_attachments_json doc =
+  match ingest_attachments_strict doc with
+  | <"ok" | atts> -> atts
+  | _ -> []
+
+-- ============================================================================
+-- 3. Compact Sub-Record Constructors, Index Load & Reload-Merge-CAS Update
+-- ============================================================================
+
+def empty_att = { name = ""; mime = ""; hash = ""; bytes = 0 }
+
+def empty_diag = {
+  repro_steps = [];
+  expected = "";
+  actual = "";
+  console_errors = [];
+  network_errors = [];
+  attachments = []
+}
+
+def make_entry id head app title notes verdict severity route status reporter batch commit ec ac extra =
+  {
+    id = id;
+    head = head;
+    app = app;
+    title = title;
+    notes = notes;
+    verdict = verdict;
+    severity = severity;
+    route = route;
+    status = status;
+    reporter = reporter;
+    batch = batch;
+    commit = commit;
+    event_count = ec;
+    attachment_count = ac;
+    extra = extra
+  }
+
+def make_event kind prev_h ts actor id status note commit run_id att detail =
+  {
+    kind = kind;
+    prev = prev_h;
+    ts = ts;
+    actor = actor;
+    id = id;
+    status = status;
+    note = note;
+    commit = commit;
+    run_id = run_id;
+    attachment = att;
+    detail = detail
+  }
+
+def legacy_item_to_entry it =
+  let info = {
+    app = it.app;
+    title = it.title;
+    summary = it.notes;
+    notes = it.notes;
+    verdict = it.verdict;
+    severity = it.severity;
+    category = it.category;
+    route = it.route;
+    url = it.url;
+    viewport = it.viewport;
+    batch = it.batch
+  } in
+  let ev = make_event "created" "" it.created_ns it.reporter it.id it.status "" "" "" empty_att (<"some" | { info = info; diag = empty_diag }>) in
+  let h = prim("store.put", ev) in
+  let extra = {
+    summary = it.notes;
+    category = it.category;
+    url = it.url;
+    viewport = it.viewport;
+    created_ns = it.created_ns;
+    updated_ns = it.created_ns;
+    run_id = "";
+    genesis = h
+  } in
+  make_entry it.id h it.app it.title it.notes it.verdict it.severity it.route it.status it.reporter it.batch "" 1 0 extra
+
+def load_legacy_as_index _ =
+  let items = match prim("store.get_root", pp_bugs_legacy_items_root) with
+    | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+    | _ -> []
+  in
+  let seq = match prim("store.get_root", pp_bugs_legacy_seq_root) with
+    | <true, h> -> (match prim("store.get", h) with | <true, n> -> n | _ -> list_len items)
+    | _ -> list_len items
+  in
+  let entries = list_map legacy_item_to_entry items in
+  { version = 1; seq = seq; items = entries }
+
+def load_index_raw _ =
+  let prev = prim("store.get_root", pp_bugs_index_root) in
+  match prev with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, idx> -> <prev, idx>
+       | _ -> <prev, { version = 1; seq = 0; items = [] }>)
+  | _ ->
+      let migrated = load_legacy_as_index <> in
+      if migrated.items == [] && migrated.seq == 0 then <<>, migrated>
+      else
+        let mh = prim("store.put", migrated) in
+        let _ = prim("store.cas_root", pp_bugs_index_root, <>, mh) in
+        let p2 = prim("store.get_root", pp_bugs_index_root) in
+        match p2 with
+        | <true, h2> ->
+            (match prim("store.get", h2) with
+             | <true, idx2> -> <p2, idx2>
+             | _ -> <p2, migrated>)
+        | _ -> <<>, migrated>
+
+def cas_update_index transform_fn =
+  let rec loop tries =
+    if tries <= 0 then <"err" | "cas_conflict">
+    else
+      let <prev, idx> = load_index_raw <> in
+      match transform_fn idx with
+      | <"err" | e> -> <"err" | e>
+      | <"ok" | next_idx, out_val> ->
+          let nh = prim("store.put", next_idx) in
+          if prim("store.cas_root", pp_bugs_index_root, prev, nh) then <"ok" | out_val, nh>
+          else loop (tries - 1)
+  in
+  loop 8
+
+-- ============================================================================
+-- 4. Event Chain Walk & Materialization (Genesis-Safe Beyond 512 Events)
+-- ============================================================================
+
+def load_event_chain head_h =
+  let rec walk cur acc steps =
+    if steps <= 0 || not (pp_bugs_is_hex64 cur) then acc
+    else
+      match prim("store.get", cur) with
+      | <true, ev> -> walk ev.prev (<cur, ev> :: acc) (steps - 1)
+      | _ -> acc
+  in
+  walk head_h [] 512
+
+def collect_extra_atts chain =
+  list_rev
+    (list_fold (fn acc pair ->
+      match pair with
+      | <_, ev> ->
+          if ev.kind == "attachment_added" && pp_bugs_is_hex64 ev.attachment.hash then
+            ev.attachment :: acc
+          else acc
+      | _ -> acc) [] chain)
+
+def load_genesis_event entry chain =
+  let gh = entry.extra.genesis in
+  if pp_bugs_is_hex64 gh then
+    match prim("store.get", gh) with
+    | <true, ev> -> <"some" | ev>
+    | _ ->
+        (match chain with | <_, g> :: _ -> <"some" | g> | [] -> <"none" |>)
+  else
+    match chain with
+    | <_, g> :: _ -> <"some" | g>
+    | [] -> <"none" |>
+
+def extract_genesis_meta genesis_opt fallback_notes =
+  match genesis_opt with
+  | <"some" | g> ->
+      (match g.detail with
+       | <"some" | d> -> <d.info.notes, d.diag>
+       | _ -> <fallback_notes, empty_diag>)
+  | _ -> <fallback_notes, empty_diag>
+
+def materialize_ticket entry =
+  let chain = load_event_chain entry.head in
+  let genesis_opt = load_genesis_event entry chain in
+  let <orig_notes, diag> = extract_genesis_meta genesis_opt entry.notes in
+  let all_atts = rev_onto (list_rev diag.attachments) (collect_extra_atts chain) in
+  {
+    entry = entry;
+    notes = orig_notes;
+    commit = entry.commit;
+    diag = diag;
+    attachments = all_atts;
+    events = chain
+  }
+
+-- ============================================================================
+-- 5. Core Operations: List, Get, Create, Set Status, Comment
+-- ============================================================================
+
+export def pp_bugs_list_entries _ =
+  let <_, idx> = load_index_raw <> in
+  idx.items
+
+export def pp_bugs_filter entries app_f status_f verdict_f severity_f =
+  let a = ascii_lower (bytes_trim app_f) in
+  let s = ascii_lower (bytes_trim status_f) in
+  let v = ascii_lower (bytes_trim verdict_f) in
+  let sv = ascii_lower (bytes_trim severity_f) in
+  list_filter (fn it ->
+    (a == "" || ascii_lower it.app == a)
+    && (s == "" || ascii_lower it.status == s)
+    && (v == "" || ascii_lower it.verdict == v)
+    && (sv == "" || ascii_lower it.severity == sv)
+  ) entries
+
+def find_entry target_id entries =
+  let rec go xs =
+    match xs with
+    | [] -> <"none" |>
+    | it :: rest ->
+        if it.id == target_id then <"some" | it> else go rest
+  in
+  go entries
+
+export def pp_bugs_get target_id =
+  let tid = bytes_trim target_id in
+  let entries = pp_bugs_list_entries <> in
+  match find_entry tid entries with
+  | <"none" |> -> <"err" | "not_found">
+  | <"some" | entry> -> <"ok" | materialize_ticket entry>
+
+def non_empty_or s fallback =
+  let t = bytes_trim s in
+  if t == "" then fallback else t
+
+def resolve_reporter actor doc =
+  let act = bytes_trim actor in
+  if act != "" then act
+  else non_empty_or (jstr_or "reporter" doc "") "anonymous"
+
+def validate_create_limits info diag =
+  cond
+  | bytes_len info.title > max_title_len -> <"err" | "title_too_long">
+  | bytes_len info.notes > max_text_len -> <"err" | "notes_too_long">
+  | bytes_len info.summary > max_text_len -> <"err" | "summary_too_long">
+  | bytes_len diag.expected > max_text_len -> <"err" | "expected_too_long">
+  | bytes_len diag.actual > max_text_len -> <"err" | "actual_too_long">
+  | list_len diag.repro_steps > max_list_items || str_list_total_bytes diag.repro_steps > max_text_len ->
+      <"err" | "repro_steps_too_large">
+  | list_len diag.console_errors > max_list_items -> <"err" | "too_many_console_errors">
+  | list_len diag.network_errors > max_list_items -> <"err" | "too_many_network_errors">
+  | _ -> <"ok" | true>
+
+def parse_create_info doc =
+  let app_val = non_empty_or (ascii_lower (jstr_or "app" doc "pricklypear-os")) "pricklypear-os" in
+  let v_norm = pp_bugs_norm_verdict (jstr_or "verdict" doc "bug") in
+  let sev_norm = pp_bugs_norm_severity (jstr_or "severity" doc "medium") in
+  let cat_val = non_empty_or (ascii_lower (jstr_or "category" doc "ux")) "ux" in
+  let notes_val = bytes_trim (jstr_or "notes" doc (jstr_or "summary" doc (jstr_or "actual" doc ""))) in
+  let summary_val = non_empty_or (jstr_or "summary" doc "") notes_val in
+  let title_val = non_empty_or (jstr_or "title" doc "") (default_title v_norm notes_val) in
+  let route_val = non_empty_or (jstr_or "route" doc "/") "/" in
+  let url_val = bytes_trim (jstr_or "url" doc "") in
+  let vp_val = non_empty_or (jstr_or "viewport" doc "desktop") "desktop" in
+  let batch_val = non_empty_or (jstr_or "batch" doc "batch-1") "batch-1" in
+  {
+    app = app_val;
+    title = title_val;
+    summary = summary_val;
+    notes = notes_val;
+    verdict = v_norm;
+    severity = sev_norm;
+    category = cat_val;
+    route = route_val;
+    url = url_val;
+    viewport = vp_val;
+    batch = batch_val
+  }
+
+def parse_create_diag doc atts =
+  {
+    repro_steps = jstr_list "repro_steps" doc;
+    expected = bytes_trim (jstr_or "expected" doc "");
+    actual = bytes_trim (jstr_or "actual" doc "");
+    console_errors = jstr_list "console_errors" doc;
+    network_errors = jstr_list "network_errors" doc;
+    attachments = atts
+  }
+
+def create_ticket_step info diag reporter_val st_val commit_val run_id_val ts idx =
+  let nxt_seq = idx.seq + 1 in
+  let id_val = "FB-" ++ pad4 nxt_seq in
+  let detail = <"some" | { info = info; diag = diag }> in
+  let ev = make_event "created" "" ts reporter_val id_val st_val "" commit_val run_id_val empty_att detail in
+  let head_h = prim("store.put", ev) in
+  let extra = {
+    summary = info.summary;
+    category = info.category;
+    url = info.url;
+    viewport = info.viewport;
+    created_ns = ts;
+    updated_ns = ts;
+    run_id = run_id_val;
+    genesis = head_h
+  } in
+  let entry = make_entry
+    id_val head_h info.app info.title info.notes info.verdict info.severity
+    info.route st_val reporter_val info.batch commit_val 1 (list_len diag.attachments) extra
+  in
+  <"ok" | { version = 1; seq = nxt_seq; items = entry :: idx.items }, entry>
+
+export def pp_bugs_create_from_json actor doc =
+  let info = parse_create_info doc in
+  let? atts_val = ingest_attachments_strict doc in
+  let diag = parse_create_diag doc atts_val in
+  let? _ = validate_create_limits info diag in
+  let reporter_val = resolve_reporter actor doc in
+  let st_raw = bytes_trim (jstr_or "status" doc "") in
+  let st_val =
+    if st_raw != "" then pp_bugs_norm_status st_raw
+    else if info.verdict == "on_track" then "approved" else "open"
+  in
+  let commit_val = bytes_trim (jstr_or "commit" doc "") in
+  let run_id_val = bytes_trim (jstr_or "run_id" doc "") in
+  let ts = next_clock_ns <> in
+  let step = create_ticket_step info diag reporter_val st_val commit_val run_id_val ts in
+  match cas_update_index step with
+  | <"ok" | entry, _> -> <"ok" | entry>
+  | <"err" | e> -> <"err" | e>
+
+def replace_entry target_id fn_update items =
+  let rec go xs found acc =
+    match xs with
+    | [] -> <found, list_rev acc>
+    | it :: rest ->
+        if it.id == target_id then
+          let it2 = fn_update it in
+          go rest (<"some" | it2>) (it2 :: acc)
+        else go rest found (it :: acc)
+  in
+  go items (<"none" |>) []
+
+def update_entry_extra old_ex ts next_run =
+  {
+    summary = old_ex.summary;
+    category = old_ex.category;
+    url = old_ex.url;
+    viewport = old_ex.viewport;
+    created_ns = old_ex.created_ns;
+    updated_ns = ts;
+    run_id = next_run;
+    genesis = old_ex.genesis
+  }
+
+def apply_status_update st_norm note_val commit_val run_val act ts it =
+  let ev = make_event "status_changed" it.head ts act it.id st_norm note_val commit_val run_val empty_att (<"none" |>) in
+  let nh = prim("store.put", ev) in
+  let next_commit = if commit_val == "" then it.commit else commit_val in
+  let next_run = if run_val == "" then it.extra.run_id else run_val in
+  let next_ex = update_entry_extra it.extra ts next_run in
+  make_entry
+    it.id nh it.app it.title it.notes it.verdict it.severity it.route
+    st_norm it.reporter it.batch next_commit (it.event_count + 1) it.attachment_count next_ex
+
+export def pp_bugs_set_status actor target_id new_status note commit run_id =
+  let note_val = bytes_trim note in
+  if bytes_len note_val > max_text_len then <"err" | "note_too_long">
+  else
+    let tid = bytes_trim target_id in
+    let st_norm = pp_bugs_norm_status new_status in
+    let commit_val = bytes_trim commit in
+    let run_val = bytes_trim run_id in
+    let act = non_empty_or actor "anonymous" in
+    let ts = next_clock_ns <> in
+    let upd = apply_status_update st_norm note_val commit_val run_val act ts in
+    let step = fn idx ->
+      match replace_entry tid upd idx.items with
+      | << "none" |>, _> -> <"err" | "not_found">
+      | << "some" | updated>, next_items> ->
+          <"ok" | { version = 1; seq = idx.seq; items = next_items }, updated>
+    in
+    match cas_update_index step with
+    | <"ok" | updated, _> -> <"ok" | updated>
+    | <"err" | e> -> <"err" | e>
+
+def rec attach_all_events xs id_val st_val ts act commit_val h_cur ec_cur ac_cur =
+  match xs with
+  | [] -> <h_cur, <ec_cur, ac_cur>>
+  | att :: rest ->
+      let ev = make_event "attachment_added" h_cur ts act id_val st_val "" commit_val "" att (<"none" |>) in
+      attach_all_events rest id_val st_val ts act commit_val (prim("store.put", ev)) (ec_cur + 1) (ac_cur + 1)
+
+def apply_comment_update note_val commit_val new_atts act ts it =
+  let <h1, ec1> =
+    if note_val != "" then
+      let ev = make_event "commented" it.head ts act it.id it.status note_val commit_val "" empty_att (<"none" |>) in
+      <prim("store.put", ev), it.event_count + 1>
+    else <it.head, it.event_count>
+  in
+  let <h2, <ec2, ac2>> = attach_all_events new_atts it.id it.status ts act commit_val h1 ec1 it.attachment_count in
+  let next_commit = if commit_val == "" then it.commit else commit_val in
+  let next_ex = update_entry_extra it.extra ts it.extra.run_id in
+  make_entry
+    it.id h2 it.app it.title it.notes it.verdict it.severity it.route
+    it.status it.reporter it.batch next_commit ec2 ac2 next_ex
+
+export def pp_bugs_add_comment actor target_id note commit new_atts =
+  let tid = bytes_trim target_id in
+  let note_val = bytes_trim note in
+  let commit_val = bytes_trim commit in
+  let act = non_empty_or actor "anonymous" in
+  cond
+  | note_val == "" && new_atts == [] -> <"err" | "empty_comment">
+  | bytes_len note_val > max_text_len -> <"err" | "note_too_long">
+  | list_len new_atts > max_attachments -> <"err" | "too_many_attachments">
+  | _ ->
+      let ts = next_clock_ns <> in
+      let upd = apply_comment_update note_val commit_val new_atts act ts in
+      let step = fn idx ->
+        match replace_entry tid upd idx.items with
+        | << "none" |>, _> -> <"err" | "not_found">
+        | << "some" | updated>, next_items> ->
+            <"ok" | { version = 1; seq = idx.seq; items = next_items }, updated>
+      in
+      match cas_update_index step with
+      | <"ok" | updated, _> -> <"ok" | updated>
+      | <"err" | e> -> <"err" | e>
+
+-- ============================================================================
+-- 6. JSON Encoders
+-- ============================================================================
+
+def att_to_json a =
+  jobj [
+    <"name", jstr a.name>;
+    <"mime", jstr a.mime>;
+    <"hash", jstr a.hash>;
+    <"bytes", jint a.bytes>;
+    <"url", jstr ("/api/bugs/blob/" ++ a.hash)>
+  ]
+
+def event_to_json pair =
+  match pair with
+  | <h, ev> ->
+      let base = [
+        <"hash", jstr h>;
+        <"prev", jstr ev.prev>;
+        <"kind", jstr ev.kind>;
+        <"ts", jint ev.ts>;
+        <"actor", jstr ev.actor>;
+        <"status", jstr ev.status>;
+        <"note", jstr ev.note>;
+        <"commit", jstr ev.commit>;
+        <"run_id", jstr ev.run_id>
+      ] in
+      let full =
+        if ev.kind == "attachment_added" && pp_bugs_is_hex64 ev.attachment.hash then
+          list_append base [<"attachment", att_to_json ev.attachment>]
+        else base
+      in
+      jobj full
+  | _ -> jobj []
+
+export def pp_bugs_entry_to_json it =
+  let ex = it.extra in
+  jobj [
+    <"id", jstr it.id>;
+    <"head", jstr it.head>;
+    <"app", jstr it.app>;
+    <"title", jstr it.title>;
+    <"summary", jstr ex.summary>;
+    <"notes", jstr it.notes>;
+    <"verdict", jstr it.verdict>;
+    <"severity", jstr it.severity>;
+    <"category", jstr ex.category>;
+    <"route", jstr it.route>;
+    <"url", jstr ex.url>;
+    <"viewport", jstr ex.viewport>;
+    <"status", jstr it.status>;
+    <"reporter", jstr it.reporter>;
+    <"batch", jstr it.batch>;
+    <"created_ns", jint ex.created_ns>;
+    <"updated_ns", jint ex.updated_ns>;
+    <"commit", jstr it.commit>;
+    <"run_id", jstr ex.run_id>;
+    <"event_count", jint it.event_count>;
+    <"attachment_count", jint it.attachment_count>
+  ]
+
+export def pp_bugs_ticket_to_json t =
+  let it = t.entry in
+  let ex = it.extra in
+  let d = t.diag in
+  jobj [
+    <"id", jstr it.id>;
+    <"head", jstr it.head>;
+    <"app", jstr it.app>;
+    <"title", jstr it.title>;
+    <"summary", jstr ex.summary>;
+    <"notes", jstr t.notes>;
+    <"verdict", jstr it.verdict>;
+    <"severity", jstr it.severity>;
+    <"category", jstr ex.category>;
+    <"route", jstr it.route>;
+    <"url", jstr ex.url>;
+    <"viewport", jstr ex.viewport>;
+    <"status", jstr it.status>;
+    <"reporter", jstr it.reporter>;
+    <"batch", jstr it.batch>;
+    <"created_ns", jint ex.created_ns>;
+    <"updated_ns", jint ex.updated_ns>;
+    <"commit", jstr it.commit>;
+    <"run_id", jstr ex.run_id>;
+    <"repro_steps", jarr (list_map jstr d.repro_steps)>;
+    <"expected", jstr d.expected>;
+    <"actual", jstr d.actual>;
+    <"console_errors", jarr (list_map jstr d.console_errors)>;
+    <"network_errors", jarr (list_map jstr d.network_errors)>;
+    <"attachments", jarr (list_map att_to_json t.attachments)>;
+    <"events", jarr (list_map event_to_json t.events)>
+  ]
+
+-- ============================================================================
+-- 7. Local `tcvm call` CLI Entrypoint (offline CAS-native `bugctl`)
+-- ============================================================================
+
+def cli_err e =
+  json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+def cli_entry_res res =
+  match res with
+  | <"ok" | entry> -> json_encode (jobj [<"ok", jbool true>; <"item", pp_bugs_entry_to_json entry>])
+  | <"err" | e> -> cli_err e
+
+export def pp_bugs_cli_call json_req =
+  match json_parse json_req with
+  | <"err" | _> -> cli_err "invalid_json"
+  | <"ok" | doc> ->
+      let op = ascii_lower (bytes_trim (jstr_or "op" doc "list")) in
+      let actor = jstr_or "actor" doc "local-cli" in
+      let params = match json_get "params" doc with | <"some" | p> -> p | _ -> doc in
+      match op with
+      | "list" ->
+          let items = pp_bugs_filter
+            (pp_bugs_list_entries <>)
+            (jstr_or "app" params "")
+            (jstr_or "status" params "")
+            (jstr_or "verdict" params "")
+            (jstr_or "severity" params "")
+          in
+          json_encode (jobj [
+            <"ok", jbool true>;
+            <"count", jint (list_len items)>;
+            <"items", jarr (list_map pp_bugs_entry_to_json items)>
+          ])
+      | "get" ->
+          (match pp_bugs_get (jstr_or "id" params "") with
+           | <"ok" | ticket> -> json_encode (jobj [<"ok", jbool true>; <"item", pp_bugs_ticket_to_json ticket>])
+           | <"err" | e> -> cli_err e)
+      | "submit" -> cli_entry_res (pp_bugs_create_from_json actor params)
+      | "status" ->
+          let fid = jstr_or "id" params "" in
+          let st = jstr_or "status" params "open" in
+          let note = jstr_or "note" params "" in
+          let commit = jstr_or "commit" params "" in
+          let run_id = jstr_or "run_id" params "" in
+          cli_entry_res (pp_bugs_set_status actor fid st note commit run_id)
+      | "comment" ->
+          let fid = jstr_or "id" params "" in
+          let note = jstr_or "note" params "" in
+          let commit = jstr_or "commit" params "" in
+          (match ingest_attachments_strict params with
+           | <"err" | e> -> cli_err e
+           | <"ok" | atts> -> cli_entry_res (pp_bugs_add_comment actor fid note commit atts))
+      | "put_blob" ->
+          (match pp_bugs_put_blob_b64 (jstr_or "name" params "") (jstr_or "mime" params "") (jstr_or "data_b64" params "") with
+           | <"ok" | att> -> json_encode (jobj [<"ok", jbool true>; <"attachment", att_to_json att>])
+           | <"err" | e> -> cli_err e)
+      | _ -> cli_err ("unknown_op:" ++ op)
+
+-- ============================================================================
+-- 8. Verification Specs (`tcvm verify`)
+-- ============================================================================
+
+def test_norm_pure _ =
+  pp_bugs_norm_verdict "needs-polish" == "needs_polish"
+  && pp_bugs_norm_verdict "approve" == "on_track"
+  && pp_bugs_norm_verdict "feature" == "idea"
+  && pp_bugs_norm_severity "BLOCKER" == "blocker"
+  && pp_bugs_norm_status "verified" == "verified"
+  && guess_mime "shot.PNG" == "image/png"
+  && pad4 7 == "0007"
+  && mime_valid "image/png"
+  && not (mime_valid "image/png\r\nSet-Cookie: evil=1")
+
+def check_first_blob atts =
+  match atts with
+  | a :: _ ->
+      (match pp_bugs_get_blob a.hash with
+       | <"ok" | mm, raw> -> mm == "image/png" && raw == "hi"
+       | _ -> false)
+  | [] -> false
+
+def test_store_lifecycle_step _ =
+  let b64_hi = "aGk=" in
+  let sub_json = "{\"app\":\"forge\",\"title\":\"HEAD ref missing\",\"notes\":\"shows ref_not_found:HEAD\",\"reporter\":\"spoofed-admin\",\"verdict\":\"bug\",\"severity\":\"high\",\"category\":\"functional\",\"route\":\"/repos/tuna-town/tree\",\"repro_steps\":[\"Open Forge\",\"Click Files\"],\"expected\":\"File tree\",\"actual\":\"ref_not_found:HEAD\",\"attachments_b64\":[{\"name\":\"shot.png\",\"data_b64\":\"" ++ b64_hi ++ "\"}]}" in
+  let? doc = json_parse sub_json in
+  let? e1 = pp_bugs_create_from_json "alice" doc in
+  let? e2 = pp_bugs_set_status "admin" e1.id "fixed" "seeded HEAD" "abc1234" "run-1" in
+  let? e3 = pp_bugs_add_comment "qa" e1.id "verified clean" "" [] in
+  let? t = pp_bugs_get e1.id in
+  let ok_bad_mime = pp_bugs_put_blob_raw "text/plain\r\nX: 1" "hi" == <"err" | "invalid_mime"> in
+  let ok_bad_att = match json_parse "{\"title\":\"x\",\"attachments_b64\":[{\"name\":\"a.png\",\"data_b64\":\"!!!not-b64!!!\"}]}" with
+    | <"ok" | bad_doc> -> (match pp_bugs_create_from_json "alice" bad_doc with | <"err" | _> -> true | _ -> false)
+    | _ -> false
+  in
+  let ok =
+    e1.id == "FB-0001"
+    && e1.reporter == "alice"
+    && pp_bugs_is_hex64 e1.extra.genesis
+    && e2.status == "fixed"
+    && e3.event_count == 3
+    && list_len t.events == 3
+    && list_len t.attachments == 1
+    && t.notes == "shows ref_not_found:HEAD"
+    && t.commit == "abc1234"
+    && check_first_blob t.attachments
+    && ok_bad_mime
+    && ok_bad_att
+  in
+  <"ok" | ok>
+
+def test_store_lifecycle _ =
+  match test_store_lifecycle_step <> with
+  | <"ok" | true> -> true
+  | _ -> false
+
+spec pp_bugs_norm_verdict
+  "Normalizes feedback verdicts, severities, statuses, and attachment MIME types."
+  status implemented
+  caps []
+  accept "normalizes verdicts, severities, statuses, mime guesses, and rejects CRLF MIME" =
+    test_norm_pure <>
+
+spec pp_bugs_create_from_json
+  "CAS-native bug event DAG lifecycle with blob attachments, reporter binding, validation, and immutable history."
+  status implemented
+  caps [store]
+  accept [store] "creates ticket with blob attachment, binds reporter to actor, validates MIME/attachments, preserves genesis" =
+    test_store_lifecycle <>

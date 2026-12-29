@@ -1,0 +1,1193 @@
+#!/usr/bin/env python3
+"""pp-sync: Local-first Merkle CAS sync client for Pricklypear OS / TCVM stores.
+
+Clones, pulls, diffs, and pushes named CAS roots and their full reachable TPK3
+Merkle closures between a remote Pricklypear OS instance (`/api/sync/*`) and a
+local TCVM midden store directory (`<store>/chunks/<xx>/<hash>.tpack` and
+`<store>/roots/<encoded>.root`).
+
+Zero external dependencies — pure Python 3 stdlib with local SHA-256 Merkle
+verification on every TPK3 chunk before writing to disk.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+LAUNCHER = SCRIPT_DIR / "pricklypear-os"
+STATE_FILENAME = "sync-state.json"
+
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+DOMAIN_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
+)
+LEAF_HASH = hashlib.sha256(b"\x00").digest()
+
+MAX_TPK3_BYTES = 32 * 1024 * 1024
+MAX_TPK3_NODES = 2_000_000
+MAX_PULL_CHUNKS = 200_000
+MAX_PULL_BYTES = 512 * 1024 * 1024
+
+
+# ============================================================================
+# 1. TCVM Midden Store Layout (byte-identical to tcvm_tpk3_x64.tuna)
+# ============================================================================
+
+def is_hex64(s: str) -> bool:
+    return bool(HEX64_RE.match(s))
+
+
+def encode_root_filename(name: str) -> str:
+    out: list[str] = []
+    for b in name.encode("utf-8"):
+        if (65 <= b <= 90) or (97 <= b <= 122) or (48 <= b <= 57) or b in (45, 95):
+            out.append(chr(b))
+        else:
+            out.append(f"_{b:02x}")
+    return "".join(out) + ".root"
+
+
+def decode_root_filename(fname: str) -> str:
+    stem = fname[:-5] if fname.endswith(".root") else fname
+    out = bytearray()
+    i = 0
+    n = len(stem)
+    while i < n:
+        if stem[i] == "_" and i + 2 < n:
+            hex2 = stem[i + 1 : i + 3]
+            if all(c in "0123456789abcdefABCDEF" for c in hex2):
+                out.append(int(hex2, 16))
+                i += 3
+                continue
+        out.append(ord(stem[i]))
+        i += 1
+    return out.decode("utf-8", "replace")
+
+
+def chunk_path(store: Path, h: str) -> Path:
+    return store / "chunks" / h[:2] / f"{h}.tpack"
+
+
+def root_path(store: Path, name: str) -> Path:
+    return store / "roots" / encode_root_filename(name)
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    open_mode = mode if mode is not None else 0o666
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, open_mode)
+    try:
+        if mode is not None:
+            os.fchmod(fd, mode)
+        view = memoryview(data)
+        total = 0
+        while total < len(view):
+            written = os.write(fd, view[total:])
+            if written <= 0:
+                raise OSError("short write during atomic_write_bytes")
+            total += written
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def read_local_root(store: Path, name: str) -> str | None:
+    p = root_path(store, name)
+    if not p.exists():
+        return None
+    val = p.read_text(encoding="utf-8").strip()
+    return val if is_hex64(val) else None
+
+
+def write_local_root(store: Path, name: str, h: str) -> None:
+    if not is_hex64(h):
+        raise ValueError(f"Invalid CAS hash for root {name}: {h!r}")
+    atomic_write_bytes(root_path(store, name), (h + "\n").encode("ascii"))
+
+
+def has_local_chunk(store: Path, h: str) -> bool:
+    return is_hex64(h) and chunk_path(store, h).is_file()
+
+
+def read_local_chunk(store: Path, h: str) -> bytes:
+    return chunk_path(store, h).read_bytes()
+
+
+def write_local_chunk(store: Path, expected_hash: str, raw_tpk3: bytes) -> list[str]:
+    actual_hash, embedded_refs = verify_and_inspect_tpk3(raw_tpk3)
+    if actual_hash != expected_hash:
+        raise ValueError(f"TPK3 hash mismatch: expected {expected_hash}, got {actual_hash}")
+    dest = chunk_path(store, actual_hash)
+    if not dest.exists():
+        atomic_write_bytes(dest, raw_tpk3)
+    return embedded_refs
+
+
+# ============================================================================
+# 2. Strict TPK3 Verifier & Embedded Hex64 Ref Extractor
+# ============================================================================
+
+def _read_varint(buf: bytes, pos: int) -> tuple[int, int]:
+    shift = 0
+    acc = 0
+    n = len(buf)
+    while True:
+        if pos >= n or shift > 28:
+            raise ValueError("invalid TPK3 varint")
+        b = buf[pos]
+        pos += 1
+        acc |= (b & 0x7F) << shift
+        if (b & 0x80) == 0:
+            return acc, pos
+        shift += 7
+
+
+def _is_hex_lower_byte(b: int) -> bool:
+    return (48 <= b <= 57) or (97 <= b <= 102)
+
+
+def verify_and_inspect_tpk3(raw: bytes) -> tuple[str, list[str]]:
+    """Verify canonical TPK3 Merkle SHA-256 hash and extract embedded hex64 strings."""
+    if len(raw) > MAX_TPK3_BYTES:
+        raise ValueError(f"TPK3 payload exceeds maximum size ({len(raw)} > {MAX_TPK3_BYTES})")
+    if len(raw) < 44 or raw[:4] != b"TPK3":
+        raise ValueError("invalid TPK3 header")
+    ncount, root_id = struct.unpack(">II", raw[4:12])
+    hdr_hash = raw[12:44]
+    if ncount > MAX_TPK3_NODES:
+        raise ValueError(f"TPK3 node count exceeds maximum ({ncount} > {MAX_TPK3_NODES})")
+    if root_id > ncount:
+        raise ValueError(f"TPK3 root_id {root_id} > ncount {ncount}")
+
+    if ncount == 0:
+        if hdr_hash != LEAF_HASH or len(raw) != 44:
+            raise ValueError("TPK3 leaf hash mismatch or trailing bytes")
+        return LEAF_HASH.hex(), []
+
+    tags = bytearray(ncount + 1)
+    ref_a = [0] * (ncount + 1)
+    ref_b = [0] * (ncount + 1)
+    pos = 44
+    limit = len(raw)
+    for nid in range(1, ncount + 1):
+        if pos >= limit:
+            raise ValueError("truncated TPK3 node table")
+        tag = raw[pos]
+        pos += 1
+        if tag == 1:
+            a, pos = _read_varint(raw, pos)
+            if a > ncount:
+                raise ValueError("TPK3 stem ref out of range")
+            tags[nid] = 1
+            ref_a[nid] = a
+        elif tag == 2:
+            a, pos = _read_varint(raw, pos)
+            b, pos = _read_varint(raw, pos)
+            if a > ncount or b > ncount:
+                raise ValueError("TPK3 fork ref out of range")
+            tags[nid] = 2
+            ref_a[nid] = a
+            ref_b[nid] = b
+        else:
+            raise ValueError(f"invalid TPK3 node tag {tag}")
+    if pos != limit:
+        raise ValueError("trailing bytes after TPK3 node table")
+
+    # Iterative post-order Merkle SHA-256 computation
+    hashes: list[bytes | None] = [None] * (ncount + 1)
+    hashes[0] = LEAF_HASH
+    state = bytearray(ncount + 1)  # 0=unvisited, 1=visiting, 2=done
+    state[0] = 2
+    stack = [root_id]
+    while stack:
+        cur = stack[-1]
+        if state[cur] == 2:
+            stack.pop()
+            continue
+        t = tags[cur]
+        a = ref_a[cur]
+        b = ref_b[cur]
+        if state[cur] == 0:
+            state[cur] = 1
+            if t == 1:
+                if state[a] == 1:
+                    raise ValueError("cycle in TPK3 DAG")
+                if state[a] == 0:
+                    stack.append(a)
+            else:
+                if state[a] == 1 or state[b] == 1:
+                    raise ValueError("cycle in TPK3 DAG")
+                if state[b] == 0:
+                    stack.append(b)
+                if state[a] == 0:
+                    stack.append(a)
+        else:
+            stack.pop()
+            if t == 1:
+                ha = hashes[a]
+                assert ha is not None
+                hashes[cur] = hashlib.sha256(b"\x01" + ha).digest()
+            else:
+                ha = hashes[a]
+                hb = hashes[b]
+                assert ha is not None and hb is not None
+                hashes[cur] = hashlib.sha256(b"\x02" + ha + hb).digest()
+            state[cur] = 2
+
+    actual = hashes[root_id]
+    if actual != hdr_hash:
+        raise ValueError(f"TPK3 Merkle hash mismatch: header={hdr_hash.hex()} actual={actual.hex() if actual else None}")
+
+    # Decode canonical Tree Calculus byte values (LSB-first bit-list of Leaf / Stem(Leaf))
+    byte_val: list[int] = [-1] * (ncount + 1)
+    for nid in range(1, ncount + 1):
+        if tags[nid] != 2:
+            continue
+        cur = nid
+        shift = 0
+        acc = 0
+        ok = True
+        while cur != 0:
+            if tags[cur] != 2 or shift >= 8:
+                ok = False
+                break
+            bit_id = ref_a[cur]
+            if bit_id == 0:
+                pass
+            elif tags[bit_id] == 1 and ref_a[bit_id] == 0:
+                acc |= 1 << shift
+            else:
+                ok = False
+                break
+            shift += 1
+            cur = ref_b[cur]
+        if ok and _is_hex_lower_byte(acc):
+            byte_val[nid] = acc
+
+    # Extract 64-byte lowercase-hex byte strings (Fork(b0, Fork(b1, ... Leaf)))
+    self_hex = actual.hex()
+    refs_set: set[str] = set()
+    refs_out: list[str] = []
+    for nid in range(1, ncount + 1):
+        if tags[nid] != 2 or byte_val[ref_a[nid]] < 0:
+            continue
+        cur = nid
+        chars = bytearray()
+        while cur != 0 and len(chars) < 64:
+            if tags[cur] != 2:
+                break
+            bv = byte_val[ref_a[cur]]
+            if bv < 0:
+                break
+            chars.append(bv)
+            cur = ref_b[cur]
+        if cur == 0 and len(chars) == 64:
+            cand = chars.decode("ascii")
+            if cand != self_hex and cand not in refs_set:
+                refs_set.add(cand)
+                refs_out.append(cand)
+
+    return self_hex, refs_out
+
+
+# ============================================================================
+# 3. Sync State & Credentials Helpers
+# ============================================================================
+
+def load_state(store: Path) -> dict[str, Any]:
+    p = store / STATE_FILENAME
+    if not p.exists():
+        return {"url": "", "roots": {}}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save_state(store: Path, state: dict[str, Any]) -> None:
+    p = store / STATE_FILENAME
+    atomic_write_bytes(p, (json.dumps(state, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def load_admin_credentials_token() -> str:
+    cred_path = REPO_ROOT / "admin.credentials"
+    if not cred_path.exists():
+        return ""
+    for line in cred_path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line.startswith("ADMIN_TOKEN="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def preset_roots(preset: str, user: str) -> list[str]:
+    bugs = ["data/bugs/index", "data/review/batches"]
+    personal = [
+        f"branch/{user}/personal",
+        f"repl/{user}/last",
+        f"data/u/{user}/drive",
+        f"data/u/{user}/notes",
+        f"data/u/{user}/pads",
+    ]
+    if preset in ("feedback", "bugs"):
+        return bugs
+    if preset == "personal":
+        return personal
+    if preset == "drive":
+        return [f"data/u/{user}/drive"]
+    if preset == "all":
+        return bugs + personal + ["data/shared/root"]
+    raise ValueError(f"Unknown preset: {preset}")
+
+
+def resolve_roots(args: argparse.Namespace, state: dict[str, Any], client: SyncClient | None = None) -> list[str]:
+    preset = getattr(args, "preset", "") or ""
+    if getattr(args, "roots", None):
+        roots = [r.strip() for r in args.roots.split(",") if r.strip()]
+    elif preset == "me":
+        if client is None:
+            raise ValueError("--preset me requires a remote SyncClient to discover personal roots")
+        disc = client.discover_roots()
+        discovered_user = str(disc.get("user") or getattr(args, "user", "admin"))
+        state["user"] = discovered_user
+        roots = [str(item["root"]) for item in (disc.get("roots") or []) if item.get("root")]
+        if not roots:
+            roots = preset_roots("personal", discovered_user)
+    elif preset:
+        roots = preset_roots(preset, getattr(args, "user", "") or state.get("user", "admin"))
+    elif state.get("roots"):
+        roots = sorted(state["roots"].keys())
+    else:
+        roots = preset_roots("feedback", getattr(args, "user", "") or state.get("user", "admin"))
+    for r in roots:
+        if "vault/" in r:
+            raise ValueError(f"Refusing to sync forbidden vault root: {r}")
+    return roots
+
+
+def resolve_url_and_token(args: argparse.Namespace, state: dict[str, Any]) -> tuple[str, str]:
+    url = (getattr(args, "url", "") or os.environ.get("PP_URL", "") or state.get("url", "")).strip().rstrip("/")
+    token = (
+        getattr(args, "token", "")
+        or os.environ.get("PP_SYNC_TOKEN", "")
+        or os.environ.get("PP_TOKEN", "")
+        or load_admin_credentials_token()
+    ).strip()
+    if not url:
+        raise ValueError("Missing remote URL (pass --url, set PP_URL, or clone first)")
+    if not token:
+        raise ValueError("Missing auth token (pass --token, set PP_SYNC_TOKEN/PP_TOKEN, or provide admin.credentials)")
+    return url, token
+
+
+# ============================================================================
+# 4. Hardened HTTP Client for `/api/sync/*`
+# ============================================================================
+
+def _is_loopback_host(hostname: str) -> bool:
+    h = hostname.strip().lower().strip("[]")
+    if h in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_remote_url(url: str, allow_insecure_http: bool = False) -> str:
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        raise ValueError(f"Unsupported remote URL scheme: {scheme!r}")
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError(f"Missing hostname in remote URL: {url!r}")
+    allow_env = os.environ.get("PP_ALLOW_INSECURE_HTTP", "").strip() == "1"
+    if scheme == "http" and not _is_loopback_host(host) and not (allow_insecure_http or allow_env):
+        raise ValueError(
+            f"Refusing insecure http:// connection to non-loopback host {host!r}; "
+            "use https:// or pass --allow-insecure-http (or PP_ALLOW_INSECURE_HTTP=1)"
+        )
+    return url.rstrip("/")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"Refusing automatic HTTP redirect ({code}) to {newurl}",
+            headers,
+            fp,
+        )
+
+
+class SyncClient:
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        timeout: int = 60,
+        allow_insecure_http: bool = False,
+    ) -> None:
+        self.base_url = validate_remote_url(base_url, allow_insecure_http=allow_insecure_http)
+        self.token = token
+        self.timeout = timeout
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._use_cookie_auth = False
+
+    def _send_once(
+        self,
+        method: str,
+        path: str,
+        body: bytes | None,
+        content_type: str | None,
+        use_cookie: bool,
+    ) -> tuple[int, bytes]:
+        if use_cookie:
+            headers = {"Cookie": f"pp_sid={self.token}"}
+        else:
+            headers = {"Authorization": f"Bearer {self.token}"}
+        if content_type:
+            headers["Content-Type"] = content_type
+        req = urllib.request.Request(
+            self.base_url + path,
+            data=body,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as e:
+            if 300 <= e.code < 400:
+                raise RuntimeError(f"Refusing HTTP redirect ({e.code}) on {method} {path}") from e
+            return e.code, e.read()
+
+    def _req(self, method: str, path: str, body: bytes | None = None, content_type: str | None = None) -> tuple[int, bytes]:
+        st, data = self._send_once(method, path, body, content_type, use_cookie=self._use_cookie_auth)
+        if st == 401 and not self._use_cookie_auth:
+            st2, data2 = self._send_once(method, path, body, content_type, use_cookie=True)
+            if st2 != 401:
+                self._use_cookie_auth = True
+                return st2, data2
+        return st, data
+
+    def discover_roots(self) -> dict[str, Any]:
+        st, body = self._req("GET", "/api/sync/roots")
+        if st != 200:
+            raise RuntimeError(f"GET /api/sync/roots failed ({st}): {body.decode('utf-8', 'replace')}")
+        return json.loads(body.decode("utf-8"))
+
+    def status(self, roots: list[str]) -> dict[str, str | None]:
+        qs = urllib.parse.urlencode({"roots": ",".join(roots)}, safe="/,:-")
+        st, body = self._req("GET", f"/api/sync/status?{qs}")
+        if st != 200:
+            raise RuntimeError(f"GET /api/sync/status failed ({st}): {body.decode('utf-8', 'replace')}")
+        out: dict[str, str | None] = {}
+        for line in body.decode("utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(" ", 1)
+            if len(parts) == 2:
+                r, h = parts[0].strip(), parts[1].strip()
+                out[r] = h if is_hex64(h) else None
+        return out
+
+    def missing(self, hashes: list[str]) -> list[str]:
+        if not hashes:
+            return []
+        payload = ("\n".join(hashes) + "\n").encode("ascii")
+        st, body = self._req("POST", "/api/sync/missing", body=payload, content_type="text/plain; charset=utf-8")
+        if st != 200:
+            raise RuntimeError(f"POST /api/sync/missing failed ({st}): {body.decode('utf-8', 'replace')}")
+        return [ln.strip() for ln in body.decode("utf-8").splitlines() if is_hex64(ln.strip())]
+
+    def get_object(self, h: str, root: str = "") -> bytes:
+        q = f"?{urllib.parse.urlencode({'root': root}, safe='/:,-')}" if root else ""
+        st, body = self._req("GET", f"/api/sync/object/{h}{q}")
+        if st != 200:
+            raise RuntimeError(f"GET /api/sync/object/{h} failed ({st}): {body.decode('utf-8', 'replace')}")
+        return body
+
+    def get_refs(self, h: str, root: str = "") -> list[str]:
+        q = f"?{urllib.parse.urlencode({'root': root}, safe='/:,-')}" if root else ""
+        st, body = self._req("GET", f"/api/sync/refs/{h}{q}")
+        if st != 200:
+            return []
+        return [ln.strip() for ln in body.decode("utf-8").splitlines() if is_hex64(ln.strip())]
+
+    def put_object(self, raw_tpk3: bytes) -> str:
+        b64 = base64.b64encode(raw_tpk3)
+        st, body = self._req("POST", "/api/sync/object", body=b64, content_type="text/plain; charset=utf-8")
+        if st != 200:
+            raise RuntimeError(f"POST /api/sync/object failed ({st}): {body.decode('utf-8', 'replace')}")
+        h = body.decode("utf-8").strip()
+        if not is_hex64(h):
+            raise RuntimeError(f"POST /api/sync/object returned invalid hash: {h!r}")
+        return h
+
+    def advance(self, root: str, prev: str | None, next_hash: str) -> tuple[bool, str]:
+        qs = urllib.parse.urlencode({"root": root, "prev": prev or "-"}, safe="/:-")
+        st, body = self._req("POST", f"/api/sync/advance?{qs}", body=next_hash.encode("ascii"), content_type="text/plain; charset=utf-8")
+        text = body.decode("utf-8", "replace").strip()
+        if st == 200:
+            return True, text
+        if st == 409:
+            return False, f"conflict (409): {text}"
+        raise RuntimeError(f"POST /api/sync/advance failed ({st}): {text}")
+
+
+# ============================================================================
+# 5. Commands: pull, clone, status, push
+# ============================================================================
+
+def collect_local_closure(store: Path, root_hash: str) -> list[str]:
+    """Return all locally-present CAS chunk hashes reachable from root_hash (iterative post-order: deps first)."""
+    if not is_hex64(root_hash) or not has_local_chunk(store, root_hash):
+        return []
+    visited: set[str] = set()
+    emitted: set[str] = set()
+    order: list[str] = []
+    stack: list[tuple[str, bool]] = [(root_hash, False)]
+
+    while stack:
+        h, expanded = stack.pop()
+        if expanded:
+            if h not in emitted:
+                emitted.add(h)
+                order.append(h)
+            continue
+        if h in visited or not has_local_chunk(store, h):
+            continue
+        visited.add(h)
+        stack.append((h, True))
+        _, embedded = verify_and_inspect_tpk3(read_local_chunk(store, h))
+        for ref in reversed(embedded):
+            if ref not in visited and has_local_chunk(store, ref):
+                stack.append((ref, False))
+
+    return order
+
+
+def do_pull(store: Path, client: SyncClient, roots: list[str], state: dict[str, Any], force: bool = False) -> dict[str, Any]:
+    remote = client.status(roots)
+    tracked: dict[str, str | None] = dict(state.get("roots") or {})
+
+    downloaded_chunks = 0
+    downloaded_bytes = 0
+    updated_roots: list[str] = []
+    conflicts: list[str] = []
+    skipped: list[str] = []
+
+    for r in roots:
+        rem_h = remote.get(r)
+        loc_h = read_local_root(store, r)
+        base_h = tracked.get(r)
+
+        if rem_h is None:
+            tracked.setdefault(r, base_h)
+            skipped.append(f"{r} (absent on remote)")
+            continue
+
+        if loc_h == rem_h and has_local_chunk(store, rem_h):
+            tracked[r] = rem_h
+            continue
+
+        local_dirty = loc_h is not None and loc_h != base_h
+        if local_dirty and not force:
+            conflicts.append(f"{r} (local={loc_h[:12]} base={(base_h or '-')[:12]} remote={rem_h[:12]})")
+            continue
+
+        # Bounded BFS over reachable chunks starting at rem_h
+        queue: collections.deque[str] = collections.deque([rem_h])
+        seen: set[str] = set()
+        while queue:
+            cur = queue.popleft()
+            if cur in seen:
+                continue
+            if len(seen) >= MAX_PULL_CHUNKS:
+                raise RuntimeError(f"Pull aborted: chunk count cap ({MAX_PULL_CHUNKS}) exceeded for root {r}")
+            seen.add(cur)
+            if has_local_chunk(store, cur):
+                _, embedded = verify_and_inspect_tpk3(read_local_chunk(store, cur))
+            else:
+                raw_tpk3 = client.get_object(cur, root=r)
+                downloaded_bytes += len(raw_tpk3)
+                if downloaded_bytes > MAX_PULL_BYTES:
+                    raise RuntimeError(f"Pull aborted: byte cap ({MAX_PULL_BYTES}) exceeded for root {r}")
+                embedded = write_local_chunk(store, cur, raw_tpk3)
+                downloaded_chunks += 1
+            if not embedded:
+                continue
+            for ref in client.get_refs(cur, root=r):
+                if ref not in seen:
+                    queue.append(ref)
+
+        write_local_root(store, r, rem_h)
+        tracked[r] = rem_h
+        updated_roots.append(f"{r} -> {rem_h[:12]}")
+
+    state["url"] = client.base_url
+    state["roots"] = tracked
+    save_state(store, state)
+    return {
+        "ok": len(conflicts) == 0,
+        "downloaded_chunks": downloaded_chunks,
+        "updated_roots": updated_roots,
+        "conflicts": conflicts,
+        "skipped": skipped,
+    }
+
+
+def cmd_pull(args: argparse.Namespace) -> int:
+    store = Path(args.store).resolve()
+    store.mkdir(parents=True, exist_ok=True)
+    state = load_state(store)
+    url, token = resolve_url_and_token(args, state)
+    client = SyncClient(url, token, allow_insecure_http=getattr(args, "allow_insecure_http", False))
+    roots = resolve_roots(args, state, client)
+    res = do_pull(store, client, roots, state, force=args.force)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Pulled from {url} into {store} ({res['downloaded_chunks']} new chunk(s))")
+        for u in res["updated_roots"]:
+            print(f"  updated  {u}")
+        for s in res["skipped"]:
+            print(f"  skipped  {s}")
+        for c in res["conflicts"]:
+            print(f"  CONFLICT {c}")
+    return 0 if res["ok"] else 1
+
+
+def cmd_clone(args: argparse.Namespace) -> int:
+    store = Path(args.store).resolve()
+    store.mkdir(parents=True, exist_ok=True)
+    if not args.no_boot and read_local_root(store, "system/main") is None:
+        if not LAUNCHER.exists():
+            raise RuntimeError(f"Launcher not found at {LAUNCHER}; pass --no-boot for data-only clone")
+        subprocess.run(
+            [str(LAUNCHER), "boot", str(store)],
+            check=True,
+            stdout=subprocess.DEVNULL if args.json else sys.stderr,
+        )
+    state = load_state(store)
+    args.url = args.remote_url
+    url, token = resolve_url_and_token(args, state)
+    client = SyncClient(url, token, allow_insecure_http=getattr(args, "allow_insecure_http", False))
+    roots = resolve_roots(args, state, client)
+    res = do_pull(store, client, roots, state, force=True)
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Cloned {url} -> {store} ({res['downloaded_chunks']} chunk(s), {len(res['updated_roots'])} root(s))")
+        for u in res["updated_roots"]:
+            print(f"  root     {u}")
+        for s in res["skipped"]:
+            print(f"  absent   {s}")
+        if not args.no_boot:
+            print(f"\nWork locally:\n  {LAUNCHER} serve {store} 18080")
+    return 0 if res["ok"] else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    store = Path(args.store).resolve()
+    state = load_state(store)
+    url, token = resolve_url_and_token(args, state)
+    client = SyncClient(url, token, allow_insecure_http=getattr(args, "allow_insecure_http", False))
+    roots = resolve_roots(args, state, client)
+    remote = client.status(roots)
+    tracked: dict[str, str | None] = state.get("roots") or {}
+
+    rows = []
+    for r in roots:
+        loc_h = read_local_root(store, r)
+        rem_h = remote.get(r)
+        base_h = tracked.get(r)
+        if loc_h == rem_h:
+            st = "clean" if loc_h is not None else "empty"
+        elif loc_h is not None and rem_h == base_h:
+            st = "ahead"
+        elif rem_h is not None and loc_h == base_h:
+            st = "behind"
+        elif loc_h is None and rem_h is not None:
+            st = "remote-only"
+        elif rem_h is None and loc_h is not None:
+            st = "local-only"
+        else:
+            st = "diverged"
+        rows.append({
+            "root": r,
+            "state": st,
+            "local": loc_h,
+            "base": base_h,
+            "remote": rem_h,
+        })
+
+    if args.json:
+        print(json.dumps({"url": url, "store": str(store), "roots": rows}, indent=2))
+    else:
+        print(f"Remote: {url}\nStore:  {store}")
+        for row in rows:
+            l = (row["local"] or "-")[:12]
+            b = (row["base"] or "-")[:12]
+            rm = (row["remote"] or "-")[:12]
+            print(f"  {row['state']:11s}  {row['root']:28s}  local={l:12s} base={b:12s} remote={rm:12s}")
+    return 0
+
+
+def cmd_push(args: argparse.Namespace) -> int:
+    store = Path(args.store).resolve()
+    state = load_state(store)
+    url, token = resolve_url_and_token(args, state)
+    client = SyncClient(url, token, allow_insecure_http=getattr(args, "allow_insecure_http", False))
+    roots = resolve_roots(args, state, client)
+    remote = client.status(roots)
+    tracked: dict[str, str | None] = dict(state.get("roots") or {})
+
+    uploaded_chunks = 0
+    pushed_roots: list[str] = []
+    conflicts: list[str] = []
+    unchanged: list[str] = []
+
+    for r in roots:
+        loc_h = read_local_root(store, r)
+        rem_h = remote.get(r)
+        base_h = tracked.get(r)
+
+        if loc_h is None:
+            unchanged.append(f"{r} (no local root)")
+            continue
+        if loc_h == rem_h:
+            tracked[r] = loc_h
+            unchanged.append(f"{r} (already up to date)")
+            continue
+        if rem_h != base_h and not args.force:
+            conflicts.append(f"{r} (remote moved: base={(base_h or '-')[:12]} remote={(rem_h or '-')[:12]} local={loc_h[:12]})")
+            continue
+
+        closure = collect_local_closure(store, loc_h)
+        if not closure:
+            raise RuntimeError(f"Local chunk missing for root {r} ({loc_h})")
+        missing_hashes = client.missing(closure)
+        missing_set = set(missing_hashes)
+        # Preserve dependency order (leaves/children first, root last)
+        to_upload = [h for h in closure if h in missing_set]
+
+        if args.dry_run:
+            pushed_roots.append(f"{r} (dry-run: would upload {len(to_upload)} chunk(s), advance -> {loc_h[:12]})")
+            continue
+
+        for h in to_upload:
+            stored = client.put_object(read_local_chunk(store, h))
+            if stored != h:
+                raise RuntimeError(f"Server stored hash mismatch: sent {h}, got {stored}")
+            uploaded_chunks += 1
+
+        expected_prev = rem_h if args.force else base_h
+        ok, msg = client.advance(r, expected_prev, loc_h)
+        if ok:
+            tracked[r] = loc_h
+            pushed_roots.append(f"{r} -> {loc_h[:12]} ({len(to_upload)} chunk(s))")
+        else:
+            conflicts.append(f"{r}: {msg}")
+
+    if not args.dry_run:
+        state["url"] = url
+        state["roots"] = tracked
+        save_state(store, state)
+
+    res = {
+        "ok": len(conflicts) == 0,
+        "uploaded_chunks": uploaded_chunks,
+        "pushed_roots": pushed_roots,
+        "conflicts": conflicts,
+        "unchanged": unchanged,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Pushed {store} -> {url} ({uploaded_chunks} chunk(s) uploaded)")
+        for p in pushed_roots:
+            print(f"  pushed   {p}")
+        for u in unchanged:
+            print(f"  clean    {u}")
+        for c in conflicts:
+            print(f"  CONFLICT {c}")
+    return 0 if res["ok"] else 1
+
+
+def _root_belongs_to_graduate(root_name: str, user: str) -> bool:
+    if not root_name or "vault/" in root_name:
+        return False
+    if root_name in ("system/main", "os/clock_ns"):
+        return True
+    if root_name.startswith("os/") or root_name.startswith("system/"):
+        return False
+    allowed_prefixes = (
+        f"branch/{user}/",
+        f"repl/{user}/",
+        f"live/{user}/",
+        f"data/u/{user}/",
+        f"data.u.{user}.",
+        f"erde/u/{user}/",
+    )
+    return root_name.startswith(allowed_prefixes)
+
+
+def cmd_remote(args: argparse.Namespace) -> int:
+    store = Path(args.store).resolve()
+    state = load_state(store)
+    if args.set_url:
+        old_url = state.get("url", "")
+        new_url = args.set_url.strip().rstrip("/")
+        state["url"] = new_url
+        save_state(store, state)
+        out = {"ok": True, "store": str(store), "old_url": old_url, "url": new_url}
+        if args.json:
+            print(json.dumps(out, indent=2))
+        else:
+            print(f"Updated remote for {store}:\n  {old_url or '(none)'} -> {new_url}")
+        return 0
+    out = {
+        "ok": True,
+        "store": str(store),
+        "url": state.get("url", ""),
+        "user": state.get("user", ""),
+        "roots": sorted((state.get("roots") or {}).keys()),
+    }
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Store:  {store}\nRemote: {out['url'] or '(unset)'}\nUser:   {out['user'] or '(unset)'}\nRoots:  {len(out['roots'])}")
+        for r in out["roots"]:
+            print(f"  - {r}")
+    return 0
+
+
+def _validate_graduate_inputs(user: str, password: str, token: str, domain: str, port: int) -> None:
+    if not USER_RE.match(user):
+        raise ValueError(f"Invalid graduate username {user!r} (must match ^[a-z0-9][a-z0-9._-]{{0,31}}$)")
+    if domain:
+        if len(domain) > 253 or not DOMAIN_RE.match(domain):
+            raise ValueError(f"Invalid domain {domain!r}")
+    if not password or any(c in password for c in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid password: must be non-empty and contain no CR/LF/NUL")
+    if not token or any(c in token for c in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid token: must be non-empty and contain no CR/LF/NUL")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port: {port}")
+
+
+def cmd_graduate(args: argparse.Namespace) -> int:
+    """Promote a local cloned `.ppstore` into a sovereign, self-hostable Pricklypear OS instance."""
+    src_store = Path(args.store).resolve()
+    out_dir = Path(args.out).resolve()
+    if not src_store.is_dir():
+        raise RuntimeError(f"Source store not found: {src_store}")
+    if out_dir.exists() and not args.force:
+        raise RuntimeError(f"Output directory already exists: {out_dir} (pass --force to overwrite)")
+    if not LAUNCHER.exists():
+        raise RuntimeError(f"Launcher not found at {LAUNCHER}")
+
+    state = load_state(src_store)
+    user = (args.user or state.get("user") or "admin").strip()
+    password = (args.password or secrets.token_urlsafe(18)).strip()
+    token = (args.token or f"pp-sovereign-{secrets.token_hex(16)}").strip()
+    domain = (args.domain or "").strip()
+    port = int(args.port)
+    _validate_graduate_inputs(user, password, token, domain, port)
+
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    dest_store = out_dir / "store"
+    dest_secrets = out_dir / "secrets"
+    dest_store.mkdir(parents=True, exist_ok=True)
+    dest_secrets.mkdir(parents=True, exist_ok=True)
+    os.chmod(dest_secrets, 0o700)
+
+    # Copy ONLY verified CAS roots belonging to `<user>` + `system/main` and their reachable closures.
+    # Never copies `os/identities`, other users' roots, or any `vault/*` secrets!
+    src_roots_dir = src_store / "roots"
+    kept_roots: list[str] = []
+    copied_chunks: set[str] = set()
+    if src_roots_dir.is_dir():
+        for rf in sorted(src_roots_dir.glob("*.root")):
+            rname = decode_root_filename(rf.name)
+            if not _root_belongs_to_graduate(rname, user):
+                continue
+            h = read_local_root(src_store, rname)
+            if not h:
+                continue
+            closure = collect_local_closure(src_store, h)
+            for ch in closure:
+                if ch not in copied_chunks and has_local_chunk(src_store, ch):
+                    raw = read_local_chunk(src_store, ch)
+                    write_local_chunk(dest_store, ch, raw)
+                    copied_chunks.add(ch)
+            write_local_root(dest_store, rname, h)
+            kept_roots.append(rname)
+
+    # Ensure OS image (`system/main`) is present in the graduated store.
+    if read_local_root(dest_store, "system/main") is None:
+        subprocess.run(
+            [str(LAUNCHER), "boot", str(dest_store)],
+            check=True,
+            stdout=subprocess.DEVNULL if args.json else sys.stderr,
+        )
+
+    # Seed `<user>` as sovereign admin of this brand-new instance.
+    subprocess.run(
+        [str(LAUNCHER), "seed-admin", str(dest_store), user, password, token],
+        check=True,
+        stdout=subprocess.DEVNULL if args.json else sys.stderr,
+    )
+
+    # Mint a brand-new X25519 vault keypair (private key stays 0600 in secrets/vault.key; only pubkey enters CAS).
+    vault_key = dest_secrets / "vault.key"
+    subprocess.run(
+        [str(LAUNCHER), "init-vault", str(dest_store), str(vault_key)],
+        check=True,
+        stdout=subprocess.DEVNULL if args.json else sys.stderr,
+    )
+
+    if domain:
+        subprocess.run(
+            [str(LAUNCHER), "set-domain", str(dest_store), domain],
+            check=True,
+            stdout=subprocess.DEVNULL if args.json else sys.stderr,
+        )
+
+    # Write 0600 admin credentials atomically (no 0644 TOCTOU window)
+    creds_path = out_dir / "admin.credentials"
+    creds_text = (
+        f"# Sovereign Pricklypear OS credentials (graduated from {src_store})\n"
+        f"ADMIN_USER={user}\n"
+        f"ADMIN_PASSWORD={password}\n"
+        f"ADMIN_TOKEN={token}\n"
+    )
+    atomic_write_bytes(creds_path, creds_text.encode("utf-8"), mode=0o600)
+
+    # Write 0600 .env atomically + docker-compose.yml + 1-click bare-metal launcher + README
+    env_text = (
+        f"PP_ADMIN_USER={user}\n"
+        f"PP_ADMIN_PASS={password}\n"
+        f"PP_PORT={port}\n"
+        + (f"PP_DOMAIN={domain}\n" if domain else "# PP_DOMAIN=me.example.com\n")
+    )
+    atomic_write_bytes(out_dir / ".env", env_text.encode("utf-8"), mode=0o600)
+
+    compose_text = f"""# Graduated Sovereign Pricklypear OS Instance (owner: {user})
+# Deploy anywhere: `docker compose up -d` (add `--profile tls` with PP_DOMAIN set)
+services:
+  pricklypear:
+    image: ghcr.io/sroerick/pricklypear:web
+    restart: unless-stopped
+    ports:
+      - "${{PP_PORT:-{port}}}:8080"
+    volumes:
+      - ./store:/data/store
+    environment:
+      PP_ADMIN_USER: "${{PP_ADMIN_USER:-{user}}}"
+      PP_ADMIN_PASS: "${{PP_ADMIN_PASS}}"
+      PP_DOMAIN: "${{PP_DOMAIN:-}}"
+
+  erde-worker:
+    image: ghcr.io/sroerick/pricklypear:worker
+    restart: unless-stopped
+    volumes:
+      - ./store:/data/store
+      - ./secrets:/secrets:ro
+    depends_on:
+      - pricklypear
+"""
+    atomic_write_bytes(out_dir / "docker-compose.yml", compose_text.encode("utf-8"))
+
+    q_user = shlex.quote(user)
+    q_launcher = shlex.quote(str(LAUNCHER))
+    q_port = shlex.quote(str(port))
+    start_script = f"""#!/usr/bin/env bash
+set -euo pipefail
+DIR="$(cd "$(dirname "$0")" && pwd)"
+PORT="${{1:-{q_port}}}"
+echo "Starting sovereign Pricklypear OS for "{q_user}" on http://127.0.0.1:$PORT"
+exec {q_launcher} serve "$DIR/store" "$PORT"
+"""
+    start_path = out_dir / "start-local.sh"
+    atomic_write_bytes(start_path, start_script.encode("utf-8"), mode=0o755)
+
+    deploy_readme = f"""# Sovereign Pricklypear OS Bundle (`{user}`)
+
+Graduated cleanly from `{src_store}`.
+Contains **only** `{user}`'s personal CAS roots (`{len(kept_roots)}` roots, `{len(copied_chunks)}` verified Merkle chunks), a fresh admin identity, and a brand-new X25519 vault keypair (`secrets/vault.key`).
+
+## Option A — Run Locally Right Now
+```sh
+./start-local.sh {port}
+```
+
+## Option B — Deploy on Any VPS / Homelab with Docker
+```sh
+scp -r . user@my-vps:~/my-pricklypear
+ssh user@my-vps 'cd ~/my-pricklypear && docker compose up -d'
+```
+
+## Repoint Your Laptop's `pp-sync` / `pp-drive`
+```sh
+pp-sync remote "{src_store}" --set-url https://{domain or 'my-vps.example.com'}
+```
+Credentials are saved (mode 0600) in `admin.credentials`.
+"""
+    atomic_write_bytes(out_dir / "README-DEPLOY.md", deploy_readme.encode("utf-8"))
+
+    repointed = ""
+    if args.repoint:
+        repointed = args.repoint.strip().rstrip("/")
+        state["url"] = repointed
+        state["user"] = user
+        save_state(src_store, state)
+
+    res = {
+        "ok": True,
+        "user": user,
+        "out_dir": str(out_dir),
+        "store": str(dest_store),
+        "kept_roots": kept_roots,
+        "copied_chunks": len(copied_chunks),
+        "credentials": str(creds_path),
+        "vault_key": str(vault_key),
+        "domain": domain,
+        "port": port,
+        "repointed_to": repointed,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Graduated sovereign Pricklypear OS for '{user}' -> {out_dir}")
+        print(f"  roots:       {len(kept_roots)} ({', '.join(kept_roots)})")
+        print(f"  chunks:      {len(copied_chunks)} verified Merkle chunks")
+        print(f"  credentials: {creds_path} (0600)")
+        print(f"  vault key:   {vault_key} (0600, fresh X25519 keypair)")
+        if repointed:
+            print(f"  repointed:   {src_store} -> {repointed}")
+        print(f"\nRun locally:   {start_path}")
+        print(f"Or deploy VPS: cd {out_dir} && docker compose up -d")
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="pp-sync", description="Local-first Merkle CAS sync for Pricklypear OS")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pc = sub.add_parser("clone", help="Boot a local Pricklypear CAS store and pull remote roots")
+    pc.add_argument("remote_url", help="Remote Pricklypear OS URL (e.g. https://pricklypear.rocks)")
+    pc.add_argument("store", help="Local TCVM store directory path")
+    pc.add_argument("--token", default="", help="Bearer auth token (or PP_SYNC_TOKEN / PP_TOKEN / admin.credentials)")
+    pc.add_argument("--roots", default="", help="Comma-separated CAS roots to clone")
+    pc.add_argument("--preset", default="", choices=("", "me", "drive", "bugs", "feedback", "personal", "all"))
+    pc.add_argument("--user", default="admin", help="Username for personal preset")
+    pc.add_argument("--no-boot", action="store_true", help="Skip booting OS image bundles (data-only CAS clone)")
+    pc.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
+    pc.add_argument("--json", action="store_true")
+    pc.set_defaults(func=cmd_clone)
+
+    pl = sub.add_parser("pull", help="Pull remote CAS roots and missing Merkle chunks into local store")
+    pl.add_argument("store", help="Local TCVM store directory path")
+    pl.add_argument("--url", default="", help="Remote Pricklypear OS URL (defaults to sync-state.json / PP_URL)")
+    pl.add_argument("--token", default="", help="Bearer auth token")
+    pl.add_argument("--roots", default="", help="Comma-separated CAS roots")
+    pl.add_argument("--preset", default="", choices=("", "me", "drive", "bugs", "feedback", "personal", "all"))
+    pl.add_argument("--user", default="admin")
+    pl.add_argument("--force", action="store_true", help="Overwrite locally-modified roots")
+    pl.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
+    pl.add_argument("--json", action="store_true")
+    pl.set_defaults(func=cmd_pull)
+
+    ps = sub.add_parser("status", help="Compare local CAS roots against remote Pricklypear OS")
+    ps.add_argument("store", help="Local TCVM store directory path")
+    ps.add_argument("--url", default="")
+    ps.add_argument("--token", default="")
+    ps.add_argument("--roots", default="")
+    ps.add_argument("--preset", default="", choices=("", "me", "drive", "bugs", "feedback", "personal", "all"))
+    ps.add_argument("--user", default="admin")
+    ps.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_status)
+
+    pp = sub.add_parser("push", help="Upload delta TPK3 chunks and atomically advance remote CAS roots")
+    pp.add_argument("store", help="Local TCVM store directory path")
+    pp.add_argument("--url", default="")
+    pp.add_argument("--token", default="")
+    pp.add_argument("--roots", default="")
+    pp.add_argument("--preset", default="", choices=("", "me", "drive", "bugs", "feedback", "personal", "all"))
+    pp.add_argument("--user", default="admin")
+    pp.add_argument("--dry-run", action="store_true")
+    pp.add_argument("--force", action="store_true", help="Use current remote head as expected prev")
+    pp.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
+    pp.add_argument("--json", action="store_true")
+    pp.set_defaults(func=cmd_push)
+
+    pr = sub.add_parser("remote", help="Show or repoint the remote Pricklypear OS URL for a local store")
+    pr.add_argument("store", help="Local TCVM store directory path")
+    pr.add_argument("--set-url", default="", help="Set a new remote URL (e.g. your newly self-hosted server)")
+    pr.add_argument("--json", action="store_true")
+    pr.set_defaults(func=cmd_remote)
+
+    pg = sub.add_parser("graduate", help="One-click promote a local .ppstore into a sovereign self-hosted instance")
+    pg.add_argument("store", help="Local TCVM store directory path")
+    pg.add_argument("--out", required=True, help="Output directory for the sovereign deployment bundle")
+    pg.add_argument("--user", default="", help="Owner username to promote to sovereign admin (defaults to store state)")
+    pg.add_argument("--password", default="", help="Admin password (auto-generated if omitted)")
+    pg.add_argument("--token", default="", help="Admin bearer token (auto-generated if omitted)")
+    pg.add_argument("--domain", default="", help="Optional custom domain for cookie/TLS config")
+    pg.add_argument("--port", type=int, default=8080, help="HTTP port for local/Docker deployment")
+    pg.add_argument("--repoint", default="", help="Optionally repoint source store's remote URL to this URL")
+    pg.add_argument("--force", action="store_true", help="Overwrite existing output directory")
+    pg.add_argument("--json", action="store_true")
+    pg.set_defaults(func=cmd_graduate)
+
+    args = p.parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"pp-sync error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

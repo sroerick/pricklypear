@@ -7,38 +7,71 @@ CATALOG_DIR="$BASE_DIR/catalog"
 STORE_DIR="${PP_STORE_DIR:-/data/store}"
 PLUGINS_DIR="${PP_PLUGINS_DIR:-/data/plugins}"
 
+validate_pkg_name() {
+  local name="$1"
+  if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == .* ]] || [[ "$name" == *..* ]]; then
+    echo "Invalid package name: $name" >&2
+    return 1
+  fi
+}
+
 case "${1:-help}" in
   catalog)
-    echo "=== Minimal Base Surface (always loaded) ==="
-    ls -1 "$BASE_DIR/tpacks"/*.tpack | xargs -r -n1 basename | sed 's/^/  [base] /'
-    echo "=== Installed Opt-In Packages ($PLUGINS_DIR) ==="
     shopt -s nullglob
+    echo "=== Minimal Base Surface (always loaded) ==="
+    for p in "$BASE_DIR/tpacks"/*.tpack; do
+      printf '  [base] %s\n' "$(basename "$p")"
+    done
+    echo "=== Installed Opt-In Packages ($PLUGINS_DIR) ==="
     installed=("$PLUGINS_DIR"/*.tpack)
-    shopt -u nullglob
     if [[ ${#installed[@]} -eq 0 ]]; then
       echo "  (none installed)"
     else
-      for p in "${installed[@]}"; do echo "  [installed] $(basename "$p")"; done
+      for p in "${installed[@]}"; do
+        printf '  [installed] %s\n' "$(basename "$p")"
+      done
     fi
     echo "=== Available Catalog Packages ($CATALOG_DIR) ==="
-    ls -1 "$CATALOG_DIR"/*.tpack | xargs -r -n1 basename | sed 's/\.tpack$//' | sed 's/^/  /'
+    for p in "$CATALOG_DIR"/*.tpack; do
+      bn="$(basename "$p")"
+      printf '  %s\n' "${bn%.tpack}"
+    done
+    shopt -u nullglob
     ;;
   install)
     spec="${2:?usage: pp-ctl install <catalog-name|file.tpack>}"
-    if [[ -f "$spec" ]]; then pkg="$spec"
-    elif [[ -f "$CATALOG_DIR/$spec" ]]; then pkg="$CATALOG_DIR/$spec"
-    elif [[ -f "$CATALOG_DIR/${spec}.tpack" ]]; then pkg="$CATALOG_DIR/${spec}.tpack"
-    else echo "Package not found: $spec" >&2; exit 1; fi
+    if [[ "$spec" == */* ]]; then
+      base="$(basename "$spec")"
+      validate_pkg_name "$base"
+      [[ "$base" == *.tpack ]] || { echo "Package file must end with .tpack: $base" >&2; exit 1; }
+      [[ -f "$spec" ]] || { echo "Package not found: $spec" >&2; exit 1; }
+      pkg="$spec"
+    else
+      validate_pkg_name "$spec"
+      if [[ -f "$CATALOG_DIR/$spec" ]]; then
+        pkg="$CATALOG_DIR/$spec"
+      elif [[ -f "$CATALOG_DIR/${spec}.tpack" ]]; then
+        pkg="$CATALOG_DIR/${spec}.tpack"
+      else
+        echo "Package not found: $spec" >&2
+        exit 1
+      fi
+    fi
+    base="$(basename "$pkg")"
+    validate_pkg_name "$base"
     "$TCVM" verify "$pkg"
-    cp -f "$pkg" "$PLUGINS_DIR/$(basename "$pkg")"
-    echo "Installed $(basename "$pkg") into $PLUGINS_DIR. Restart the pricklypear container to activate."
+    cp -f "$pkg" "$PLUGINS_DIR/$base"
+    echo "Installed $base into $PLUGINS_DIR. Restart the pricklypear container to activate."
     ;;
   remove)
     name="${2:?usage: pp-ctl remove <pkg-name>}"
-    target="$PLUGINS_DIR/${name%.tpack}.tpack"
-    [[ -f "$target" ]] || { echo "Not installed: $(basename "$target")" >&2; exit 1; }
+    validate_pkg_name "$name"
+    base="${name%.tpack}.tpack"
+    validate_pkg_name "$base"
+    target="$PLUGINS_DIR/$base"
+    [[ -f "$target" ]] || { echo "Not installed: $base" >&2; exit 1; }
     rm -f "$target"
-    echo "Removed $(basename "$target"). Restart the pricklypear container to apply."
+    echo "Removed $base. Restart the pricklypear container to apply."
     ;;
   set-domain)
     dom="${2:-}"

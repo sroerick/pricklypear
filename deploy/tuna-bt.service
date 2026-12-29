@@ -2,21 +2,42 @@
 Description=Tuna BitTorrent Web UI & JSON-RPC Server (Pricklypear Showcase)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
-User=pricklypear
-Group=pricklypear
-UMask=0007
+User=pricklypear-suite
+Group=pricklypear-suite
+UMask=0027
 WorkingDirectory=/var/lib/pricklypear/suite
-ExecStart=/opt/pricklypear-os/suite/bin/tuna-bt --caps all ui --host 127.0.0.1 --port 18085 --dir /var/lib/pricklypear/suite/bt-downloads --torrents /var/lib/pricklypear/suite/bt-torrents
+ExecStart=/opt/pricklypear-os/suite/bin/tuna-bt --caps store,tcp,fs,http,cli,host.now_ns,host.random_bytes ui --host 127.0.0.1 --port 18085 --dir /var/lib/pricklypear/suite/bt-downloads --torrents /var/lib/pricklypear/suite/bt-torrents
 Restart=on-failure
 RestartSec=2s
+TasksMax=128
+MemoryMax=256M
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 ReadWritePaths=/var/lib/pricklypear/suite
+InaccessiblePaths=/var/lib/pricklypear/store /etc/pricklypear
 
 [Install]
 WantedBy=multi-user.target

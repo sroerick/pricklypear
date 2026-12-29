@@ -288,6 +288,14 @@ def main() -> int:
         worker_env["PP_TCVM_BIN"] = "/home/roerick/repomaxx/tuna-native/bin/tcvm"
         worker_env["PP_STORE_DIR"] = store
         worker_env["PP_VAULT_KEY"] = vault_key_file
+        res_gated = subprocess.run(
+            ["python3", os.path.join(ROOT, "deploy", "pp-erde-worker-run"), "--unseal-test", "admin", "openai"],
+            env=worker_env,
+            capture_output=True,
+            text=True,
+        )
+        assert_true(res_gated.returncode != 0, "--unseal-test rejected without PP_ALLOW_UNSEAL_TEST=1", res_gated.stdout + res_gated.stderr)
+        worker_env["PP_ALLOW_UNSEAL_TEST"] = "1"
         unsealed = subprocess.check_output(
             ["python3", os.path.join(ROOT, "deploy", "pp-erde-worker-run"), "--unseal-test", "admin", "openai"],
             env=worker_env,
@@ -349,21 +357,31 @@ def main() -> int:
         assert_eq(st, 200, "Unauthenticated GET / -> 200 Welcome")
         assert_true("Welcome to Pricklypear" in body and "/invites/redeem" in body, "Welcome screen explains self-editing OS + invite redemption")
 
-        # Authenticated GET / renders Pi + Roam Studio (Notes canvas + Erde agent dialogue)
+        # Authenticated GET / renders Filmstrip OS WM directly
         st, _, _, body = req(
             port2,
             "GET",
             "/",
             headers={"Authorization": "Bearer tok-admin-secret", "Host": "pricklypear.rocks"},
         )
-        assert_eq(st, 200, "GET / Pi + Roam Studio -> 200")
+        assert_eq(st, 200, "GET / Filmstrip WM -> 200")
+        assert_true("fs-showcase-data" in body and "/static/filmstrip.js" in body, "GET / renders Filmstrip WM")
+
+        # Pi + Roam Studio remains available at GET /studio
+        st, _, _, body = req(
+            port2,
+            "GET",
+            "/studio",
+            headers={"Authorization": "Bearer tok-admin-secret", "Host": "pricklypear.rocks"},
+        )
+        assert_eq(st, 200, "GET /studio Pi + Roam Studio -> 200")
         assert_true("pp-studio-cfg" in body and "/static/studio.js" in body, "Studio loads /static/studio.js and config")
         assert_true('src="/notes"' in body and "What do you want to create?" in body, "Studio mounts /notes canvas + Erde creation dialogue")
 
         st, _, _, body = req(port2, "GET", "/static/studio.js")
         assert_eq(st, 200, "GET /static/studio.js -> 200")
 
-        # Filmstrip Virtual Desktop Showcase remains available at GET /review
+        # Filmstrip WM alias remains available at GET /review
         st, _, _, body = req(
             port2,
             "GET",
@@ -530,9 +548,12 @@ def main() -> int:
         assert_true(bool(alice_cookie), "alice received session cookie", str(sc_alice))
         alice_hdr = {"Cookie": alice_cookie, "Content-Type": "application/json"}
 
-        # Alice lands in her own Studio, is denied admin /users, and is isolated from admin CAS roots!
+        # Alice lands in Filmstrip WM on / (and personalized Studio at /studio), is denied admin /users, and is isolated from admin CAS roots!
         st, _, _, body = req(port2, "GET", "/", headers={"Cookie": alice_cookie})
-        assert_eq(st, 200, "alice GET / Studio -> 200")
+        assert_eq(st, 200, "alice GET / Filmstrip WM -> 200")
+        assert_true("fs-showcase-data" in body, "alice GET / renders Filmstrip WM")
+        st, _, _, body = req(port2, "GET", "/studio", headers={"Cookie": alice_cookie})
+        assert_eq(st, 200, "alice GET /studio -> 200")
         assert_true("/live/alice/" in body, "Studio personalizes /live/alice/ for alice")
 
         st, _, _, _ = req(port2, "GET", "/users", headers={"Cookie": alice_cookie})
@@ -562,7 +583,59 @@ def main() -> int:
         assert_eq(st, 200, "alice GET /notes -> 200")
         assert_true("alice-ideas" in body and "daily-log" not in body, "alice /notes shows only alice's docs (not admin's)")
 
-        print("\nALL PI+ROAM STUDIO + ERDE TOOLS + MULTI-USER + VAULT + SHOWCASE CHECKS PASSED!")
+        print("11. Testing HTMX 4 + Honest Optimistic Loading (/static/htmx.min.js, /static/hx-optimistic.js, partials)...")
+        st, hdrs, _, htmx_body = req(port2, "GET", "/static/htmx.min.js")
+        assert_eq(st, 200, "GET /static/htmx.min.js -> 200")
+        assert_true("4.0.0-beta6" in htmx_body and len(htmx_body) > 30000, "serves full HTMX 4 bundle")
+        assert_true("javascript" in hdrs.get("Content-Type", ""), "htmx.min.js Content-Type is JS", str(hdrs))
+
+        st, hdrs, _, opt_body = req(port2, "GET", "/static/hx-optimistic.js")
+        assert_eq(st, 200, "GET /static/hx-optimistic.js -> 200")
+        assert_true("registerExtension('hx-optimistic'" in opt_body and "outerMorph" in opt_body, "serves hx-optimistic extension")
+
+        st, _, _, css_body = req(port2, "GET", "/static/theme.css")
+        assert_eq(st, 200, "GET /static/theme.css -> 200")
+        assert_true(".hx-optimistic-pending" in css_body and ".hx-optimistic-closing" in css_body, "theme.css includes honest pending styles")
+
+        # Decorated app page (/notes) and OS pages (/erde, /feedback, /drive) inject HTMX + hx-optimistic
+        assert_true('/static/htmx.min.js' in body and '/static/hx-optimistic.js' in body, "/notes injects HTMX 4 + hx-optimistic scripts")
+        for pg, marker in (
+            ("/erde", 'hx-optimistic="append:#erde-msgs"'),
+            ("/feedback", 'hx-optimistic="prepend:#feedback-tbody"'),
+            ("/drive", 'hx-optimistic="prepend:#drive-entries-tbody"'),
+        ):
+            st, _, _, pbody = req(port2, "GET", pg, headers={"Authorization": "Bearer tok-admin-secret"})
+            assert_eq(st, 200, f"GET {pg} -> 200")
+            assert_true('/static/htmx.min.js' in pbody and '/static/hx-optimistic.js' in pbody, f"{pg} loads HTMX + hx-optimistic")
+            assert_true(marker in pbody, f"{pg} declares honest optimistic hook ({marker})")
+
+        # HX-Request: true mutations return clean partial fragments (no <!doctype html>)
+        hx_hdr = {
+            "Authorization": "Bearer tok-admin-secret",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "HX-Request": "true",
+        }
+        st, _, _, frag = req(port2, "POST", "/erde/post", urllib.parse.urlencode({"prompt": "optimistic hello"}), hx_hdr)
+        assert_eq(st, 200, "HX POST /erde/post -> 200 partial")
+        assert_true('id="erde-pane"' in frag and "optimistic hello" in frag and "<!doctype html>" not in frag, "HX /erde/post returns clean #erde-pane fragment")
+
+        st, _, _, frag = req(
+            port2, "POST", "/feedback",
+            urllib.parse.urlencode({"app": "notes", "verdict": "idea", "severity": "low", "route": "/notes", "title": "Instant greyed feedback", "notes": "Works via HTMX"}),
+            hx_hdr,
+        )
+        assert_eq(st, 200, "HX POST /feedback -> 200 partial")
+        assert_true('id="feedback-pane"' in frag and "Instant greyed feedback" in frag and "<!doctype html>" not in frag, "HX /feedback returns clean #feedback-pane fragment")
+
+        st, _, _, frag = req(port2, "POST", "/drive/mkdir", urllib.parse.urlencode({"dir": "", "name": "opt-folder"}), hx_hdr)
+        assert_eq(st, 200, "HX POST /drive/mkdir -> 200 partial")
+        assert_true('id="drive-pane"' in frag and "opt-folder/" in frag and "<!doctype html>" not in frag, "HX /drive/mkdir returns clean #drive-pane fragment")
+
+        st, _, _, frag = req(port2, "POST", "/drive/delete", urllib.parse.urlencode({"path": "opt-folder", "return_path": ""}), hx_hdr)
+        assert_eq(st, 200, "HX POST /drive/delete -> 200 partial")
+        assert_true('id="drive-pane"' in frag and "opt-folder/" not in frag and "<!doctype html>" not in frag, "HX /drive/delete removes folder in clean fragment")
+
+        print("\nALL PI+ROAM STUDIO + ERDE TOOLS + MULTI-USER + VAULT + HTMX OPTIMISTIC CHECKS PASSED!")
         return 0
     finally:
         if proc is not None:

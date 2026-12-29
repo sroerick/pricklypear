@@ -1,0 +1,43 @@
+[Unit]
+Description=Tuna BitTorrent Local Demo Tracker & BEP 3 Seeder Swarm (Pricklypear Showcase)
+After=network-online.target
+Wants=network-online.target
+Before=tuna-bt.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=pricklypear-suite
+Group=pricklypear-suite
+UMask=0027
+WorkingDirectory=/var/lib/pricklypear/suite
+ExecStart=/usr/bin/python3 /opt/pricklypear-os/deploy/bt-demo-swarm.py --host 127.0.0.1 --tracker-port 16969 --torrents /var/lib/pricklypear/suite/bt-torrents --seed-data /var/lib/pricklypear/suite/bt-seed-data
+Restart=on-failure
+RestartSec=2s
+TasksMax=128
+MemoryMax=256M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+InaccessiblePaths=/var/lib/pricklypear/store /etc/pricklypear
+
+[Install]
+WantedBy=multi-user.target

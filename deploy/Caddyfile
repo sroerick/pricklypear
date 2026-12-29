@@ -1,7 +1,20 @@
 (pp_app_routes) {
 	encode gzip zstd
-	@shutdown path /shutdown /_shutdown
+	request_body {
+		max_size 25MB
+	}
+	request_header -X-Pricklypear-User
+	request_header -X-Pricklypear-Admin
+	@shutdown path_regexp shutdown (?i)^/(_?shutdown)(/|$)
 	respond @shutdown 403
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		Content-Security-Policy "frame-ancestors 'self'"
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
 
 	# --- 1. Office (Tuna Docs & Motion Decks Studio) ---
 	@office_root path /office /office/
@@ -137,9 +150,9 @@
 	}
 }
 
-# Direct IP access
+# Redirect all plaintext HTTP traffic to canonical HTTPS origin
 :80 {
-	import pp_app_routes
+	redir https://pricklypear.rocks{uri} 308
 }
 
 # Production HTTPS domain (single-origin, zero subdomains)

@@ -8,6 +8,7 @@ WORKDIR /stage
 COPY ${RELEASE_TAR} /tmp/pricklypear-os-release.tar.gz
 RUN mkdir -p /opt/pricklypear-os \
  && tar -xzf /tmp/pricklypear-os-release.tar.gz -C /opt/pricklypear-os \
+ && chmod -R go-w /opt/pricklypear-os \
  && rm -f /tmp/pricklypear-os-release.tar.gz
 
 # ---------------------------------------------------------------------------
@@ -61,10 +62,13 @@ RUN apk add --no-cache bash ca-certificates python3 py3-cryptography \
  && chown pricklypear-worker:pricklypear /secrets \
  && chmod 0700 /secrets
 
+COPY --from=extract /opt/pricklypear-os/tpacks /opt/pricklypear-os/tpacks
+COPY --from=extract /opt/pricklypear-os/catalog /opt/pricklypear-os/catalog
 COPY --from=extract /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
 COPY --from=extract /opt/pricklypear-os/bin/pp-erde-worker-run /usr/local/bin/pp-erde-worker-run
 COPY docker/entrypoint-worker.sh /usr/local/bin/entrypoint-worker.sh
-RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-erde-worker-run /usr/local/bin/entrypoint-worker.sh
+RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-erde-worker-run /usr/local/bin/entrypoint-worker.sh \
+ && chmod -R go-w /opt/pricklypear-os/tpacks /opt/pricklypear-os/catalog
 
 ENV PP_TCVM_BIN=/usr/local/bin/tcvm \
     PP_STORE_DIR=/data/store \

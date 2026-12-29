@@ -1,0 +1,1145 @@
+-- pkg/pp_drive: CAS-Native Merkle Drive Engine (caps [store]).
+-- Dropbox-style chunked Merkle filesystem living directly inside a Pricklypear
+-- CAS root (`data/u/<user>/drive`), synced automatically by `pp-sync` over
+-- `/api/sync/*` with zero extra protocol endpoints:
+--   - Commit:    <"pp_drive_commit" | prev_hash, ts, device, message, root_dir_hash>
+--   - Directory: <"pp_drive_dir" | sorted [<"pp_drive_entry" | name, kind, hash, size, mtime, mime>]>
+--   - Manifest:  <"pp_drive_file" | size, raw_sha256, mime, [chunk_hash, ...]>
+--   - Chunk:     <"pp_drive_chunk" | raw_bytes>  (4 KiB - 48 KiB blocks)
+-- Supports atomic CAS commits, Dropbox Rewind history, and hash-pruned 3-way
+-- Merkle directory merge with Dropbox-style conflicted copies (zero data loss).
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold,
+  bytes_len, bytes_at, bytes_slice, bytes_split, bytes_split_once,
+  bytes_join, bytes_trim, bytes_cmp, bytes_sha256, int_to_bytes, ascii_lower
+]
+import "core/bytes" [byte_of, base64_encode, base64_decode]
+import "core/json" [
+  json_parse, json_encode, json_get, json_as_str, json_as_arr, json_as_obj,
+  jobj, jstr, jint, jbool, jarr, jget_str, jget_int, jget_arr
+]
+
+-- ============================================================================
+-- 1. Constants, Path & MIME Validation, and Pure Helpers
+-- ============================================================================
+
+def pp_drive_chunk_size = 4096
+def pp_drive_clock_root = "os/clock_ns"
+def pp_drive_max_depth = 64
+def pp_drive_max_entries = 50000
+def pp_drive_max_ancestry = 4096
+def pp_drive_max_mime_len = 128
+
+export def pp_drive_root_for user =
+  "data/u/" ++ user ++ "/drive"
+
+def is_hex_lower_byte b =
+  (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+
+export def pp_drive_is_hex64 s =
+  if bytes_len s != 64 then false
+  else
+    let rec go i =
+      cond
+      | i >= 64 -> true
+      | is_hex_lower_byte (bytes_at s i) -> go (i + 1)
+      | _ -> false
+    in
+    go 0
+
+def strip_b64_ws s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at s i in
+      if b == 32 || b == 9 || b == 10 || b == 13 then go (i + 1) acc
+      else go (i + 1) (byte_of b :: acc)
+  in
+  go 0 []
+
+def is_conflict_apostrophe s i n =
+  i + 19 <= n && bytes_slice s i 19 == "'s conflicted copy "
+
+def seg_byte_bad s i n b =
+  b < 32 || b == 127 || b == 47 || b == 92 || b == 34 || b == 60 || b == 62
+  || (b == 39 && not (is_conflict_apostrophe s i n))
+
+def seg_valid s =
+  let n = bytes_len s in
+  if n == 0 || n > 180 || s == "." || s == ".." then false
+  else
+    let rec go i =
+      cond
+      | i >= n -> true
+      | seg_byte_bad s i n (bytes_at s i) -> false
+      | _ -> go (i + 1)
+    in
+    go 0
+
+def mime_valid m =
+  let n = bytes_len m in
+  if n == 0 || n > pp_drive_max_mime_len then false
+  else
+    let rec go i =
+      cond
+      | i >= n -> true
+      | bytes_at m i < 32 || bytes_at m i >= 127 -> false
+      | _ -> go (i + 1)
+    in
+    go 0
+
+def sanitize_mime raw_mime fallback =
+  let m = bytes_trim raw_mime in
+  cond
+  | m == "" -> fallback
+  | mime_valid m -> m
+  | _ -> "application/octet-stream"
+
+def trim_slashes_left s n =
+  let rec go i =
+    cond
+    | i >= n -> i
+    | bytes_at s i == 47 -> go (i + 1)
+    | _ -> i
+  in
+  go 0
+
+def trim_slashes_right s n =
+  let rec go j =
+    cond
+    | j <= 0 -> 0
+    | bytes_at s (j - 1) == 47 -> go (j - 1)
+    | _ -> j
+  in
+  go n
+
+def trim_slashes s =
+  let n = bytes_len s in
+  let l = trim_slashes_left s n in
+  let r = trim_slashes_right s n in
+  if l >= r then "" else bytes_slice s l (r - l)
+
+export def pp_drive_split_path raw =
+  let cleaned = trim_slashes (bytes_trim raw) in
+  cond
+  | cleaned == "" -> <"ok" | []>
+  | bytes_len cleaned > 512 -> <"err" | "path_too_long">
+  | _ ->
+      let parts = bytes_split "/" cleaned in
+      let rec check xs acc depth =
+        match xs with
+        | [] -> <"ok" | list_rev acc>
+        | hd :: tl ->
+            cond
+            | depth >= pp_drive_max_depth -> <"err" | "max_depth_exceeded">
+            | seg_valid hd -> check tl (hd :: acc) (depth + 1)
+            | _ -> <"err" | "invalid_path">
+      in
+      check parts [] 0
+
+export def pp_drive_norm_path raw =
+  match pp_drive_split_path raw with
+  | <"err" | e> -> <"err" | e>
+  | <"ok" | segs> -> <"ok" | bytes_join "/" segs>
+
+def last_dot_pos name =
+  let n = bytes_len name in
+  let rec go i =
+    cond
+    | i <= 0 -> -1
+    | bytes_at name i == 46 -> i
+    | _ -> go (i - 1)
+  in
+  if n <= 1 then -1 else go (n - 1)
+
+def sanitize_tag s fallback =
+  let trimmed = bytes_trim s in
+  let n = bytes_len trimmed in
+  let rec go i acc =
+    if i >= n || i >= 40 then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at trimmed i in
+      let ok =
+        (b >= 48 && b <= 57)
+        || (b >= 65 && b <= 90)
+        || (b >= 97 && b <= 122)
+        || b == 45 || b == 95 || b == 46
+      in
+      go (i + 1) (byte_of (if ok then b else 45) :: acc)
+  in
+  let out = go 0 [] in
+  if out == "" then fallback else out
+
+export def pp_drive_conflict_name name device stamp =
+  let dev = sanitize_tag device "device" in
+  let st = sanitize_tag stamp "conflict" in
+  let suffix = " (" ++ dev ++ "'s conflicted copy " ++ st ++ ")" in
+  let dot = last_dot_pos name in
+  if dot <= 0 then name ++ suffix
+  else
+    let stem = bytes_slice name 0 dot in
+    let ext = bytes_slice name dot (bytes_len name - dot) in
+    stem ++ suffix ++ ext
+
+export def pp_drive_guess_mime name =
+  let low = ascii_lower (bytes_trim name) in
+  let dot = last_dot_pos low in
+  if dot <= 0 then "application/octet-stream"
+  else
+    let ext = bytes_slice low dot (bytes_len low - dot) in
+    match ext with
+    | ".md" | ".markdown" -> "text/markdown; charset=utf-8"
+    | ".txt" | ".log" | ".tuna" | ".py" | ".sh" | ".csv" -> "text/plain; charset=utf-8"
+    | ".json" -> "application/json"
+    | ".html" | ".htm" -> "text/html; charset=utf-8"
+    | ".png" -> "image/png"
+    | ".jpg" | ".jpeg" -> "image/jpeg"
+    | ".webp" -> "image/webp"
+    | ".svg" -> "image/svg+xml"
+    | ".pdf" -> "application/pdf"
+    | ".mp3" -> "audio/mpeg"
+    | ".wav" -> "audio/wav"
+    | _ -> "application/octet-stream"
+
+def jstr_or key obj fallback =
+  match jget_str key obj with
+  | <"some" | s> -> s
+  | _ -> fallback
+
+def jint_or key obj fallback =
+  match jget_int key obj with
+  | <"some" | n> -> n
+  | _ -> fallback
+
+def str_or_default s fallback =
+  let t = bytes_trim s in
+  if t == "" then fallback else t
+
+-- ============================================================================
+-- 2. Sorted Directory Entry Helpers (Pure, O(N))
+-- ============================================================================
+
+def entry_name e =
+  match e with
+  | <"pp_drive_entry" | nm, _, _, _, _, _> -> nm
+  | _ -> ""
+
+def entry_kind e =
+  match e with
+  | <"pp_drive_entry" | _, k, _, _, _, _> -> k
+  | _ -> ""
+
+def entry_hash e =
+  match e with
+  | <"pp_drive_entry" | _, _, h, _, _, _> -> h
+  | _ -> ""
+
+def entry_size e =
+  match e with
+  | <"pp_drive_entry" | _, _, _, sz, _, _> -> sz
+  | _ -> 0
+
+def entry_mtime e =
+  match e with
+  | <"pp_drive_entry" | _, _, _, _, mt, _> -> mt
+  | _ -> 0
+
+def entry_mime e =
+  match e with
+  | <"pp_drive_entry" | _, _, _, _, _, mm> -> mm
+  | _ -> "application/octet-stream"
+
+def entries_get entries name =
+  let rec go xs =
+    match xs with
+    | [] -> <"none" |>
+    | hd :: tl ->
+        let c = bytes_cmp (entry_name hd) name in
+        cond
+        | c == 0 -> <"some" | hd>
+        | c > 0 -> <"none" |>
+        | _ -> go tl
+  in
+  go entries
+
+def rec rev_onto xs acc =
+  match xs with
+  | [] -> acc
+  | hd :: tl -> rev_onto tl (hd :: acc)
+
+def entries_put entries item =
+  let target = entry_name item in
+  let rec go xs acc =
+    match xs with
+    | [] -> rev_onto acc [item]
+    | hd :: tl ->
+        let c = bytes_cmp (entry_name hd) target in
+        cond
+        | c == 0 -> rev_onto acc (item :: tl)
+        | c > 0 -> rev_onto acc (item :: hd :: tl)
+        | _ -> go tl (hd :: acc)
+  in
+  go entries []
+
+def entries_del entries name =
+  let rec go xs acc =
+    match xs with
+    | [] -> list_rev acc
+    | hd :: tl ->
+        if entry_name hd == name then rev_onto acc tl
+        else go tl (hd :: acc)
+  in
+  go entries []
+
+def entries_has entries name =
+  match entries_get entries name with
+  | <"some" | _> -> true
+  | _ -> false
+
+def entries_names_valid entries =
+  let rec go xs =
+    match xs with
+    | [] -> true
+    | hd :: tl ->
+        if seg_valid (entry_name hd) then go tl else false
+  in
+  go entries
+
+def conflict_stamp_i stamp i =
+  bytes_join "-" [stamp; int_to_bytes i]
+
+def unique_conflict_name entries base_name device stamp =
+  let cand0 = pp_drive_conflict_name base_name device stamp in
+  if not (entries_has entries cand0) then cand0
+  else
+    let rec go i =
+      let cand = pp_drive_conflict_name base_name device (conflict_stamp_i stamp i) in
+      cond
+      | not (entries_has entries cand) -> cand
+      | i >= 64 -> cand
+      | _ -> go (i + 1)
+    in
+    go 2
+
+def head_entry_name xs =
+  match xs with
+  | hd :: _ -> <"some" | entry_name hd>
+  | [] -> <"none" |>
+
+def min_opt_name a b =
+  match <a, b> with
+  | << "none" |>, x> -> x
+  | <x, <"none" |>> -> x
+  | << "some" | sa>, <"some" | sb>> ->
+      if bytes_cmp sa sb <= 0 then <"some" | sa> else <"some" | sb>
+
+def pop_named xs nm =
+  match xs with
+  | [] -> << "none" |>, []>
+  | hd :: tl ->
+      if entry_name hd == nm then << "some" | hd>, tl>
+      else << "none" |>, xs>
+
+def same_entry_opt a b =
+  match <a, b> with
+  | << "none" |>, <"none" |>> -> true
+  | << "some" | ea>, <"some" | eb>> ->
+      entry_kind ea == entry_kind eb && entry_hash ea == entry_hash eb
+  | _ -> false
+
+def base_dir_hash_of bo =
+  match bo with
+  | <"some" | be> -> if entry_kind be == "dir" then entry_hash be else ""
+  | _ -> ""
+
+def merge_both_changed merge_sub nm bo lo ro budget =
+  match <lo, ro> with
+  | << "some" | le>, <"none" |>> -> <"keep" | le, [], budget>
+  | << "none" |>, <"some" | re>> -> <"keep" | re, [], budget>
+  | << "some" | le>, <"some" | re>> ->
+      if entry_kind le == "dir" && entry_kind re == "dir" then
+        let bh = base_dir_hash_of bo in
+        (match merge_sub nm bh (entry_hash le) (entry_hash re) budget with
+         | <"err" | e> -> <"err" | e>
+         | <"ok" | merged_h, sub_conflicts, budget2> ->
+             let mt = if entry_mtime le >= entry_mtime re then entry_mtime le else entry_mtime re in
+             <"keep" | <"pp_drive_entry" | nm, "dir", merged_h, 0, mt, "inode/directory">, sub_conflicts, budget2>)
+      else <"conflict" | re, le, budget>
+  | _ -> <"drop" | budget>
+
+def keep_opt opt budget =
+  match opt with
+  | <"some" | e> -> <"keep" | e, [], budget>
+  | _ -> <"drop" | budget>
+
+def merge_one_slot merge_sub nm bo lo ro budget =
+  cond
+  | same_entry_opt lo ro || same_entry_opt lo bo -> keep_opt ro budget
+  | same_entry_opt ro bo -> keep_opt lo budget
+  | _ -> merge_both_changed merge_sub nm bo lo ro budget
+
+def insert_conflict_extras extras base_out conflicts_rev device stamp budget =
+  let rec go xs cur confs rem =
+    match xs with
+    | [] -> <"ok" | cur, list_rev confs, rem>
+    | <nm, le> :: tl ->
+        if rem <= 0 then <"err" | "max_entries_exceeded">
+        else
+          let cname = unique_conflict_name cur nm device stamp in
+          let copy_e = <"pp_drive_entry" | cname, entry_kind le, entry_hash le, entry_size le, entry_mtime le, entry_mime le> in
+          go tl (entries_put cur copy_e) (cname :: confs) (rem - 1)
+  in
+  go extras base_out conflicts_rev budget
+
+-- Pure 3-way merge of two flat entry lists against a base entry list.
+-- Calls `merge_sub` when both local and remote hold distinct `"dir"` hashes.
+def merge_entry_lists_with merge_sub base_xs loc_xs rem_xs device stamp budget0 =
+  let rec loop b l r out_rev extra_rev conflicts_rev rem =
+    let next_nm = min_opt_name (head_entry_name b) (min_opt_name (head_entry_name l) (head_entry_name r)) in
+    match next_nm with
+    | <"none" |> ->
+        insert_conflict_extras (list_rev extra_rev) (list_rev out_rev) conflicts_rev device stamp rem
+    | <"some" | nm> ->
+        let <bo, b2> = pop_named b nm in
+        let <lo, l2> = pop_named l nm in
+        let <ro, r2> = pop_named r nm in
+        (match merge_one_slot merge_sub nm bo lo ro rem with
+         | <"err" | e> -> <"err" | e>
+         | <"drop" | rem2> -> loop b2 l2 r2 out_rev extra_rev conflicts_rev rem2
+         | <"keep" | e, sub_c, rem2> ->
+             if rem2 <= 0 then <"err" | "max_entries_exceeded">
+             else loop b2 l2 r2 (e :: out_rev) extra_rev (rev_onto sub_c conflicts_rev) (rem2 - 1)
+         | <"conflict" | re, le, rem2> ->
+             if rem2 <= 0 then <"err" | "max_entries_exceeded">
+             else loop b2 l2 r2 (re :: out_rev) (<nm, le> :: extra_rev) conflicts_rev (rem2 - 1))
+  in
+  loop base_xs loc_xs rem_xs [] [] [] budget0
+
+-- ============================================================================
+-- 3. CAS Store Primitives: Chunks, Files, Directories & Commits
+-- ============================================================================
+
+def next_ts _ =
+  let base = 1798336000 in
+  let rec retry n =
+    if n <= 0 then base
+    else
+      let prev = prim("store.get_root", pp_drive_clock_root) in
+      let cur = match prev with
+        | <true, h> -> (match prim("store.get", h) with | <true, v> -> v | _ -> base * 1000000000)
+        | _ -> base * 1000000000
+      in
+      let nxt = cur + 1000000000 in
+      let h = prim("store.put", nxt) in
+      if prim("store.cas_root", pp_drive_clock_root, prev, h) then nxt / 1000000000
+      else retry (n - 1)
+  in
+  retry 8
+
+def store_empty_dir _ =
+  prim("store.put", <"pp_drive_dir" | []>)
+
+def load_dir_entries dir_h =
+  if not (pp_drive_is_hex64 dir_h) then []
+  else
+    match prim("store.get", dir_h) with
+    | <true, <"pp_drive_dir" | xs>> -> xs
+    | _ -> []
+
+def load_commit commit_h =
+  if not (pp_drive_is_hex64 commit_h) then <"none" |>
+  else
+    match prim("store.get", commit_h) with
+    | <true, <"pp_drive_commit" | prev_h, ts, dev, msg, root_dir_h>> ->
+        <"some" | prev_h, ts, dev, msg, root_dir_h>
+    | _ -> <"none" |>
+
+def load_user_head user =
+  let root = pp_drive_root_for user in
+  match prim("store.get_root", root) with
+  | <true, h> ->
+      (match load_commit h with
+       | <"some" | prev_h, ts, dev, msg, dir_h> -> <"some" | h, prev_h, ts, dev, msg, dir_h>
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+def commit_belongs_to_user user target_h =
+  if not (pp_drive_is_hex64 target_h) then false
+  else
+    match load_user_head user with
+    | <"none" |> -> false
+    | <"some" | head_h, _, _, _, _, _> ->
+        let rec walk cur left =
+          cond
+          | cur == target_h -> true
+          | cur == "" || left <= 0 -> false
+          | _ ->
+              (match load_commit cur with
+               | <"some" | prev_h, _, _, _, _> -> walk prev_h (left - 1)
+               | _ -> false)
+        in
+        walk head_h pp_drive_max_ancestry
+
+def resolve_user_commit user commit_opt =
+  let co = bytes_trim commit_opt in
+  if co == "" then
+    match load_user_head user with
+    | <"some" | ch, _, _, _, _, dh> -> <"ok" | ch, dh>
+    | _ -> <"ok" | "", "">
+  else if commit_belongs_to_user user co then
+    match load_commit co with
+    | <"some" | _, _, _, _, dh> -> <"ok" | co, dh>
+    | _ -> <"err" | "commit_not_found">
+  else <"err" | "commit_not_found">
+
+def store_put_chunks raw_bytes =
+  let n = bytes_len raw_bytes in
+  if n == 0 then []
+  else
+    let rec go off acc =
+      if off >= n then list_rev acc
+      else
+        let rem = n - off in
+        let take = if rem < pp_drive_chunk_size then rem else pp_drive_chunk_size in
+        let piece = bytes_slice raw_bytes off take in
+        let h = prim("store.put", <"pp_drive_chunk" | piece>) in
+        go (off + take) (h :: acc)
+    in
+    go 0 []
+
+def store_read_chunks chunk_hashes =
+  let rec go xs acc =
+    match xs with
+    | [] -> <"ok" | bytes_join "" (list_rev acc)>
+    | h :: tl ->
+        match prim("store.get", h) with
+        | <true, <"pp_drive_chunk" | piece>> -> go tl (piece :: acc)
+        | _ -> <"err" | "missing_chunk">
+  in
+  go chunk_hashes []
+
+def store_write_file raw_bytes mime =
+  let sz = bytes_len raw_bytes in
+  let digest = bytes_sha256 raw_bytes in
+  let chunks = store_put_chunks raw_bytes in
+  let manifest_h = prim("store.put", <"pp_drive_file" | sz, digest, mime, chunks>) in
+  <manifest_h, sz, digest>
+
+def store_read_file manifest_h =
+  match prim("store.get", manifest_h) with
+  | <true, <"pp_drive_file" | sz, digest, mime, chunks>> ->
+      (match store_read_chunks chunks with
+       | <"ok" | raw> -> <"ok" | raw, sz, digest, mime>
+       | <"err" | e> -> <"err" | e>)
+  | _ -> <"err" | "not_a_file">
+
+def store_file_sha256 manifest_h =
+  match prim("store.get", manifest_h) with
+  | <true, <"pp_drive_file" | _, digest, _, _>> -> digest
+  | _ -> ""
+
+-- ============================================================================
+-- 4. Recursive Merkle Directory Mutations & Queries
+-- ============================================================================
+
+def rec dir_lookup_segs dir_h segs =
+  match segs with
+  | [] -> <"ok" | <"pp_drive_entry" | "", "dir", dir_h, 0, 0, "inode/directory">>
+  | [last] ->
+      (match entries_get (load_dir_entries dir_h) last with
+       | <"some" | e> -> <"ok" | e>
+       | _ -> <"err" | "not_found">)
+  | hd :: tl ->
+      (match entries_get (load_dir_entries dir_h) hd with
+       | <"some" | e> ->
+           if entry_kind e == "dir" then dir_lookup_segs (entry_hash e) tl
+           else <"err" | "not_a_directory">
+       | _ -> <"err" | "not_found">)
+
+def resolve_or_create_subdir entries hd =
+  match entries_get entries hd with
+  | <"some" | e> ->
+      if entry_kind e == "dir" then <"ok" | entry_hash e>
+      else <"err" | "parent_is_file">
+  | _ -> <"ok" | store_empty_dir <>>
+
+def rec dir_put_entry_segs dir_h segs leaf_entry ts =
+  let entries = load_dir_entries dir_h in
+  match segs with
+  | [] -> <"err" | "empty_path">
+  | [last] ->
+      let updated = entries_put entries (<"pp_drive_entry" | last, entry_kind leaf_entry, entry_hash leaf_entry, entry_size leaf_entry, entry_mtime leaf_entry, entry_mime leaf_entry>) in
+      <"ok" | prim("store.put", <"pp_drive_dir" | updated>)>
+  | hd :: tl ->
+      let? sub_h = resolve_or_create_subdir entries hd in
+      let? new_sub_h = dir_put_entry_segs sub_h tl leaf_entry ts in
+      let dir_entry = <"pp_drive_entry" | hd, "dir", new_sub_h, 0, ts, "inode/directory"> in
+      let updated = entries_put entries dir_entry in
+      <"ok" | prim("store.put", <"pp_drive_dir" | updated>)>
+
+def rec dir_delete_segs dir_h segs ts =
+  let entries = load_dir_entries dir_h in
+  match segs with
+  | [] -> <"err" | "cannot_delete_root">
+  | [last] ->
+      let updated = entries_del entries last in
+      <"ok" | prim("store.put", <"pp_drive_dir" | updated>)>
+  | hd :: tl ->
+      (match entries_get entries hd with
+       | <"some" | e> ->
+           if entry_kind e != "dir" then <"ok" | dir_h>
+           else
+             let? new_sub_h = dir_delete_segs (entry_hash e) tl ts in
+             let dir_entry = <"pp_drive_entry" | hd, "dir", new_sub_h, 0, ts, "inode/directory"> in
+             let updated = entries_put entries dir_entry in
+             <"ok" | prim("store.put", <"pp_drive_dir" | updated>)>
+       | _ -> <"ok" | dir_h>)
+
+def join_rel prefix nm =
+  if prefix == "" then nm else bytes_join "/" [prefix; nm]
+
+def rec dir_flatten_rec prefix dir_h depth count acc =
+  if depth > pp_drive_max_depth then <"err" | "max_depth_exceeded">
+  else
+    let entries = load_dir_entries dir_h in
+    let rec walk xs cur_cnt cur_acc =
+      match xs with
+      | [] -> <"ok" | cur_acc, cur_cnt>
+      | e :: tl ->
+          let nm = entry_name e in
+          cond
+          | not (seg_valid nm) -> <"err" | "invalid_entry_name">
+          | cur_cnt >= pp_drive_max_entries -> <"err" | "max_entries_exceeded">
+          | _ ->
+              let full = join_rel prefix nm in
+              if entry_kind e == "dir" then
+                let a1 = <full, "dir", entry_hash e, 0, entry_mtime e, "inode/directory", ""> :: cur_acc in
+                (match dir_flatten_rec full (entry_hash e) (depth + 1) (cur_cnt + 1) a1 with
+                 | <"err" | err> -> <"err" | err>
+                 | <"ok" | a2, c2> -> walk tl c2 a2)
+              else
+                let sha = store_file_sha256 (entry_hash e) in
+                let a1 = <full, "file", entry_hash e, entry_size e, entry_mtime e, entry_mime e, sha> :: cur_acc in
+                walk tl (cur_cnt + 1) a1
+    in
+    walk entries count acc
+
+def tag_conflict prefix c =
+  if prefix == "" then c
+  else
+    match bytes_split_once "/" c with
+    | <"some" | _, _> -> c
+    | _ -> bytes_join "/" [prefix; c]
+
+-- Hash-pruned 3-way Merkle directory merge with depth, entry-budget & name safety
+def rec merge_dir_hashes prefix base_h loc_h rem_h device stamp depth budget =
+  cond
+  | depth > pp_drive_max_depth -> <"err" | "max_depth_exceeded">
+  | budget <= 0 -> <"err" | "max_entries_exceeded">
+  | loc_h == rem_h -> <"ok" | rem_h, [], budget>
+  | loc_h == base_h -> <"ok" | rem_h, [], budget>
+  | rem_h == base_h -> <"ok" | loc_h, [], budget>
+  | _ ->
+      let b_xs = load_dir_entries base_h in
+      let l_xs = load_dir_entries loc_h in
+      let r_xs = load_dir_entries rem_h in
+      if not (entries_names_valid b_xs && entries_names_valid l_xs && entries_names_valid r_xs) then
+        <"err" | "invalid_entry_name">
+      else
+        let sub_fn nm bh lh rh rem_b =
+          merge_dir_hashes (join_rel prefix nm) bh lh rh device stamp (depth + 1) rem_b
+        in
+        match merge_entry_lists_with sub_fn b_xs l_xs r_xs device stamp budget with
+        | <"err" | e> -> <"err" | e>
+        | <"ok" | merged_xs, local_conflicts, budget2> ->
+            let tagged_conflicts = list_map (tag_conflict prefix) local_conflicts in
+            let new_dir_h = prim("store.put", <"pp_drive_dir" | merged_xs>) in
+            <"ok" | new_dir_h, tagged_conflicts, budget2>
+
+-- ============================================================================
+-- 5. Atomic CAS Commit Operations (Exported API)
+-- ============================================================================
+
+def prev_head_and_dir prev_opt =
+  match prev_opt with
+  | <true, ch> ->
+      (match load_commit ch with
+       | <"some" | _, _, _, _, dh> -> <ch, dh>
+       | _ -> <"", store_empty_dir <>>)
+  | _ -> <"", store_empty_dir <>>
+
+def cas_commit_user user device message mutate_dir_fn =
+  let root = pp_drive_root_for user in
+  let ts = next_ts <> in
+  let rec retry n =
+    if n <= 0 then <"err" | "cas_conflict">
+    else
+      let prev_opt = prim("store.get_root", root) in
+      let <prev_h, cur_dir_h> = prev_head_and_dir prev_opt in
+      match mutate_dir_fn cur_dir_h ts with
+      | <"err" | e> -> <"err" | e>
+      | <"ok" | new_dir_h> ->
+          let commit_h = prim("store.put", <"pp_drive_commit" | prev_h, ts, device, message, new_dir_h>) in
+          if prim("store.cas_root", root, prev_opt, commit_h) then
+            <"ok" | commit_h, new_dir_h, ts>
+          else retry (n - 1)
+  in
+  retry 16
+
+def last_seg segs fallback =
+  match list_rev segs with
+  | last :: _ -> last
+  | [] -> fallback
+
+export def pp_drive_put_file user rel_path raw_bytes mime_opt device message =
+  let? segs = pp_drive_split_path rel_path in
+  if segs == [] then <"err" | "empty_path">
+  else
+    let fname = last_seg segs "file" in
+    let mime = sanitize_mime mime_opt (pp_drive_guess_mime fname) in
+    let <manifest_h, sz, digest> = store_write_file raw_bytes mime in
+    let dev = str_or_default device "web" in
+    let msg = str_or_default message ("put " ++ bytes_join "/" segs) in
+    match cas_commit_user user dev msg (fn dir_h ts ->
+      let leaf = <"pp_drive_entry" | fname, "file", manifest_h, sz, ts, mime> in
+      dir_put_entry_segs dir_h segs leaf ts) with
+    | <"err" | e> -> <"err" | e>
+    | <"ok" | commit_h, _dir_h, ts> -> <"ok" | commit_h, manifest_h, sz, digest, mime, ts>
+
+export def pp_drive_put_file_b64 user rel_path b64_str mime_opt device message =
+  match base64_decode (strip_b64_ws b64_str) with
+  | <"err" | _> -> <"err" | "invalid_base64">
+  | <"ok" | raw> -> pp_drive_put_file user rel_path raw mime_opt device message
+
+def mkdir_mutate segs dname empty_h dir_h ts =
+  match dir_lookup_segs dir_h segs with
+  | <"ok" | existing> ->
+      if entry_kind existing == "dir" then <"ok" | dir_h>
+      else <"err" | "path_exists_as_file">
+  | _ ->
+      let leaf = <"pp_drive_entry" | dname, "dir", empty_h, 0, ts, "inode/directory"> in
+      dir_put_entry_segs dir_h segs leaf ts
+
+export def pp_drive_mkdir user rel_path device message =
+  let? segs = pp_drive_split_path rel_path in
+  if segs == [] then <"err" | "empty_path">
+  else
+    let dname = last_seg segs "folder" in
+    let dev = str_or_default device "web" in
+    let msg = str_or_default message ("mkdir " ++ bytes_join "/" segs) in
+    let empty_h = store_empty_dir <> in
+    cas_commit_user user dev msg (mkdir_mutate segs dname empty_h)
+
+export def pp_drive_delete user rel_path device message =
+  let? segs = pp_drive_split_path rel_path in
+  if segs == [] then <"err" | "cannot_delete_root">
+  else
+    let dev = str_or_default device "web" in
+    let msg = str_or_default message ("delete " ++ bytes_join "/" segs) in
+    cas_commit_user user dev msg (fn dir_h ts -> dir_delete_segs dir_h segs ts)
+
+export def pp_drive_get_file user rel_path commit_opt =
+  let? segs = pp_drive_split_path rel_path in
+  if segs == [] then <"err" | "is_a_directory">
+  else
+    match resolve_user_commit user commit_opt with
+    | <"err" | e> -> <"err" | e>
+    | <"ok" | _head_h, dir_h> ->
+        if dir_h == "" then <"err" | "not_found">
+        else
+          let? entry = dir_lookup_segs dir_h segs in
+          if entry_kind entry != "file" then <"err" | "is_a_directory">
+          else store_read_file (entry_hash entry)
+
+export def pp_drive_list_dir user rel_path commit_opt =
+  let? segs = pp_drive_split_path rel_path in
+  match resolve_user_commit user commit_opt with
+  | <"err" | e> -> <"err" | e>
+  | <"ok" | head_h, dir_h> ->
+      if dir_h == "" then
+        if segs == [] then <"ok" | head_h, "", []>
+        else <"err" | "not_found">
+      else
+        let? e = dir_lookup_segs dir_h segs in
+        if entry_kind e != "dir" then <"err" | "not_a_directory">
+        else <"ok" | head_h, bytes_join "/" segs, load_dir_entries (entry_hash e)>
+
+export def pp_drive_history user limit =
+  let lim = if limit <= 0 || limit > 100 then 30 else limit in
+  let start_h = match load_user_head user with
+    | <"some" | ch, _, _, _, _, _> -> ch
+    | _ -> ""
+  in
+  let rec walk h left acc =
+    if h == "" || left <= 0 then list_rev acc
+    else
+      match load_commit h with
+      | <"some" | prev_h, ts, dev, msg, dir_h> ->
+          walk prev_h (left - 1) (<h, prev_h, ts, dev, msg, dir_h> :: acc)
+      | _ -> list_rev acc
+  in
+  walk start_h lim []
+
+export def pp_drive_rewind user target_commit_h device =
+  if not (commit_belongs_to_user user target_commit_h) then
+    <"err" | "commit_not_found">
+  else
+    match load_commit target_commit_h with
+    | <"none" |> -> <"err" | "commit_not_found">
+    | <"some" | _, _, _, _, target_dir_h> ->
+        let dev = str_or_default device "web" in
+        let short_h = bytes_slice target_commit_h 0 12 in
+        cas_commit_user user dev ("rewind to " ++ short_h) (fn _cur_dir _ts -> <"ok" | target_dir_h>)
+
+def dir_of_commit ch =
+  match load_commit ch with
+  | <"some" | _, _, _, _, dh> -> dh
+  | _ -> ""
+
+def merge_commit_msg dev conflicts =
+  if conflicts == [] then "merge (" ++ dev ++ ")"
+  else "merge (" ++ dev ++ ", " ++ int_to_bytes (list_len conflicts) ++ " conflict copy)"
+
+export def pp_drive_merge_3way user base_commit_h loc_commit_h rem_commit_h device stamp =
+  let b_dir = dir_of_commit base_commit_h in
+  let l_dir = dir_of_commit loc_commit_h in
+  let r_dir = dir_of_commit rem_commit_h in
+  if l_dir == "" && r_dir == "" then <"err" | "missing_commits">
+  else
+    let dev = str_or_default device "device" in
+    let st = str_or_default stamp (int_to_bytes (next_ts <>)) in
+    match merge_dir_hashes "" b_dir l_dir r_dir dev st 0 pp_drive_max_entries with
+    | <"err" | e> -> <"err" | e>
+    | <"ok" | merged_dir_h, conflicts, _rem> ->
+        let root = pp_drive_root_for user in
+        let ts = next_ts <> in
+        let prev_h = if pp_drive_is_hex64 rem_commit_h then rem_commit_h else loc_commit_h in
+        let commit_h = prim("store.put", <"pp_drive_commit" | prev_h, ts, dev, merge_commit_msg dev conflicts, merged_dir_h>) in
+        let expected_prev = if pp_drive_is_hex64 loc_commit_h then <true, loc_commit_h> else <> in
+        if prim("store.cas_root", root, expected_prev, commit_h) then
+          <"ok" | commit_h, merged_dir_h, conflicts>
+        else <"err" | "cas_conflict">
+
+-- ============================================================================
+-- 6. JSON Encoders & CLI Dispatcher (`tcvm call ... pp_drive_cli_call`)
+-- ============================================================================
+
+def entry_to_json e =
+  jobj [
+    <"name", jstr (entry_name e)>;
+    <"kind", jstr (entry_kind e)>;
+    <"hash", jstr (entry_hash e)>;
+    <"size", jint (entry_size e)>;
+    <"mtime", jint (entry_mtime e)>;
+    <"mime", jstr (entry_mime e)>
+  ]
+
+def commit_to_json c =
+  match c with
+  | <h, prev_h, ts, dev, msg, dir_h> ->
+      jobj [
+        <"hash", jstr h>;
+        <"prev", jstr prev_h>;
+        <"ts", jint ts>;
+        <"device", jstr dev>;
+        <"message", jstr msg>;
+        <"root_dir_hash", jstr dir_h>
+      ]
+  | _ -> jobj []
+
+export def pp_drive_list_json user rel_path commit_opt =
+  match pp_drive_list_dir user rel_path commit_opt with
+  | <"err" | e> -> jobj [<"ok", jbool false>; <"error", jstr e>]
+  | <"ok" | head_h, norm_p, entries> ->
+      jobj [
+        <"ok", jbool true>;
+        <"root", jstr (pp_drive_root_for user)>;
+        <"head", jstr head_h>;
+        <"path", jstr norm_p>;
+        <"entries", jarr (list_map entry_to_json entries)>
+      ]
+
+export def pp_drive_history_json user limit =
+  let items = pp_drive_history user limit in
+  jobj [
+    <"ok", jbool true>;
+    <"root", jstr (pp_drive_root_for user)>;
+    <"commits", jarr (list_map commit_to_json items)>
+  ]
+
+def manifest_item_to_json item =
+  match item with
+  | <p, k, h, sz, mt, mm, sha> ->
+      jobj [
+        <"path", jstr p>;
+        <"kind", jstr k>;
+        <"hash", jstr h>;
+        <"size", jint sz>;
+        <"mtime", jint mt>;
+        <"mime", jstr mm>;
+        <"sha256", jstr sha>
+      ]
+  | _ -> jobj []
+
+def tree_manifest_json user commit_opt =
+  match resolve_user_commit user commit_opt with
+  | <"err" | e> -> jobj [<"ok", jbool false>; <"error", jstr e>]
+  | <"ok" | head_h, dir_h> ->
+      let flat_res =
+        if dir_h == "" then <"ok" | [], 0>
+        else dir_flatten_rec "" dir_h 0 0 []
+      in
+      (match flat_res with
+       | <"err" | e> -> jobj [<"ok", jbool false>; <"error", jstr e>]
+       | <"ok" | flat_rev, _cnt> ->
+           jobj [
+             <"ok", jbool true>;
+             <"root", jstr (pp_drive_root_for user)>;
+             <"head", jstr head_h>;
+             <"items", jarr (list_map manifest_item_to_json (list_rev flat_rev))>
+           ])
+
+def validate_manifest_chunks chunk_jsons expected_size =
+  let rec go xs acc total =
+    match xs with
+    | [] ->
+        if total == expected_size then <"ok" | list_rev acc>
+        else <"err" | "chunk_size_mismatch">
+    | j :: tl ->
+        (match json_as_str j with
+         | <"some" | h> ->
+             if not (pp_drive_is_hex64 h) then <"err" | "invalid_chunk_hash">
+             else
+               (match prim("store.get", h) with
+                | <true, <"pp_drive_chunk" | piece>> -> go tl (h :: acc) (total + bytes_len piece)
+                | _ -> <"err" | "missing_chunk">)
+         | _ -> <"err" | "invalid_chunk_hash">)
+  in
+  go chunk_jsons [] 0
+
+def stage_put_manifest op segs =
+  let fname = last_seg segs "file" in
+  let mime = sanitize_mime (jstr_or "mime" op "") (pp_drive_guess_mime fname) in
+  let sz = jint_or "size" op (-1) in
+  let digest = bytes_trim (jstr_or "sha256" op "") in
+  let chunk_js = match jget_arr "chunks" op with | <"some" | xs> -> xs | _ -> [] in
+  cond
+  | sz < 0 -> <"err" | "invalid_size">
+  | not (pp_drive_is_hex64 digest) -> <"err" | "invalid_sha256">
+  | _ ->
+      let? chunks = validate_manifest_chunks chunk_js sz in
+      let mh = prim("store.put", <"pp_drive_file" | sz, digest, mime, chunks>) in
+      <"ok" | <"put", segs, fname, mh, sz, mime>>
+
+def stage_one_op op =
+  let action = jstr_or "op" op "" in
+  let rel = jstr_or "path" op "" in
+  let? segs = pp_drive_split_path rel in
+  if segs == [] then <"err" | "empty_path">
+  else
+    match action with
+    | "put_b64" ->
+        let b64 = strip_b64_ws (jstr_or "content_b64" op "") in
+        (match base64_decode b64 with
+         | <"err" | _> -> <"err" | "invalid_base64">
+         | <"ok" | raw> ->
+             let fname = last_seg segs "file" in
+             let mime = sanitize_mime (jstr_or "mime" op "") (pp_drive_guess_mime fname) in
+             let <mh, sz, _dig> = store_write_file raw mime in
+             <"ok" | <"put", segs, fname, mh, sz, mime>>)
+    | "put_manifest" -> stage_put_manifest op segs
+    | "delete" -> <"ok" | <"del", segs>>
+    | "mkdir" -> <"ok" | <"mkdir", segs, last_seg segs "dir", store_empty_dir <>>>
+    | _ -> <"err" | "unknown_batch_op">
+
+def apply_one_staged item cur ts =
+  match item with
+  | <"put", segs, fname, mh, sz, mime> ->
+      dir_put_entry_segs cur segs (<"pp_drive_entry" | fname, "file", mh, sz, ts, mime>) ts
+  | <"del", segs> ->
+      dir_delete_segs cur segs ts
+  | <"mkdir", segs, dname, eh> ->
+      dir_put_entry_segs cur segs (<"pp_drive_entry" | dname, "dir", eh, 0, ts, "inode/directory">) ts
+  | _ -> <"ok" | cur>
+
+def apply_staged_list staged dir0 ts =
+  let rec go xs cur =
+    match xs with
+    | [] -> <"ok" | cur>
+    | item :: tl ->
+        let? nxt = apply_one_staged item cur ts in
+        go tl nxt
+  in
+  go staged dir0
+
+def apply_batch_ops user ops device message =
+  let dev = str_or_default device "pp-drive" in
+  let msg = str_or_default message "sync batch" in
+  let rec stage xs acc =
+    match xs with
+    | [] -> <"ok" | list_rev acc>
+    | op :: tl ->
+        let? item = stage_one_op op in
+        stage tl (item :: acc)
+  in
+  let? staged = stage ops [] in
+  cas_commit_user user dev msg (apply_staged_list staged)
+
+def cli_err e =
+  json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+def cli_commit_res res =
+  match res with
+  | <"ok" | ch, _, ts> -> json_encode (jobj [<"ok", jbool true>; <"commit", jstr ch>; <"ts", jint ts>])
+  | <"err" | e> -> cli_err e
+
+export def pp_drive_cli_call json_arg =
+  match json_parse json_arg with
+  | <"err" | _> -> cli_err "invalid_json"
+  | <"ok" | doc> ->
+      let op = jstr_or "op" doc "" in
+      let user = jstr_or "user" doc "admin" in
+      let path = jstr_or "path" doc "" in
+      let device = jstr_or "device" doc "pp-drive" in
+      let message = jstr_or "message" doc "" in
+      let commit_opt = jstr_or "commit" doc "" in
+      match op with
+      | "list" -> json_encode (pp_drive_list_json user path commit_opt)
+      | "tree_manifest" -> json_encode (tree_manifest_json user commit_opt)
+      | "put_b64" ->
+          let b64 = strip_b64_ws (jstr_or "content_b64" doc "") in
+          let mime = jstr_or "mime" doc "" in
+          (match base64_decode b64 with
+           | <"err" | _> -> cli_err "invalid_base64"
+           | <"ok" | raw> ->
+               (match pp_drive_put_file user path raw mime device message with
+                | <"ok" | ch, mh, sz, dig, mm, ts> ->
+                    json_encode (jobj [
+                      <"ok", jbool true>; <"commit", jstr ch>; <"manifest", jstr mh>;
+                      <"size", jint sz>; <"sha256", jstr dig>; <"mime", jstr mm>; <"ts", jint ts>
+                    ])
+                | <"err" | e> -> cli_err e))
+      | "get_b64" ->
+          (match pp_drive_get_file user path commit_opt with
+           | <"ok" | raw, sz, dig, mm> ->
+               json_encode (jobj [
+                 <"ok", jbool true>; <"size", jint sz>; <"sha256", jstr dig>;
+                 <"mime", jstr mm>; <"content_b64", jstr (base64_encode raw)>
+               ])
+           | <"err" | e> -> cli_err e)
+      | "delete" -> cli_commit_res (pp_drive_delete user path device message)
+      | "mkdir" -> cli_commit_res (pp_drive_mkdir user path device message)
+      | "history" -> json_encode (pp_drive_history_json user (jint_or "limit" doc 30))
+      | "rewind" -> cli_commit_res (pp_drive_rewind user (jstr_or "target" doc "") device)
+      | "merge_3way" ->
+          let base_h = jstr_or "base" doc "" in
+          let loc_h = jstr_or "local" doc "" in
+          let rem_h = jstr_or "remote" doc "" in
+          let stamp = jstr_or "stamp" doc "" in
+          (match pp_drive_merge_3way user base_h loc_h rem_h device stamp with
+           | <"ok" | ch, dh, conflicts> ->
+               json_encode (jobj [
+                 <"ok", jbool true>; <"commit", jstr ch>; <"root_dir_hash", jstr dh>;
+                 <"conflicts", jarr (list_map jstr conflicts)>
+               ])
+           | <"err" | e> -> cli_err e)
+      | "batch_apply" ->
+          let ops = match jget_arr "ops" doc with | <"some" | xs> -> xs | _ -> [] in
+          (match apply_batch_ops user ops device message with
+           | <"ok" | ch, dh, ts> ->
+               json_encode (jobj [<"ok", jbool true>; <"commit", jstr ch>; <"root_dir_hash", jstr dh>; <"ts", jint ts>])
+           | <"err" | e> -> cli_err e)
+      | _ -> cli_err "unknown_op"
+
+-- ============================================================================
+-- 7. Pure & Store Verification Specs
+-- ============================================================================
+
+def test_merge_trailing_and_empty _ =
+  let d_docs = <"pp_drive_entry" | "docs", "dir", "1111", 0, 1, "inode/directory"> in
+  let d_photos = <"pp_drive_entry" | "photos", "dir", "2222", 0, 2, "inode/directory"> in
+  let noop_sub _ _ _ r rem = <"ok" | r, [], rem> in
+  let ok1 = match merge_entry_lists_with noop_sub [d_docs] [d_docs] [d_docs; d_photos] "dev" "2026-12-28" 100 with
+    | <"ok" | m1, c1, _> -> list_len m1 == 2 && c1 == [] && entries_has m1 "docs" && entries_has m1 "photos"
+    | _ -> false
+  in
+  let ok2 = match merge_entry_lists_with noop_sub [] [] [d_docs; d_photos] "dev" "2026-12-28" 100 with
+    | <"ok" | m2, c2, _> -> list_len m2 == 2 && c2 == [] && entries_has m2 "photos"
+    | _ -> false
+  in
+  let ok3 = match merge_entry_lists_with noop_sub [] [d_docs] [] "dev" "2026-12-28" 100 with
+    | <"ok" | m3, c3, _> -> list_len m3 == 1 && c3 == [] && entries_has m3 "docs"
+    | _ -> false
+  in
+  ok1 && ok2 && ok3
+
+def test_store_list_and_idor _ =
+  match pp_drive_put_file "alice" "docs/plan.md" "hello" "text/plain\r\nX-Inject: 1" "web" "init" with
+  | <"ok" | alice_c1, _, _, _, m_safe, _> ->
+      (match pp_drive_put_file "bob" "secret.txt" "bob-secret" "text/plain" "web" "bob" with
+       | <"ok" | bob_c1, _, _, _, _, _> ->
+           let ok_list_root = match pp_drive_list_dir "alice" "" "" with
+             | <"ok" | h, p, xs> -> h == alice_c1 && p == "" && list_len xs == 1 && entries_has xs "docs"
+             | _ -> false
+           in
+           let ok_list_sub = match pp_drive_list_dir "alice" "docs" "" with
+             | <"ok" | _, p, xs> -> p == "docs" && list_len xs == 1 && entries_has xs "plan.md"
+             | _ -> false
+           in
+           let ok_idor_get = pp_drive_get_file "alice" "secret.txt" bob_c1 == <"err" | "commit_not_found"> in
+           let ok_idor_list = pp_drive_list_dir "alice" "" bob_c1 == <"err" | "commit_not_found"> in
+           let ok_idor_rewind = pp_drive_rewind "alice" bob_c1 "web" == <"err" | "commit_not_found"> in
+           let ok_parent_file = pp_drive_put_file "alice" "docs/plan.md/child.txt" "x" "" "web" "bad" == <"err" | "parent_is_file"> in
+           ok_list_root && ok_list_sub && ok_idor_get && ok_idor_list && ok_idor_rewind && ok_parent_file && m_safe == "application/octet-stream"
+       | _ -> false)
+  | _ -> false
+
+spec pp_drive_norm_path
+  "Normalizes relative drive paths, rejects traversal/XSS chars, and performs pure 3-way Dropbox directory merges."
+  status implemented
+  caps []
+  accept "normalizes valid paths and rejects traversal, quotes, angle brackets, or control chars" =
+    pp_drive_norm_path "/docs/2026/plan.md" == <"ok" | "docs/2026/plan.md">
+    && pp_drive_norm_path "" == <"ok" | "">
+    && (match pp_drive_norm_path "../secret" with | <"err" | _> -> true | _ -> false)
+    && (match pp_drive_norm_path "a/./b" with | <"err" | _> -> true | _ -> false)
+    && (match pp_drive_norm_path "a\\b" with | <"err" | _> -> true | _ -> false)
+    && (match pp_drive_norm_path "a\"b" with | <"err" | _> -> true | _ -> false)
+    && (match pp_drive_norm_path "a'b" with | <"err" | _> -> true | _ -> false)
+    && (match pp_drive_norm_path "a<script>" with | <"err" | _> -> true | _ -> false)
+    && (match pp_drive_norm_path "docs/plan (laptop-2's conflicted copy 2026-12-28).md" with | <"ok" | _> -> true | _ -> false)
+  accept "formats Dropbox-style conflicted copy filenames preserving extensions" =
+    pp_drive_conflict_name "budget.pdf" "laptop-2" "2026-12-28" == "budget (laptop-2's conflicted copy 2026-12-28).pdf"
+    && pp_drive_conflict_name "README" "laptop-2" "2026-12-28" == "README (laptop-2's conflicted copy 2026-12-28)"
+    && pp_drive_conflict_name ".env" "mac" "2026-12-28" == ".env (mac's conflicted copy 2026-12-28)"
+  accept "pure 3-way merge auto-merges disjoint files and keeps conflicted copy on same-file race" =
+    let f_base = <"pp_drive_entry" | "plan.md", "file", "1111", 10, 1, "text/markdown"> in
+    let f_loc  = <"pp_drive_entry" | "plan.md", "file", "2222", 12, 2, "text/markdown"> in
+    let f_rem  = <"pp_drive_entry" | "plan.md", "file", "3333", 14, 3, "text/markdown"> in
+    let f_add_l = <"pp_drive_entry" | "ideas.txt", "file", "aaaa", 5, 2, "text/plain"> in
+    let f_add_r = <"pp_drive_entry" | "photo.png", "file", "bbbb", 9, 3, "image/png"> in
+    let base_xs = [f_base] in
+    let loc_xs = entries_put [f_loc] f_add_l in
+    let rem_xs = entries_put [f_rem] f_add_r in
+    let noop_sub _ _ _ r rem = <"ok" | r, [], rem> in
+    match merge_entry_lists_with noop_sub base_xs loc_xs rem_xs "laptop2" "2026-12-28" 100 with
+    | <"ok" | merged, conflicts, _> ->
+        list_len merged == 4
+        && list_len conflicts == 1
+        && entries_has merged "ideas.txt"
+        && entries_has merged "photo.png"
+        && entries_has merged "plan.md"
+        && entries_has merged "plan (laptop2's conflicted copy 2026-12-28).md"
+        && (match entries_get merged "plan.md" with | <"some" | e> -> entry_hash e == "3333" | _ -> false)
+    | _ -> false
+  accept "pure 3-way merge terminates and merges trailing names and empty base/local cleanly" =
+    test_merge_trailing_and_empty <>
+
+spec pp_drive_list_dir
+  "Store-backed Drive listing, MIME sanitization, parent_is_file protection, and cross-tenant commit isolation."
+  status implemented
+  caps [store]
+  accept [store] "lists non-empty Drive, blocks cross-tenant commit IDOR, rejects parent_is_file, and sanitizes MIME" =
+    test_store_list_and_idor <>

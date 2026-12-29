@@ -6,7 +6,12 @@
 import "core/std" [list_len, int_to_bytes, bytes_replace]
 
 def insp_esc s =
-  s |> bytes_replace "&" "&amp;" |> bytes_replace "<" "&lt;" |> bytes_replace ">" "&gt;"
+  s
+  |> bytes_replace "&" "&amp;"
+  |> bytes_replace "<" "&lt;"
+  |> bytes_replace ">" "&gt;"
+  |> bytes_replace "\"" "&quot;"
+  |> bytes_replace "'" "&#39;"
 
 export def pp_app_inspector req =
   let defs = prim("image.defs", <>) in
@@ -30,5 +35,5 @@ spec pp_app_inspector
   "Dynamic web app plugin exports pp_app_inspector returning an HTML rose tree."
   status implemented
   caps [image]
-  accept "html esc escapes angle brackets" =
-    insp_esc "<script>" == "&lt;script&gt;"
+  accept "html esc escapes angle brackets and quotes" =
+    insp_esc "<script>\"'&" == "&lt;script&gt;&quot;&#39;&amp;"

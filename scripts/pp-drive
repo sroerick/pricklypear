@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""pp-drive: Dropbox-style folder sync + portable personal computer over pp-sync.
+
+Turns any local folder into a content-addressed Merkle Drive backed by a full
+runnable Pricklypear OS store (`<workspace>/.ppstore`):
+  - `pp-drive init <url> <workspace>`     Clone your entire cloud computer + materialize Drive/
+  - `pp-drive sync <workspace>`           Scan Drive/, 3-way merge conflicts, delta sync via pp-sync
+  - `pp-drive watch <workspace>`          Continuous Dropbox sync loop
+  - `pp-drive history <workspace>`        List immutable CAS Drive commits
+  - `pp-drive rewind <workspace> <hash>`  Non-destructive Dropbox Rewind to any past commit
+  - `pp-drive serve <workspace> [port]`   Boot your cloned Pricklypear computer locally offline
+  - `pp-drive graduate <workspace> --out` One-click promote into a sovereign self-hosted server
+
+Zero external dependencies — pure Python 3 stdlib + local `tcvm` binary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import collections
+import datetime
+import fnmatch
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+LAUNCHER = SCRIPT_DIR / "pricklypear-os"
+PP_SYNC_PATH = SCRIPT_DIR / "pp-sync"
+TUNA_NATIVE = Path(os.environ.get("TUNA_NATIVE", str(REPO_ROOT.parent / "tuna-native")))
+TCVM_BIN = Path(os.environ.get("PP_TCVM_BIN", str(TUNA_NATIVE / "bin" / "tcvm")))
+
+DRIVE_INDEX_FILE = "drive-index.json"
+SMALL_CHUNK_SIZE = 4096
+LARGE_CHUNK_SIZE = 49152
+LARGE_FILE_THRESHOLD = 65536
+MAX_BATCH_JSON_BYTES = 32768
+
+DEFAULT_IGNORES = (
+    ".DS_Store",
+    "Thumbs.db",
+    ".ppignore",
+    ".ppstore",
+    ".git",
+    "*.tmp",
+    "*.swp",
+    "*~",
+    ".*.tmp.*",
+)
+
+
+def _load_pp_sync():
+    loader = importlib.machinery.SourceFileLoader("pp_sync_mod", str(PP_SYNC_PATH))
+    spec = importlib.util.spec_from_loader("pp_sync_mod", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+pp_sync = _load_pp_sync()
+
+
+# ============================================================================
+# Canonical TPK3 Encoder for `<"pp_drive_chunk" | raw_bytes>` (Zero argv exposure)
+# ============================================================================
+
+def _write_varint(n: int) -> bytes:
+    out = bytearray()
+    while True:
+        lo = n & 0x7F
+        n >>= 7
+        if n == 0:
+            out.append(lo)
+            return bytes(out)
+        out.append(lo | 0x80)
+
+
+class _TPK3Builder:
+    """Builds canonical Merkle-hash-sorted TPK3 blobs byte-identical to tcvm."""
+
+    def __init__(self) -> None:
+        self.leaf = pp_sync.LEAF_HASH
+        self.nodes: dict[bytes, tuple[int, ...]] = {}
+        self._byte_cache: dict[int, bytes] = {}
+        self.stem_leaf = self.stem(self.leaf)
+
+    def stem(self, ha: bytes) -> bytes:
+        h = hashlib.sha256(b"\x01" + ha).digest()
+        if h not in self.nodes:
+            self.nodes[h] = (1, ha)
+        return h
+
+    def fork(self, ha: bytes, hb: bytes) -> bytes:
+        h = hashlib.sha256(b"\x02" + ha + hb).digest()
+        if h not in self.nodes:
+            self.nodes[h] = (2, ha, hb)
+        return h
+
+    def byte_tree(self, b: int) -> bytes:
+        h = self._byte_cache.get(b)
+        if h is not None:
+            return h
+        cur = self.leaf
+        bits: list[int] = []
+        v = b
+        while v > 0:
+            bits.append(v & 1)
+            v >>= 1
+        for bit in reversed(bits):
+            cur = self.fork(self.stem_leaf if bit else self.leaf, cur)
+        self._byte_cache[b] = cur
+        return cur
+
+    def bytes_tree(self, bs: bytes) -> bytes:
+        cur = self.leaf
+        for b in reversed(bs):
+            cur = self.fork(self.byte_tree(b), cur)
+        return cur
+
+    def rose(self, tag: bytes, children: list[bytes]) -> bytes:
+        cur = self.leaf
+        for c in reversed(children):
+            cur = self.fork(c, cur)
+        return self.fork(self.bytes_tree(tag), cur)
+
+    def encode(self, root_h: bytes) -> tuple[str, bytes]:
+        seen: dict[bytes, tuple[int, ...]] = {}
+        stk = [root_h]
+        while stk:
+            h = stk.pop()
+            if h == self.leaf or h in seen:
+                continue
+            desc = self.nodes[h]
+            seen[h] = desc
+            if desc[0] == 1:
+                stk.append(desc[1])
+            else:
+                stk.append(desc[2])
+                stk.append(desc[1])
+        sorted_hashes = sorted(seen.keys())
+        id_map: dict[bytes, int] = {self.leaf: 0}
+        for i, h in enumerate(sorted_hashes, 1):
+            id_map[h] = i
+        ncount = len(sorted_hashes)
+        rid = id_map[root_h]
+        parts = [b"TPK3", struct.pack(">II", ncount, rid), root_h]
+        for h in sorted_hashes:
+            desc = seen[h]
+            if desc[0] == 1:
+                parts.append(b"\x01" + _write_varint(id_map[desc[1]]))
+            else:
+                parts.append(b"\x02" + _write_varint(id_map[desc[1]]) + _write_varint(id_map[desc[2]]))
+        return root_h.hex(), b"".join(parts)
+
+
+def stage_file_chunks_in_store(store: Path, raw: bytes) -> list[str]:
+    """Write `<"pp_drive_chunk" | piece>` directly into local CAS as canonical TPK3 chunks."""
+    if not raw:
+        return []
+    chunk_size = SMALL_CHUNK_SIZE if len(raw) <= LARGE_FILE_THRESHOLD else LARGE_CHUNK_SIZE
+    hashes: list[str] = []
+    for off in range(0, len(raw), chunk_size):
+        piece = raw[off : off + chunk_size]
+        builder = _TPK3Builder()
+        root_h = builder.rose(b"pp_drive_chunk", [builder.bytes_tree(piece)])
+        chunk_hex, raw_tpk3 = builder.encode(root_h)
+        pp_sync.write_local_chunk(store, chunk_hex, raw_tpk3)
+        hashes.append(chunk_hex)
+    return hashes
+
+
+# ============================================================================
+# TCVM CLI Wrapper & Safe Workspace Helpers
+# ============================================================================
+
+def tcvm_drive_call(store: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    arg_json = json.dumps(payload, separators=(",", ":"))
+    proc = subprocess.run(
+        [str(TCVM_BIN), "call", str(store), "--authority", "data", "pp_drive_cli_call", arg_json],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"tcvm pp_drive_cli_call failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
+    out = proc.stdout.strip()
+    if not out:
+        raise RuntimeError("tcvm pp_drive_cli_call returned empty output")
+    res = json.loads(out)
+    if not res.get("ok"):
+        raise RuntimeError(f"pp_drive error: {res.get('error', res)}")
+    return res
+
+
+def apply_local_ops_batched(store: Path, user: str, device: str, ops: list[dict[str, Any]]) -> None:
+    """Commit batch ops in bounded JSON payloads so argv never approaches ARG_MAX/E2BIG."""
+    batches: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_size = 256
+    for op in ops:
+        op_size = len(json.dumps(op, separators=(",", ":")).encode("utf-8")) + 2
+        if cur and cur_size + op_size > MAX_BATCH_JSON_BYTES:
+            batches.append(cur)
+            cur = [op]
+            cur_size = 256 + op_size
+        else:
+            cur.append(op)
+            cur_size += op_size
+    if cur:
+        batches.append(cur)
+
+    for idx_b, batch in enumerate(batches, 1):
+        suffix = f" ({idx_b}/{len(batches)})" if len(batches) > 1 else ""
+        tcvm_drive_call(store, {
+            "op": "batch_apply",
+            "user": user,
+            "device": device,
+            "message": f"sync {len(batch)} change(s) from {device}{suffix}",
+            "ops": batch,
+        })
+
+
+def workspace_paths(workspace: Path) -> tuple[Path, Path]:
+    ws = workspace.resolve()
+    return ws / "Drive", ws / ".ppstore"
+
+
+def load_drive_index(store: Path) -> dict[str, Any]:
+    p = store / DRIVE_INDEX_FILE
+    if not p.exists():
+        return {"head": "", "user": "", "device": socket.gethostname(), "files": {}}
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def save_drive_index(store: Path, idx: dict[str, Any]) -> None:
+    pp_sync.atomic_write_bytes(
+        store / DRIVE_INDEX_FILE,
+        (json.dumps(idx, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+    )
+
+
+def load_ignore_patterns(drive_dir: Path) -> list[str]:
+    pats = list(DEFAULT_IGNORES)
+    ig = drive_dir / ".ppignore"
+    if ig.is_file() and not ig.is_symlink():
+        for ln in ig.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = ln.strip()
+            if s and not s.startswith("#"):
+                pats.append(s)
+    return pats
+
+
+def is_ignored(rel_posix: str, patterns: list[str]) -> bool:
+    parts = rel_posix.split("/")
+    for pat in patterns:
+        if fnmatch.fnmatch(rel_posix, pat):
+            return True
+        for part in parts:
+            if fnmatch.fnmatch(part, pat):
+                return True
+    return False
+
+
+def file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _safe_drive_target(drive_dir: Path, rel: str) -> Path:
+    """Validate relative remote path and reject any symlink component along the path."""
+    if not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel or "\r" in rel or "\n" in rel:
+        raise RuntimeError(f"Refusing unsafe Drive path: {rel!r}")
+    parts = rel.split("/")
+    for part in parts:
+        if not part or part in (".", ".."):
+            raise RuntimeError(f"Refusing traversal Drive path: {rel!r}")
+    base = drive_dir.resolve()
+    cur = base
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise RuntimeError(f"Refusing to traverse or overwrite symlink in Drive: {rel!r}")
+    resolved = cur.resolve()
+    try:
+        resolved.relative_to(base)
+    except ValueError as exc:
+        raise RuntimeError(f"Refusing Drive path escaping workspace: {rel!r}") from exc
+    return cur
+
+
+def _ensure_parent_dirs_safe(drive_dir: Path, target: Path) -> None:
+    """Create parent directories for target, cleanly replacing regular-file conflicts and rejecting symlinks."""
+    base = drive_dir.resolve()
+    rel_parts = target.relative_to(base).parts[:-1]
+    cur = base
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise RuntimeError(f"Refusing symlink directory component: {cur}")
+        if cur.exists() and not cur.is_dir():
+            cur.unlink()
+        cur.mkdir(exist_ok=True)
+
+
+def scan_local_changes(
+    drive_dir: Path,
+    store: Path,
+    idx: dict[str, Any],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Compare Drive/ on disk against drive-index.json; stage chunks in CAS and return manifest ops."""
+    patterns = load_ignore_patterns(drive_dir)
+    prev_files: dict[str, dict[str, Any]] = dict(idx.get("files") or {})
+    seen: dict[str, dict[str, Any]] = {}
+    ops: list[dict[str, Any]] = []
+
+    if drive_dir.is_dir():
+        for root_str, dirnames, filenames in os.walk(drive_dir, followlinks=False):
+            cur = Path(root_str)
+            rel_dir = cur.relative_to(drive_dir).as_posix()
+            rel_dir = "" if rel_dir == "." else rel_dir
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if not (cur / d).is_symlink()
+                and not is_ignored(f"{rel_dir}/{d}" if rel_dir else d, patterns)
+            )
+            for fn in sorted(filenames):
+                rel = f"{rel_dir}/{fn}" if rel_dir else fn
+                if is_ignored(rel, patterns):
+                    continue
+                fp = cur / fn
+                if fp.is_symlink() or not fp.is_file():
+                    continue
+                st = fp.stat()
+                old = prev_files.get(rel)
+                if old and old.get("mtime_ns") == st.st_mtime_ns and old.get("size") == st.st_size:
+                    seen[rel] = old
+                    continue
+                raw = fp.read_bytes()
+                dig = hashlib.sha256(raw).hexdigest()
+                if old and old.get("sha256") == dig and old.get("size") == len(raw):
+                    seen[rel] = {"mtime_ns": st.st_mtime_ns, "size": len(raw), "sha256": dig}
+                    continue
+                chunk_hashes = stage_file_chunks_in_store(store, raw)
+                ops.append({
+                    "op": "put_manifest",
+                    "path": rel,
+                    "size": len(raw),
+                    "sha256": dig,
+                    "chunks": chunk_hashes,
+                })
+                seen[rel] = {"mtime_ns": st.st_mtime_ns, "size": len(raw), "sha256": dig}
+
+    for old_rel in sorted(prev_files.keys()):
+        if old_rel not in seen and not is_ignored(old_rel, patterns):
+            ops.append({"op": "delete", "path": old_rel})
+
+    return ops, seen
+
+
+def materialize_to_disk(
+    store: Path,
+    drive_dir: Path,
+    user: str,
+    idx: dict[str, Any],
+    protect_untracked: bool = False,
+) -> dict[str, int]:
+    """Materialize the current CAS head of `data/u/<user>/drive` into Drive/ atomically and safely."""
+    drive_dir.mkdir(parents=True, exist_ok=True)
+    man = tcvm_drive_call(store, {"op": "tree_manifest", "user": user})
+    head = str(man.get("head") or "")
+    items = list(man.get("items") or [])
+    prev_files: dict[str, dict[str, Any]] = dict(idx.get("files") or {})
+    new_files: dict[str, dict[str, Any]] = {}
+    written = 0
+    deleted = 0
+
+    for item in items:
+        rel = str(item.get("path") or "")
+        target = _safe_drive_target(drive_dir, rel)
+        if item.get("kind") == "dir":
+            _ensure_parent_dirs_safe(drive_dir, target)
+            if target.exists() and not target.is_dir():
+                target.unlink()
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+
+        want_sha = str(item.get("sha256") or "")
+        want_sz = int(item.get("size") or 0)
+        old = prev_files.get(rel)
+
+        if target.exists():
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.is_file():
+                st = target.stat()
+                if old and old.get("mtime_ns") == st.st_mtime_ns and old.get("size") == st.st_size:
+                    if old.get("sha256") == want_sha:
+                        new_files[rel] = old
+                        continue
+                else:
+                    # File differs from last indexed (mtime_ns, size)
+                    if st.st_size == want_sz and file_sha256(target) == want_sha:
+                        new_files[rel] = {"mtime_ns": st.st_mtime_ns, "size": want_sz, "sha256": want_sha}
+                        continue
+                    if old is not None:
+                        # Concurrent mid-sync edit to a tracked file: preserve disk edit for next sync
+                        new_files[rel] = old
+                        continue
+                    if protect_untracked:
+                        # Newly created mid-sync local file: do not clobber
+                        continue
+
+        _ensure_parent_dirs_safe(drive_dir, target)
+        got = tcvm_drive_call(store, {"op": "get_b64", "user": user, "path": rel})
+        raw = base64.b64decode(str(got["content_b64"]).encode("ascii"))
+        pp_sync.atomic_write_bytes(target, raw)
+        st2 = target.stat()
+        new_files[rel] = {"mtime_ns": st2.st_mtime_ns, "size": len(raw), "sha256": str(got["sha256"])}
+        written += 1
+
+    # Remove previously synced files that no longer exist in the CAS tree (unless modified mid-sync)
+    for old_rel in sorted(prev_files.keys()):
+        if old_rel not in new_files:
+            fp = _safe_drive_target(drive_dir, old_rel)
+            if fp.is_file():
+                st = fp.stat()
+                old = prev_files[old_rel]
+                if old.get("mtime_ns") == st.st_mtime_ns and old.get("size") == st.st_size:
+                    fp.unlink()
+                    deleted += 1
+                else:
+                    # Mid-sync edit on a file deleted remotely: keep on disk for next sync to preserve
+                    new_files[old_rel] = old
+
+    idx["head"] = head
+    idx["user"] = user
+    idx["files"] = new_files
+    save_drive_index(store, idx)
+    return {"written": written, "deleted": deleted, "total_files": len(new_files)}
+
+
+def pull_closure_chunks_only(store: Path, client: Any, root_name: str, start_hash: str) -> int:
+    """Download all missing TPK3 chunks reachable from start_hash WITHOUT touching the local root."""
+    downloaded = 0
+    downloaded_bytes = 0
+    queue: collections.deque[str] = collections.deque([start_hash])
+    seen: set[str] = set()
+    while queue:
+        cur = queue.popleft()
+        if cur in seen:
+            continue
+        if len(seen) >= pp_sync.MAX_PULL_CHUNKS:
+            raise RuntimeError(f"Drive pull aborted: chunk cap ({pp_sync.MAX_PULL_CHUNKS}) exceeded")
+        seen.add(cur)
+        if pp_sync.has_local_chunk(store, cur):
+            _, embedded = pp_sync.verify_and_inspect_tpk3(pp_sync.read_local_chunk(store, cur))
+        else:
+            raw = client.get_object(cur, root=root_name)
+            downloaded_bytes += len(raw)
+            if downloaded_bytes > pp_sync.MAX_PULL_BYTES:
+                raise RuntimeError(f"Drive pull aborted: byte cap ({pp_sync.MAX_PULL_BYTES}) exceeded")
+            embedded = pp_sync.write_local_chunk(store, cur, raw)
+            downloaded += 1
+        if not embedded:
+            continue
+        missing_refs = [r for r in embedded if r not in seen and not pp_sync.has_local_chunk(store, r)]
+        if not missing_refs:
+            for r in embedded:
+                if r not in seen:
+                    queue.append(r)
+            continue
+        for ref in client.get_refs(cur, root=root_name):
+            if ref not in seen:
+                queue.append(ref)
+    return downloaded
+
+
+def push_root_closure(store: Path, client: Any, root_name: str, expected_prev: str | None, next_hash: str) -> tuple[bool, int, str]:
+    closure = pp_sync.collect_local_closure(store, next_hash)
+    missing = set(client.missing(closure))
+    to_upload = [h for h in closure if h in missing]
+    uploaded = 0
+    for h in to_upload:
+        stored = client.put_object(pp_sync.read_local_chunk(store, h))
+        if stored != h:
+            raise RuntimeError(f"Server hash mismatch: sent {h}, got {stored}")
+        uploaded += 1
+    ok, msg = client.advance(root_name, expected_prev, next_hash)
+    return ok, uploaded, msg
+
+
+def sync_once(
+    workspace: Path,
+    token_arg: str = "",
+    url_arg: str = "",
+    all_roots: bool = False,
+    allow_insecure_http: bool = False,
+) -> dict[str, Any]:
+    drive_dir, store = workspace_paths(workspace)
+    drive_dir.mkdir(parents=True, exist_ok=True)
+    state = pp_sync.load_state(store)
+    idx = load_drive_index(store)
+    user = str(idx.get("user") or state.get("user") or "admin")
+    device = str(idx.get("device") or socket.gethostname())
+    drive_root = f"data/u/{user}/drive"
+
+    ns = argparse.Namespace(url=url_arg, token=token_arg)
+    url, token = pp_sync.resolve_url_and_token(ns, state)
+    client = pp_sync.SyncClient(url, token, allow_insecure_http=allow_insecure_http)
+
+    # 1. Scan local Drive/ for edits, stage TPK3 chunks locally, and commit atomically into local CAS
+    ops, seen = scan_local_changes(drive_dir, store, idx)
+    local_ops_applied = 0
+    if ops:
+        apply_local_ops_batched(store, user, device, ops)
+        local_ops_applied = len(ops)
+        idx["head"] = pp_sync.read_local_root(store, drive_root) or ""
+        idx["user"] = user
+        idx["files"] = seen
+        save_drive_index(store, idx)
+
+    # 2. Compare local vs base vs remote on `data/u/<user>/drive` (with bounded retry on race)
+    tracked: dict[str, str | None] = dict(state.get("roots") or {})
+    downloaded_chunks = 0
+    uploaded_chunks = 0
+    conflicts: list[str] = []
+    action = "clean"
+    converged = False
+
+    for _attempt in range(5):
+        remote_map = client.status([drive_root])
+        rem_h = remote_map.get(drive_root)
+        loc_h = pp_sync.read_local_root(store, drive_root)
+        base_h = tracked.get(drive_root)
+
+        if loc_h == rem_h:
+            if loc_h is not None:
+                tracked[drive_root] = loc_h
+            converged = True
+            break
+
+        if rem_h is not None and (loc_h is None or loc_h == base_h):
+            # Fast-forward pull
+            downloaded_chunks += pull_closure_chunks_only(store, client, drive_root, rem_h)
+            pp_sync.write_local_root(store, drive_root, rem_h)
+            tracked[drive_root] = rem_h
+            action = "pulled"
+            converged = True
+            break
+
+        if loc_h is not None and rem_h == base_h:
+            # Fast-forward push
+            ok, up_n, _msg = push_root_closure(store, client, drive_root, base_h, loc_h)
+            uploaded_chunks += up_n
+            if ok:
+                tracked[drive_root] = loc_h
+                action = "pushed"
+                converged = True
+                break
+            # Lost race -> loop and 3-way merge
+            continue
+
+        # DIVERGED: both local and remote changed since base -> 3-way Dropbox Merkle merge
+        assert loc_h is not None and rem_h is not None
+        downloaded_chunks += pull_closure_chunks_only(store, client, drive_root, rem_h)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+        merged = tcvm_drive_call(store, {
+            "op": "merge_3way",
+            "user": user,
+            "base": base_h or "",
+            "local": loc_h,
+            "remote": rem_h,
+            "device": device,
+            "stamp": stamp,
+        })
+        merged_h = str(merged["commit"])
+        conflicts.extend(str(c) for c in (merged.get("conflicts") or []))
+        ok, up_n, _msg = push_root_closure(store, client, drive_root, rem_h, merged_h)
+        uploaded_chunks += up_n
+        if ok:
+            tracked[drive_root] = merged_h
+            action = "merged"
+            converged = True
+            break
+        # Another writer raced during merge -> retry from new remote head
+        tracked[drive_root] = rem_h
+
+    if not converged:
+        raise RuntimeError(f"Drive sync failed after 5 CAS/merge attempts on {drive_root}")
+
+    state["url"] = url
+    state["user"] = user
+    state["roots"] = tracked
+    pp_sync.save_state(store, state)
+
+    # 3. Optionally sync the rest of the user's computer roots (notes, pads, branch, etc.)
+    other_roots_updated: list[str] = []
+    if all_roots:
+        others = [r for r in sorted(tracked.keys()) if r != drive_root]
+        if others:
+            pull_res = pp_sync.do_pull(store, client, others, state, force=False)
+            downloaded_chunks += int(pull_res.get("downloaded_chunks", 0))
+            other_roots_updated = list(pull_res.get("updated_roots") or [])
+
+    # 4. Materialize final CAS tree to Drive/ (protecting concurrent mid-sync edits)
+    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=True)
+    final_head = pp_sync.read_local_root(store, drive_root) or ""
+
+    return {
+        "ok": True,
+        "action": action,
+        "user": user,
+        "device": device,
+        "drive_root": drive_root,
+        "head": final_head,
+        "local_ops_applied": local_ops_applied,
+        "downloaded_chunks": downloaded_chunks,
+        "uploaded_chunks": uploaded_chunks,
+        "conflicts": conflicts,
+        "materialized": mat,
+        "other_roots_updated": other_roots_updated,
+    }
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    drive_dir, store = workspace_paths(Path(args.workspace))
+    drive_dir.mkdir(parents=True, exist_ok=True)
+    store.mkdir(parents=True, exist_ok=True)
+
+    clone_cmd = [
+        sys.executable, str(PP_SYNC_PATH), "clone",
+        args.remote_url, str(store),
+        "--preset", "me",
+        "--json",
+    ]
+    if args.user:
+        clone_cmd.extend(["--user", args.user])
+    if getattr(args, "allow_insecure_http", False):
+        clone_cmd.append("--allow-insecure-http")
+
+    child_env = dict(os.environ)
+    if args.token:
+        child_env["PP_SYNC_TOKEN"] = args.token
+    proc = subprocess.run(clone_cmd, capture_output=True, text=True, env=child_env)
+    if proc.returncode != 0:
+        raise RuntimeError(f"pp-sync clone failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    clone_res = json.loads(proc.stdout)
+
+    state = pp_sync.load_state(store)
+    user = str(state.get("user") or args.user or "admin")
+    device = (args.device or socket.gethostname()).strip()
+    idx = {"head": "", "user": user, "device": device, "files": {}}
+    save_drive_index(store, idx)
+
+    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=False)
+    res = {
+        "ok": True,
+        "workspace": str(Path(args.workspace).resolve()),
+        "drive_dir": str(drive_dir),
+        "store": str(store),
+        "user": user,
+        "device": device,
+        "cloned_chunks": clone_res.get("downloaded_chunks", 0),
+        "cloned_roots": clone_res.get("updated_roots", []),
+        "materialized": mat,
+    }
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(f"Initialized Pricklypear Drive & local OS at {res['workspace']}")
+        print(f"  User:    {user}  (device: {device})")
+        print(f"  Folder:  {drive_dir} ({mat['total_files']} file(s))")
+        print(f"  Store:   {store} ({res['cloned_chunks']} chunk(s), {len(res['cloned_roots'])} root(s))")
+        print(f"\nSync folder:       pp-drive sync {args.workspace}")
+        print(f"Run offline OS:    pp-drive serve {args.workspace} 18080")
+        print(f"Self-host anytime: pp-sync graduate {store} --out ./my-server --user {user}")
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    res = sync_once(
+        Path(args.workspace),
+        token_arg=args.token,
+        url_arg=args.url,
+        all_roots=args.all_roots,
+        allow_insecure_http=getattr(args, "allow_insecure_http", False),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        head12 = res["head"][:12] if res["head"] else "empty"
+        print(
+            f"Drive sync [{res['action']}] head={head12} "
+            f"(local_ops={res['local_ops_applied']}, down={res['downloaded_chunks']}, up={res['uploaded_chunks']}, "
+            f"files={res['materialized']['total_files']})"
+        )
+        for c in res["conflicts"]:
+            print(f"  CONFLICT COPY preserved: {c}")
+    return 0
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace).resolve()
+    interval = max(0.5, float(args.interval))
+    print(f"Watching {ws / 'Drive'} (every {interval:.1f}s, Ctrl+C to stop)...")
+    try:
+        while True:
+            try:
+                res = sync_once(
+                    ws,
+                    token_arg=args.token,
+                    url_arg=args.url,
+                    all_roots=args.all_roots,
+                    allow_insecure_http=getattr(args, "allow_insecure_http", False),
+                )
+                if res["action"] != "clean" or res["local_ops_applied"] > 0 or res["conflicts"]:
+                    print(
+                        f"[{time.strftime('%H:%M:%S')}] {res['action']} head={res['head'][:12]} "
+                        f"down={res['downloaded_chunks']} up={res['uploaded_chunks']}"
+                    )
+                    for c in res["conflicts"]:
+                        print(f"  CONFLICT COPY preserved: {c}")
+            except Exception as exc:
+                print(f"[{time.strftime('%H:%M:%S')}] sync error: {exc}", file=sys.stderr)
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        print("\nStopped watching.")
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    _, store = workspace_paths(Path(args.workspace))
+    idx = load_drive_index(store)
+    user = str(idx.get("user") or "admin")
+    res = tcvm_drive_call(store, {"op": "history", "user": user, "limit": args.limit})
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        for c in res.get("commits") or []:
+            print(f"  {c['hash'][:12]}  ts={c['ts']}  dev={c['device']:14s}  {c['message']}")
+    return 0
+
+
+def cmd_rewind(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace)
+    drive_dir, store = workspace_paths(ws)
+    idx = load_drive_index(store)
+    user = str(idx.get("user") or "admin")
+    device = str(idx.get("device") or socket.gethostname())
+    res = tcvm_drive_call(store, {
+        "op": "rewind",
+        "user": user,
+        "target": args.commit,
+        "device": device,
+    })
+    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=False)
+    sync_res = None
+    if args.sync:
+        sync_res = sync_once(
+            ws,
+            token_arg=args.token,
+            url_arg=args.url,
+            allow_insecure_http=getattr(args, "allow_insecure_http", False),
+        )
+    out = {"ok": True, "rewind": res, "materialized": mat, "sync": sync_res}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Rewound Drive to {args.commit[:12]} -> new commit {res['commit'][:12]} ({mat['total_files']} file(s))")
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    _, store = workspace_paths(Path(args.workspace))
+    os.execv(str(LAUNCHER), [str(LAUNCHER), "serve", str(store), str(args.port)])
+    return 0
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(prog="pp-drive", description="Dropbox-style folder sync + portable computer over pp-sync")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    pi = sub.add_parser("init", help="Clone your personal Pricklypear computer & materialize Drive/")
+    pi.add_argument("remote_url", help="Remote Pricklypear OS URL")
+    pi.add_argument("workspace", help="Local workspace directory (creates Drive/ and .ppstore/)")
+    pi.add_argument("--user", default="", help="Username (auto-discovered from token if omitted)")
+    pi.add_argument("--token", default="", help="Bearer auth token")
+    pi.add_argument("--device", default="", help="Device name for commits & conflict copies")
+    pi.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
+    pi.add_argument("--json", action="store_true")
+    pi.set_defaults(func=cmd_init)
+
+    ps = sub.add_parser("sync", help="Bidirectional Dropbox sync with automatic 3-way Merkle merge")
+    ps.add_argument("workspace", help="Local workspace directory")
+    ps.add_argument("--url", default="")
+    ps.add_argument("--token", default="")
+    ps.add_argument("--all-roots", action="store_true", help="Also pull other personal OS roots (notes, pads, branch)")
+    ps.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
+    ps.add_argument("--json", action="store_true")
+    ps.set_defaults(func=cmd_sync)
+
+    pw = sub.add_parser("watch", help="Continuously sync Drive/ in the background")
+    pw.add_argument("workspace")
+    pw.add_argument("--interval", type=float, default=2.0)
+    pw.add_argument("--url", default="")
+    pw.add_argument("--token", default="")
+    pw.add_argument("--all-roots", action="store_true")
+    pw.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
+    pw.set_defaults(func=cmd_watch)
+
+    ph = sub.add_parser("history", help="Show immutable Drive commit history")
+    ph.add_argument("workspace")
+    ph.add_argument("--limit", type=int, default=20)
+    ph.add_argument("--json", action="store_true")
+    ph.set_defaults(func=cmd_history)
+
+    pr = sub.add_parser("rewind", help="Dropbox Rewind: restore Drive to any past commit hash")
+    pr.add_argument("workspace")
+    pr.add_argument("commit", help="Full 64-hex commit hash from `pp-drive history`")
+    pr.add_argument("--sync", action="store_true", help="Push rewind commit to remote immediately")
+    pr.add_argument("--url", default="")
+    pr.add_argument("--token", default="")
+    pr.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
+    pr.add_argument("--json", action="store_true")
+    pr.set_defaults(func=cmd_rewind)
+
+    pv = sub.add_parser("serve", help="Run your cloned Pricklypear OS locally offline")
+    pv.add_argument("workspace")
+    pv.add_argument("port", nargs="?", type=int, default=18080)
+    pv.set_defaults(func=cmd_serve)
+
+    args = p.parse_args()
+    try:
+        return args.func(args)
+    except Exception as exc:
+        print(f"pp-drive error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

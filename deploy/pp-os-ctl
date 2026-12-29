@@ -9,21 +9,48 @@ PLUGINS_DIR="/var/lib/pricklypear/plugins"
 VAULT_KEY="/etc/pricklypear/vault.key"
 VAULT_PUB="/etc/pricklypear/vault.pub"
 
+run_as_pp() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    runuser -u pricklypear -- env -i PATH=/usr/local/bin:/usr/bin:/bin "$@"
+  else
+    "$@"
+  fi
+}
+
+validate_pkg_name() {
+  local name="$1"
+  if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ ]] || [[ "$name" == .* ]] || [[ "$name" == *..* ]]; then
+    echo "Invalid package name: $name" >&2
+    return 1
+  fi
+}
+
 fix_store_perms() {
-  chown -R pricklypear:pricklypear "$STORE_DIR" "$PLUGINS_DIR"
-  chmod 2770 "$STORE_DIR" "$PLUGINS_DIR"
+  chown -R pricklypear:pricklypear "$STORE_DIR"
+  chmod 2770 "$STORE_DIR"
   find "$STORE_DIR" -type d -exec chmod 2770 {} + 2>/dev/null || true
   find "$STORE_DIR" -type f -exec chmod 660 {} + 2>/dev/null || true
+  if [[ -d "$PLUGINS_DIR" ]]; then
+    chown -R root:pricklypear "$PLUGINS_DIR"
+    chmod 0750 "$PLUGINS_DIR"
+    find "$PLUGINS_DIR" -type f -exec chmod 0640 {} + 2>/dev/null || true
+  fi
 }
 
 boot_image() {
   mkdir -p "$STORE_DIR" "$PLUGINS_DIR"
+  fix_store_perms
   local tpacks=(
     "$BASE_DIR/tpacks/core_std.tpack"
+    "$BASE_DIR/tpacks/core_bytes.tpack"
     "$BASE_DIR/tpacks/core_llm.tpack"
     "$BASE_DIR/tpacks/compiler.tpack"
     "$BASE_DIR/tpacks/compiler-package.tpack"
     "$BASE_DIR/tpacks/tcvm_crypto_aead.tpack"
+    "$BASE_DIR/tpacks/pp_cas_sync.tpack"
+    "$BASE_DIR/tpacks/pp_bugs.tpack"
+    "$BASE_DIR/tpacks/pp_drive.tpack"
+    "$BASE_DIR/tpacks/pp_htmx.tpack"
     "$BASE_DIR/tpacks/tcvm_pricklypear.tpack"
     "$BASE_DIR/tpacks/pp_os_runtime.tpack"
     "$BASE_DIR/tpacks/core_journal.tpack"
@@ -43,16 +70,43 @@ boot_image() {
   shopt -u nullglob
 
   echo "Booting Pricklypear Minimal OS ($STORE_DIR) with ${#tpacks[@]} .tpack bundles..."
-  "$TCVM" boot "$STORE_DIR" "${tpacks[@]}"
+  run_as_pp "$TCVM" boot "$STORE_DIR" "${tpacks[@]}"
   fix_store_perms
 }
 
 init_vault() {
-  /usr/local/bin/pp-erde-worker-run --init-vault "$VAULT_KEY" "$VAULT_PUB"
+  mkdir -p "$(dirname "$VAULT_KEY")"
+  local pub_hex
+  pub_hex="$(
+    umask 077
+    python3 - "$VAULT_KEY" "$VAULT_PUB" <<'PY'
+import os, sys
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+
+key_path, pub_path = sys.argv[1], sys.argv[2]
+if not os.path.isfile(key_path):
+    priv = X25519PrivateKey.generate()
+    priv_hex = priv.private_bytes_raw().hex()
+    pub_hex = priv.public_key().public_bytes_raw().hex()
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fp:
+        fp.write(priv_hex + "\n")
+else:
+    with open(key_path, "r", encoding="utf-8") as fp:
+        priv_hex = fp.read().strip()
+    priv = X25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
+    pub_hex = priv.public_key().public_bytes_raw().hex()
+with open(pub_path, "w", encoding="utf-8") as fp:
+    fp.write(pub_hex + "\n")
+os.chmod(pub_path, 0o644)
+print(pub_hex)
+PY
+  )"
   chown pricklypear-worker:root "$VAULT_KEY"
   chmod 600 "$VAULT_KEY"
   chown root:root "$VAULT_PUB"
   chmod 644 "$VAULT_PUB"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_vault_set_pubkey "$pub_hex"
   fix_store_perms
 }
 
@@ -62,61 +116,98 @@ seed_admin() {
   local tok="${3:-}"
   local payload
   payload="$(python3 -c 'import json,sys; print(json.dumps({"user":sys.argv[1],"password":sys.argv[2],"token":sys.argv[3]}))' "$user" "$pass" "$tok")"
-  "$TCVM" call "$STORE_DIR" --authority data pp_os_boot_admin "$payload"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_boot_admin "$payload"
   fix_store_perms
 }
 
 set_domain() {
   local dom="${1:-}"
-  "$TCVM" call "$STORE_DIR" --authority data pp_os_set_domain "$dom"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_set_domain "$dom"
   fix_store_perms
 }
 
 list_catalog() {
-  echo "=== Minimal Base Surface (always loaded) ==="
-  ls -1 "$BASE_DIR/tpacks"/*.tpack 2>/dev/null | xargs -r -n1 basename | sed 's/^/  [base] /'
-  echo "=== Installed Opt-In Packages ($PLUGINS_DIR) ==="
+  local p bn
   shopt -s nullglob
+  echo "=== Minimal Base Surface (always loaded) ==="
+  for p in "$BASE_DIR/tpacks"/*.tpack; do
+    printf '  [base] %s\n' "$(basename "$p")"
+  done
+  echo "=== Installed Opt-In Packages ($PLUGINS_DIR) ==="
   local installed=("$PLUGINS_DIR"/*.tpack)
-  shopt -u nullglob
   if [[ ${#installed[@]} -eq 0 ]]; then
     echo "  (none installed)"
   else
-    for p in "${installed[@]}"; do echo "  [installed] $(basename "$p")"; done
+    for p in "${installed[@]}"; do
+      printf '  [installed] %s\n' "$(basename "$p")"
+    done
   fi
   echo "=== Available Catalog Packages ($CATALOG_DIR) ==="
-  ls -1 "$CATALOG_DIR"/*.tpack 2>/dev/null | xargs -r -n1 basename | sed 's/\.tpack$//' | sed 's/^/  /'
+  for p in "$CATALOG_DIR"/*.tpack; do
+    bn="$(basename "$p")"
+    printf '  %s\n' "${bn%.tpack}"
+  done
+  shopt -u nullglob
 }
 
 resolve_pkg() {
   local spec="$1"
-  if [[ -f "$spec" ]]; then
-    echo "$spec"
-  elif [[ -f "$CATALOG_DIR/$spec" ]]; then
+  if [[ "$spec" == */* ]]; then
+    local base
+    base="$(basename "$spec")"
+    validate_pkg_name "$base" || return 1
+    if [[ "$base" != *.tpack ]]; then
+      echo "Package file must end with .tpack: $base" >&2
+      return 1
+    fi
+    if [[ -f "$spec" ]]; then
+      echo "$spec"
+      return 0
+    fi
+    return 1
+  fi
+  validate_pkg_name "$spec" || return 1
+  if [[ -f "$CATALOG_DIR/$spec" ]]; then
     echo "$CATALOG_DIR/$spec"
   elif [[ -f "$CATALOG_DIR/${spec}.tpack" ]]; then
     echo "$CATALOG_DIR/${spec}.tpack"
   else
-    echo ""
+    return 1
   fi
 }
 
 install_pkg() {
   local spec="${1:?usage: pp-os-ctl install <catalog-name|file.tpack>}"
-  local pkg
-  pkg="$(resolve_pkg "$spec")"
+  local pkg base tmp_pkg
+  pkg="$(resolve_pkg "$spec")" || { echo "Package not found or invalid: $spec" >&2; exit 1; }
   [[ -n "$pkg" && -f "$pkg" ]] || { echo "Package not found in catalog or filesystem: $spec" >&2; exit 1; }
-  "$TCVM" verify "$pkg"
+  base="$(basename "$pkg")"
+  validate_pkg_name "$base"
   mkdir -p "$PLUGINS_DIR"
-  cp -f "$pkg" "$PLUGINS_DIR/$(basename "$pkg")"
+  chown root:pricklypear "$PLUGINS_DIR"
+  chmod 0750 "$PLUGINS_DIR"
+  tmp_pkg="$(mktemp "$PLUGINS_DIR/.verify.XXXXXX.tpack")"
+  cp -f "$pkg" "$tmp_pkg"
+  chown root:pricklypear "$tmp_pkg"
+  chmod 0640 "$tmp_pkg"
+  if ! run_as_pp "$TCVM" verify "$tmp_pkg"; then
+    rm -f "$tmp_pkg"
+    echo "Package verification failed: $base" >&2
+    exit 1
+  fi
+  mv -f "$tmp_pkg" "$PLUGINS_DIR/$base"
+  chown root:pricklypear "$PLUGINS_DIR/$base"
+  chmod 0640 "$PLUGINS_DIR/$base"
   boot_image
   systemctl restart pricklypear-os
-  echo "Installed $(basename "$pkg") and restarted pricklypear-os."
+  echo "Installed $base and restarted pricklypear-os."
 }
 
 remove_pkg() {
   local name="${1:?usage: pp-os-ctl remove <pkg-name>}"
+  validate_pkg_name "$name"
   local base="${name%.tpack}.tpack"
+  validate_pkg_name "$base"
   local target="$PLUGINS_DIR/$base"
   [[ -f "$target" ]] || { echo "Not installed: $base" >&2; exit 1; }
   rm -f "$target"
@@ -126,7 +217,7 @@ remove_pkg() {
 }
 
 erde_tick() {
-  su -s /bin/sh pricklypear-worker -c /usr/local/bin/pp-erde-worker-run
+  runuser -u pricklypear-worker -- env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/pp-erde-worker-run
 }
 
 case "${1:-help}" in

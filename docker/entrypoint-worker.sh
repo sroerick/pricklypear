@@ -26,9 +26,13 @@ trap 'stop=1' TERM INT
 
 echo "==> Erde worker running (poll interval: ${INTERVAL}s)..."
 while (( ! stop )); do
-  out="$(python3 /usr/local/bin/pp-erde-worker-run 2>&1 || true)"
-  if [[ -n "$out" && "$out" != "idle" ]]; then
-    echo "[erde-worker] $out"
+  rc=0
+  out="$(python3 /usr/local/bin/pp-erde-worker-run 2>&1)" || rc=$?
+  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  if (( rc != 0 )); then
+    printf '[erde-worker] ts=%s level=error exit_code=%d output=%s\n' "$ts" "$rc" "${out//$'\n'/ | }" >&2
+  elif [[ -n "$out" && "$out" != "idle" && "$out" != "busy" ]]; then
+    printf '[erde-worker] ts=%s level=info output=%s\n' "$ts" "${out//$'\n'/ | }"
   fi
   # Interruptible sleep
   sleep "$INTERVAL" &

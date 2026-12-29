@@ -2,21 +2,44 @@
 Description=Tuna Clay Webmail & JMAP Server (Pricklypear Showcase)
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
 Type=simple
-User=pricklypear
-Group=pricklypear
-UMask=0007
+User=pricklypear-suite
+Group=pricklypear-suite
+UMask=0027
 WorkingDirectory=/var/lib/pricklypear/suite
-ExecStart=/opt/pricklypear-os/suite/bin/tuna-maild --store /var/lib/pricklypear/suite/mail.store --caps all serve --host 127.0.0.1 --http-port 18083 --smtp-port 12525 --imap-port -1 --pop3-port -1 --domain pricklypear.rocks --user admin --password pricklymail
+EnvironmentFile=/etc/pricklypear/mail.env
+# Note: tuna-maild currently accepts the initial mailbox password only via CLI --password.
+ExecStart=/opt/pricklypear-os/suite/bin/tuna-maild --store /var/lib/pricklypear/suite/mail.store --caps store,tcp,cli,host.now_ns,host.random_bytes serve --host 127.0.0.1 --http-port 18083 --smtp-port 12525 --imap-port -1 --pop3-port -1 --domain pricklypear.rocks --user admin --password ${PP_MAIL_PASS}
 Restart=on-failure
 RestartSec=2s
+TasksMax=128
+MemoryMax=256M
 NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
 ReadWritePaths=/var/lib/pricklypear/suite
+InaccessiblePaths=/var/lib/pricklypear/store /etc/pricklypear
 
 [Install]
 WantedBy=multi-user.target
