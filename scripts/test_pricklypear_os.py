@@ -367,6 +367,7 @@ def main() -> int:
         assert_eq(st, 200, "GET / Filmstrip -> 200")
         assert_true("fs-shell-data" in body and "/static/filmstrip.js" in body, "GET / renders Filmstrip shell")
         assert_true('<aside id="fs-review-panel"' not in body and '"review_drawer":false' in body, "Untouched minimal install has NO review drawer")
+        assert_true('id="fs-open-feedback"' in body and '/static/feedback.js' in body and 'data-mothership="https://pricklypear.rocks"' in body, "Untouched minimal install has universal feedback popup + mothership config")
         assert_true('"/notes"' in body and '"/erde"' in body and '"/office"' not in body, "Untouched minimal install has core apps only (no hardcoded showcase apps)")
 
         # Pi + Roam Studio remains available at GET /studio
@@ -393,7 +394,11 @@ def main() -> int:
         st, hdrs_fin, _, body = req(port2, "GET", "/finance", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /finance -> 200")
         assert_eq(hdrs_fin.get("X-Frame-Options"), "SAMEORIGIN", "/finance allows SAMEORIGIN framing inside Filmstrip")
-        assert_true("/static/feedback.js" not in body, "floating feedback widget NOT injected on untouched system/main")
+        assert_true("/static/feedback.js" in body and 'data-mothership="https://pricklypear.rocks"' in body, "universal feedback popup auto-injected on untouched system/main")
+
+        st, _, _, body = req(port2, "GET", "/os", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "GET /os -> 200")
+        assert_true("/static/feedback.js" in body, "universal feedback popup injected on core /os page")
 
         print("8b. Testing Native Branch-Scoped App Installation, Inheritance, Promotion & Extensions...")
         # Fork system/showcase from system/main
@@ -562,6 +567,100 @@ def main() -> int:
         )
         assert_eq(st, 200, "POST /rpc bugs.status -> 200", body)
         assert_eq(json.loads(body)["result"]["item"]["status"], "fixed", "RPC bugs.status updates status in CAS")
+
+        print("8c. Testing Public Mothership Feedback Intake (fail-closed, CORS, sanitization, opt-in)...")
+        # OPTIONS preflight returns 204 + Access-Control-Allow-Origin: *
+        st, hdrs_opt, _, _ = req(port2, "OPTIONS", "/api/feedback/intake", headers={"Origin": "https://selfhosted.example"})
+        assert_eq(st, 204, "OPTIONS /api/feedback/intake -> 204")
+        assert_eq(hdrs_opt.get("Access-Control-Allow-Origin"), "*", "intake OPTIONS allows cross-origin *")
+
+        # Fail-closed by default when os/config/mothership_intake is unset
+        st, hdrs_in, _, body = req(
+            port2,
+            "POST",
+            "/api/feedback/intake",
+            json.dumps({"app": "notes", "verdict": "idea", "title": "Popup test", "notes": "Great minimal popup!", "source_host": "selfhosted.example"}),
+            {"Origin": "https://selfhosted.example"},
+        )
+        assert_eq(st, 403, "POST /api/feedback/intake fails closed (403) by default", body)
+        assert_true("mothership_intake_disabled" in body, "clear disabled error code", body)
+
+        # Enable mothership intake via CLI and verify unauthenticated cross-origin POST works
+        ms_on = subprocess.check_output(
+            [os.path.join(ROOT, "scripts", "pricklypear-os"), "mothership-intake", store, "on"],
+            text=True,
+        ).strip()
+        assert_true('"mothership_intake":"on"' in ms_on, "CLI enables mothership intake", ms_on)
+
+        # Reject empty notes/title (400), SVG/HTML screenshot MIME (400), and oversized >600KB body (413)
+        st, _, _, body = req(port2, "POST", "/api/feedback/intake", json.dumps({"app": "notes"}), {"Origin": "https://selfhosted.example"})
+        assert_eq(st, 400, "intake rejects empty notes/title (400)", body)
+        st, _, _, body = req(
+            port2, "POST", "/api/feedback/intake",
+            json.dumps({"app": "notes", "notes": "bad mime", "screenshot": {"name": "x.svg", "mime": "image/svg+xml", "data_b64": "PHN2Zz48L3N2Zz4="}}),
+            {"Origin": "https://selfhosted.example"},
+        )
+        assert_eq(st, 400, "intake rejects non-raster SVG screenshot MIME (400)", body)
+        assert_true("invalid_screenshot_mime" in body, "clear invalid_screenshot_mime error", body)
+        st, _, _, body = req(port2, "POST", "/api/feedback/intake", json.dumps({"app": "notes", "notes": "A" * 620000}), {"Origin": "https://selfhosted.example"})
+        assert_eq(st, 413, "intake rejects >600KB payload (413)", body)
+
+        # Valid unauthenticated mothership intake submission with PNG screenshot (attempts reporter spoof -> must bind mothership:<host>)
+        png_1x1_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII="
+        st, hdrs_in, _, body = req(
+            port2,
+            "POST",
+            "/api/feedback/intake",
+            json.dumps({
+                "app": "notes",
+                "verdict": "idea",
+                "severity": "low",
+                "title": "Remote popup idea",
+                "notes": "Submitted from self-hosted instance",
+                "route": "/notes/welcome",
+                "version": "0.8.1",
+                "reporter": "admin",
+                "source_host": "selfhosted.example:8080",
+                "screenshot": {"name": "capture.png", "mime": "image/png", "data_b64": png_1x1_b64},
+            }),
+            {"Origin": "https://selfhosted.example:8080", "X-Real-IP": "198.51.100.7"},
+        )
+        assert_eq(st, 200, "POST /api/feedback/intake (enabled + screenshot) -> 200", body)
+        assert_eq(hdrs_in.get("Access-Control-Allow-Origin"), "*", "intake POST returns CORS *")
+        in_doc = json.loads(body)
+        assert_true(in_doc.get("ok") and in_doc.get("received_by") == "mothership" and in_doc.get("attachment_count") == 1, "intake response ok + received_by + 1 attachment", body)
+        ms_id = in_doc["id"]
+
+        # Verify stored item has forced mothership reporter + batch + screenshot blob and shows thumbnail in /feedback?source=mothership
+        st, _, _, body = req(port2, "GET", f"/api/bugs/{ms_id}", headers=auth_hdr)
+        assert_eq(st, 200, f"GET /api/bugs/{ms_id} -> 200", body)
+        ms_item = json.loads(body)["item"]
+        assert_eq(ms_item["reporter"], "mothership:selfhosted.example:8080", "intake forces mothership:<host> reporter (no admin spoof)")
+        assert_eq(ms_item["batch"], "mothership", "intake tags batch=mothership")
+        assert_eq(len(ms_item["attachments"]), 1, "intake stored 1 screenshot attachment")
+        shot_hash = ms_item["attachments"][0]["hash"]
+        st, shot_hdrs, _, _ = req(port2, "GET", f"/api/bugs/blob/{shot_hash}", headers=auth_hdr)
+        assert_eq(st, 200, "GET /api/bugs/blob/<hash> -> 200")
+        assert_eq(shot_hdrs.get("Content-Type"), "image/png", "screenshot blob served as image/png")
+        st, _, _, body = req(port2, "GET", "/feedback?source=mothership", headers=auth_hdr)
+        assert_eq(st, 200, "GET /feedback?source=mothership -> 200")
+        assert_true(ms_id in body and "Remote popup idea" in body and f"/api/bugs/blob/{shot_hash}" in body, "mothership filter renders received item + screenshot thumbnail")
+
+        # Verify branch can explicitly disable feedback popup via ext:feedback_widget=off
+        st, _, _, body = req(
+            port2, "POST", "/api/branches/ext",
+            json.dumps({"branch": "system/showcase", "extension": "feedback_widget", "value": "off"}),
+            auth_hdr,
+        )
+        assert_eq(st, 200, "Set feedback_widget=off on system/showcase -> 200", body)
+        st, _, _, body = req(port2, "GET", "/finance", headers=sh_hdr)
+        assert_eq(st, 200, "GET /finance with feedback_widget=off -> 200")
+        assert_true("/static/feedback.js" not in body, "feedback popup suppressed when branch explicitly sets feedback_widget=off")
+        req(
+            port2, "POST", "/api/branches/ext",
+            json.dumps({"branch": "system/showcase", "extension": "feedback_widget", "value": "on"}),
+            auth_hdr,
+        )
 
         st, _, _, body = req(port2, "GET", "/feedback", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /feedback queue -> 200")

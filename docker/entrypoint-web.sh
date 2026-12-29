@@ -84,6 +84,18 @@ if [[ -n "${PP_DOMAIN:-}" ]]; then
   echo "==> Configured base domain: ${PP_DOMAIN}"
 fi
 
+# Optional upstream feedback mothership URL (default: https://pricklypear.rocks; "off" to disable)
+if [[ -n "${PP_MOTHERSHIP_URL:-}" ]]; then
+  "$TCVM" call "$STORE_DIR" --authority data pp_os_set_mothership "$PP_MOTHERSHIP_URL" >/dev/null
+  echo "==> Configured feedback mothership URL: ${PP_MOTHERSHIP_URL}"
+fi
+
+# Opt-in public mothership intake endpoint (POST /api/feedback/intake); default off
+if [[ -n "${PP_MOTHERSHIP_INTAKE:-}" ]]; then
+  "$TCVM" call "$STORE_DIR" --authority data pp_os_set_mothership_intake "$PP_MOTHERSHIP_INTAKE" >/dev/null
+  echo "==> Configured mothership intake: ${PP_MOTHERSHIP_INTAKE}"
+fi
+
 # Seed initial admin user (idempotent — skipped automatically if user already exists)
 ADMIN_USER="${PP_ADMIN_USER:-admin}"
 ADMIN_PASS="${PP_ADMIN_PASS:-}"

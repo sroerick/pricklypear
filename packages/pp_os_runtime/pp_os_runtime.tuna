@@ -120,7 +120,7 @@ import "pkg/pp_htmx" [
   pp_hx_optimistic_css
 ]
 
-def pp_os_version = "0.7.0"
+def pp_os_version = "0.8.1"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -293,6 +293,53 @@ def pp_os_store_load root_name =
        | <true, v> -> <"some" | h, v>
        | _ -> <"none" |>)
   | _ -> <"none" |>
+
+def pp_os_mothership_url_root = "os/config/mothership_url"
+def pp_os_mothership_intake_root = "os/config/mothership_intake"
+def pp_os_mothership_rl_root = "data/bugs/intake_rl"
+def pp_os_mothership_default_url = "https://pricklypear.rocks"
+
+def rec pp_os_strip_trailing_slashes s =
+  let n = bytes_len s in
+  if n > 0 && bytes_at s (n - 1) == 47 then pp_os_strip_trailing_slashes (bytes_slice s 0 (n - 1))
+  else s
+
+def pp_os_mothership_url_chars_ok s =
+  let n = bytes_len s in
+  if n == 0 || n > 256 then false
+  else
+    let rec go i =
+      if i >= n then true
+      else
+        let c = bytes_at s i in
+        if c <= 32 || c >= 127 || c == 34 || c == 39 || c == 60 || c == 62 || c == 92 then false
+        else go (i + 1)
+    in
+    go 0
+
+def pp_os_valid_mothership_url s =
+  let low = ascii_lower s in
+  pp_os_mothership_url_chars_ok s
+  && (bytes_starts_with "https://" low
+      || bytes_starts_with "http://127.0.0.1" low
+      || bytes_starts_with "http://localhost" low)
+
+def pp_os_configured_mothership_url _ =
+  match pp_os_store_load pp_os_mothership_url_root with
+  | <"some" | _h, raw> ->
+      let t = pp_os_strip_trailing_slashes (bytes_trim raw) in
+      let lt = ascii_lower t in
+      if t == "" || lt == "off" || lt == "none" then ""
+      else if pp_os_valid_mothership_url t then t
+      else pp_os_mothership_default_url
+  | _ -> pp_os_mothership_default_url
+
+def pp_os_mothership_intake_enabled _ =
+  match pp_os_store_load pp_os_mothership_intake_root with
+  | <"some" | _h, raw> ->
+      let lt = ascii_lower (bytes_trim raw) in
+      lt == "on" || lt == "true" || lt == "1"
+  | _ -> false
 
 def pp_os_pkg_prefix def_name =
   let parts = bytes_split "_" def_name in
@@ -562,6 +609,8 @@ def pp_os_def_blocked def_name =
   bytes_starts_with "pp_os_vault_" def_name
   || def_name == "pp_os_boot_admin"
   || def_name == "pp_os_set_domain"
+  || def_name == "pp_os_set_mothership"
+  || def_name == "pp_os_set_mothership_intake"
   || def_name == "handle_conn"
   || def_name == "handle_data_conn"
   || def_name == "pp_os_handle_raw"
@@ -996,9 +1045,16 @@ def pp_os_header ident active_path =
   ++ "<span class=\"pp-acct\">" ++ pp_os_theme_select_html ++ "<span class=\"badge\">" ++ pp_os_html_esc who ++ "</span>" ++ acct_action ++ "</span>"
   ++ "</header>"
 
+def pp_os_feedback_script_tag mode =
+  let ms = pp_os_configured_mothership_url <> in
+  "<script src=\"/static/feedback.js\" data-mode=\"" ++ pp_os_html_esc mode
+  ++ "\" data-mothership=\"" ++ pp_os_html_esc ms
+  ++ "\" data-version=\"" ++ pp_os_html_esc pp_os_version
+  ++ "\" defer></script>"
+
 def pp_os_feedback_widget_tag ident active_path feedback_on =
-  if not feedback_on || ident.id == "" || active_path == "/" || active_path == "/login" || active_path == "/welcome" || active_path == "/review" then ""
-  else "<script src=\"/static/feedback.js\" defer></script>"
+  if not feedback_on || ident.id == "" || active_path == "/" || active_path == "/login" || active_path == "/welcome" || active_path == "/invites/redeem" || active_path == "/review" then ""
+  else pp_os_feedback_script_tag "floating"
 
 def pp_os_page_at_ext active_path title ident feedback_on body_html =
   "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
@@ -1012,7 +1068,7 @@ def pp_os_page_at_ext active_path title ident feedback_on body_html =
   ++ "</body></html>"
 
 def pp_os_page_at active_path title ident body_html =
-  pp_os_page_at_ext active_path title ident false body_html
+  pp_os_page_at_ext active_path title ident true body_html
 
 def pp_os_page title ident body_html =
   pp_os_page_at "" title ident body_html
@@ -1503,6 +1559,7 @@ def pp_os_agent_manifest _ =
       <"apps_promote", jstr "/api/apps/promote">;
       <"feedback", jstr "/feedback">;
       <"api_feedback", jstr "/api/feedback">;
+      <"api_feedback_intake", jstr "/api/feedback/intake">;
       <"review_batches", jstr "/api/review/batches">;
       <"auth_check", jstr "/api/auth/check">;
       <"rpc", jstr "/rpc">;
@@ -2703,6 +2760,13 @@ def pp_os_ext_enabled st ext_name =
       lv == "on" || lv == "true" || lv == "1"
   | _ -> false
 
+def pp_os_feedback_popup_enabled st =
+  match kv_get "feedback_widget" st.exts with
+  | <"some" | v> ->
+      let lv = ascii_lower (bytes_trim v) in
+      not (lv == "off" || lv == "false" || lv == "0")
+  | _ -> true
+
 def pp_os_pad6 n =
   let clamped = if n < 0 then 0 else if n > 999999 then 999999 else n in
   let s = int_to_bytes clamped in
@@ -2804,8 +2868,8 @@ def pp_os_active_branch_state req ident =
 
 def pp_os_req_feedback_enabled req ident =
   match pp_os_active_branch_state req ident with
-  | <"ok" | _, _, _, st> -> pp_os_ext_enabled st "feedback_widget"
-  | _ -> false
+  | <"ok" | _, _, _, st> -> pp_os_feedback_popup_enabled st
+  | _ -> true
 
 def pp_os_list_readable_branches ident =
   let _ = pp_os_ensure_system_main_seeded <> in
@@ -3178,7 +3242,7 @@ def pp_os_handle_api_apps_get req ident =
                <"desktop_order", jstr st.desktop_order>;
                <"extensions", jobj [
                  <"review_drawer", jbool (pp_os_ext_enabled st "review_drawer")>;
-                 <"feedback_widget", jbool (pp_os_ext_enabled st "feedback_widget")>
+                 <"feedback_widget", jbool (pp_os_feedback_popup_enabled st)>
                ]>;
                <"apps", jarr (list_map pp_os_app_to_json sorted)>;
                <"available_tpacks", jarr (list_map jstr avail_tpacks)>;
@@ -3368,6 +3432,151 @@ def pp_os_handle_api_feedback_post req ident =
          | <"err" | e> ->
              pp_os_with_cors req (tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))))
 
+-- Public Mothership Feedback Intake (`/api/feedback/intake`)
+-- Opt-in (`os/config/mothership_intake = "on"`), unauthenticated CORS `*` (no credentials),
+-- strictly size-capped, sanitized, attachment-free, and hourly rate-limited in CAS.
+def pp_os_intake_cors resp =
+  let hdrs =
+    <"Access-Control-Allow-Origin", "*">
+    :: <"Access-Control-Allow-Headers", "Content-Type">
+    :: <"Access-Control-Allow-Methods", "POST, OPTIONS">
+    :: <"Access-Control-Max-Age", "600">
+    :: <"Cache-Control", "no-store">
+    :: resp.headers
+  in
+  tcvm_pricklypear_resp_new resp.status hdrs resp.body
+
+def pp_os_intake_clip s max_n =
+  let t = bytes_trim s in
+  if bytes_len t <= max_n then t else bytes_slice t 0 max_n
+
+def pp_os_intake_safe_token s max_n fallback =
+  let low = ascii_lower (pp_os_intake_clip s max_n) in
+  let n = bytes_len low in
+  if n == 0 then fallback
+  else
+    let rec ok i =
+      if i >= n then true
+      else
+        let c = bytes_at low i in
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 58 then ok (i + 1)
+        else false
+    in
+    if ok 0 then low else fallback
+
+def pp_os_intake_client_key req =
+  let raw_ip =
+    match kv_get "x-real-ip" req.headers with
+    | <"some" | v> when bytes_trim v != "" -> bytes_trim v
+    | _ -> "unknown"
+  in
+  pp_os_intake_safe_token raw_ip 64 "unknown"
+
+def pp_os_intake_rl_check ip_key =
+  let now_ns = prim("host.now_ns", <>) in
+  let hour_bucket = now_ns / 3600000000000 in
+  let step = fn cur ->
+    let <bkt, total, ips> =
+      match cur with
+      | <b, t, m> when b == hour_bucket -> <b, t, m>
+      | _ -> <hour_bucket, 0, []>
+    in
+    let ip_n = match kv_get ip_key ips with | <"some" | c> -> c | _ -> 0 in
+    if total >= 30 || ip_n >= 8 then <bkt, total, ips, false>
+    else <bkt, total + 1, kv_set ip_key (ip_n + 1) ips, true>
+  in
+  let rec retry n =
+    if n <= 0 then false
+    else
+      let prev = prim("store.get_root", pp_os_mothership_rl_root) in
+      let cur = match prev with
+        | <true, h> -> (match prim("store.get", h) with | <true, v> -> v | _ -> <0, 0, []>)
+        | _ -> <0, 0, []>
+      in
+      match step cur with
+      | <bkt, tot, ips, true> ->
+          let nh = prim("store.put", <bkt, tot, ips>) in
+          if prim("store.cas_root", pp_os_mothership_rl_root, prev, nh) then true
+          else retry (n - 1)
+      | _ -> false
+  in
+  retry 6
+
+def pp_os_intake_raster_mime raw_mime =
+  let base = match bytes_split_once ";" raw_mime with
+    | <"some" | m, _> -> ascii_lower (bytes_trim m)
+    | _ -> ascii_lower (bytes_trim raw_mime)
+  in
+  if base == "image/png" || base == "image/jpeg" || base == "image/webp" then base
+  else ""
+
+def pp_os_intake_parse_screenshot doc =
+  match json_get "screenshot" doc with
+  | <"some" | sc> ->
+      let b64 = bytes_trim (pp_os_str_or "data_b64" sc "") in
+      if b64 == "" then <"ok" | []>
+      else if bytes_len b64 > 560000 then <"err" | "screenshot_too_large">
+      else
+        let mm = pp_os_intake_raster_mime (pp_os_str_or "mime" sc "") in
+        if mm == "" then <"err" | "invalid_screenshot_mime">
+        else
+          let nm = pp_os_intake_safe_token (pp_os_str_or "name" sc "screenshot.webp") 64 "screenshot.webp" in
+          <"ok" | [jobj [<"name", jstr nm>; <"mime", jstr mm>; <"data_b64", jstr b64>]]>
+  | _ -> <"ok" | []>
+
+def pp_os_handle_api_feedback_intake req =
+  if not (pp_os_mothership_intake_enabled <>) then
+    pp_os_intake_cors (tcvm_pricklypear_resp_json 403 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "mothership_intake_disabled">])))
+  else if bytes_len req.body > 614400 then
+    pp_os_intake_cors (tcvm_pricklypear_resp_json 413 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "payload_too_large">])))
+  else
+    match json_parse req.body with
+    | <"err" | _> ->
+        pp_os_intake_cors (tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])))
+    | <"ok" | doc> ->
+        let title_v = pp_os_intake_clip (pp_os_str_or "title" doc "") 200 in
+        let notes_v = pp_os_intake_clip (pp_os_str_or "notes" doc "") 4000 in
+        if title_v == "" && notes_v == "" then
+          pp_os_intake_cors (tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "notes_required">])))
+        else
+          (match pp_os_intake_parse_screenshot doc with
+           | <"err" | se> ->
+               pp_os_intake_cors (tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr se>])))
+           | <"ok" | sc_atts> ->
+               if not (pp_os_intake_rl_check (pp_os_intake_client_key req)) then
+                 pp_os_intake_cors (tcvm_pricklypear_resp_json 429 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "rate_limited">])))
+               else
+                 let app_v = pp_os_intake_safe_token (pp_os_str_or "app" doc "pricklypear-os") 48 "pricklypear-os" in
+                 let verdict_v = pp_bugs_norm_verdict (pp_os_str_or "verdict" doc "needs_polish") in
+                 let sev_v = pp_bugs_norm_severity (pp_os_str_or "severity" doc "medium") in
+                 let route_raw = pp_os_intake_clip (pp_os_str_or "route" doc "/") 256 in
+                 let route_v = if bytes_starts_with "/" route_raw then route_raw else "/" in
+                 let vp_v = pp_os_intake_safe_token (pp_os_str_or "viewport" doc "desktop") 32 "desktop" in
+                 let ver_v = pp_os_intake_safe_token (pp_os_str_or "version" doc "") 32 "" in
+                 let src_v = pp_os_intake_safe_token (pp_os_str_or "source_host" doc "remote") 96 "remote" in
+                 let clean_doc = jobj [
+                   <"app", jstr app_v>;
+                   <"verdict", jstr verdict_v>;
+                   <"severity", jstr sev_v>;
+                   <"title", jstr title_v>;
+                   <"notes", jstr notes_v>;
+                   <"route", jstr route_v>;
+                   <"viewport", jstr vp_v>;
+                   <"batch", jstr "mothership">;
+                   <"commit", jstr ver_v>;
+                   <"attachments_b64", jarr sc_atts>
+                 ] in
+                 (match pp_bugs_create_from_json ("mothership:" ++ src_v) clean_doc with
+                  | <"ok" | item> ->
+                      pp_os_intake_cors (tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                        <"ok", jbool true>;
+                        <"id", jstr item.id>;
+                        <"received_by", jstr "mothership">;
+                        <"attachment_count", jint item.attachment_count>
+                      ])))
+                  | <"err" | e> ->
+                      pp_os_intake_cors (tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])))))
+
 def pp_os_handle_api_feedback_status req ident =
   if ident.id == "" then
     pp_os_with_cors req (tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false)
@@ -3522,14 +3731,38 @@ def pp_os_verdict_badge v =
   | "idea" -> "<span class=\"badge\" style=\"background:#122d4f;border-color:#388bfd;color:#79c0ff\">idea</span>"
   | _ -> "<span class=\"badge\" style=\"background:#44181a;border-color:#f85149;color:#ff7b72\">bug</span>"
 
+def pp_os_render_feedback_atts item_id att_cnt =
+  if att_cnt <= 0 then ""
+  else
+    match pp_bugs_get item_id with
+    | <"ok" | ticket> ->
+        let mk = fn att ->
+          let u = "/api/bugs/blob/" ++ pp_os_html_esc att.hash in
+          let nm = pp_os_html_esc att.name in
+          if pp_os_intake_raster_mime att.mime != "" then
+            "<a href=\"" ++ u ++ "\" target=\"_blank\" rel=\"noopener\" title=\"" ++ nm ++ "\"><img src=\"" ++ u ++ "\" alt=\"" ++ nm ++ "\" style=\"max-height:72px;max-width:140px;border-radius:5px;border:1px solid var(--pp-border,#30363d);object-fit:cover;vertical-align:middle\"></a>"
+          else
+            "<a class=\"badge\" href=\"" ++ u ++ "\" target=\"_blank\" rel=\"noopener\">" ++ nm ++ "</a>"
+        in
+        "<div style=\"display:flex;gap:.4rem;flex-wrap:wrap;margin-top:.35rem\">"
+        ++ bytes_join "" (list_map mk ticket.attachments)
+        ++ "</div>"
+    | _ -> ""
+
 def pp_os_render_feedback_row it =
   let notes_html = if it.notes == "" then "<span class=\"muted\">(no notes)</span>" else "<div style=\"white-space:pre-wrap;margin-top:.25rem\">" ++ pp_os_html_esc it.notes ++ "</div>" in
+  let atts_html = pp_os_render_feedback_atts it.id it.attachment_count in
   let route_txt = if it.route == "" then "/" else it.route in
+  let ms_badge =
+    if it.batch == "mothership" || bytes_starts_with "mothership:" it.reporter then
+      " <span class=\"badge\" style=\"background:#2b194d;border-color:#8957e5;color:#d2a8ff\">mothership</span>"
+    else ""
+  in
   "<tr>"
   ++ "<td><code>" ++ pp_os_html_esc it.id ++ "</code></td>"
-  ++ "<td><span class=\"badge\">" ++ pp_os_html_esc it.app ++ "</span></td>"
+  ++ "<td><span class=\"badge\">" ++ pp_os_html_esc it.app ++ "</span>" ++ ms_badge ++ "</td>"
   ++ "<td>" ++ pp_os_verdict_badge it.verdict ++ " <span class=\"badge\">" ++ pp_os_html_esc it.severity ++ "</span></td>"
-  ++ "<td><strong>" ++ pp_os_html_esc it.title ++ "</strong>" ++ notes_html
+  ++ "<td><strong>" ++ pp_os_html_esc it.title ++ "</strong>" ++ notes_html ++ atts_html
   ++ "<div class=\"muted\" style=\"font-size:.78rem;margin-top:.25rem\">route: <code>" ++ pp_os_html_esc route_txt ++ "</code> · by " ++ pp_os_html_esc it.reporter ++ " · " ++ pp_os_html_esc it.batch
   ++ " · " ++ int_to_bytes it.event_count ++ " ev"
   ++ (if it.attachment_count > 0 then " · " ++ int_to_bytes it.attachment_count ++ " att" else "")
@@ -3552,10 +3785,16 @@ def pp_os_render_feedback_pane req ident notice_html =
   let app_f = pp_os_query_get req.query "app" in
   let verdict_f = pp_os_query_get req.query "verdict" in
   let status_f = pp_os_query_get req.query "status" in
+  let source_f = pp_os_query_get req.query "source" in
   let all_items = pp_os_fb_load <> in
-  let items = pp_os_fb_filter all_items app_f status_f verdict_f in
+  let base_items = pp_os_fb_filter all_items app_f status_f verdict_f in
+  let items =
+    if source_f == "mothership" then
+      list_filter (fn it -> it.batch == "mothership" || bytes_starts_with "mothership:" it.reporter) base_items
+    else base_items
+  in
   let rows_body =
-    if items == [] then "<tr class=\"empty\"><td colspan=\"5\" class=\"muted\">No feedback items match this filter yet. Open <a href=\"/\">Filmstrip</a> to review apps or add an item below.</td></tr>"
+    if items == [] then "<tr class=\"empty\"><td colspan=\"5\" class=\"muted\">No feedback items match this filter yet. Press <code>Ctrl+Shift+F</code> anywhere or add an item below.</td></tr>"
     else bytes_join "" (list_map pp_os_render_feedback_row items)
   in
   let rows_html =
@@ -3570,13 +3809,17 @@ def pp_os_render_feedback_pane req ident notice_html =
   let filter_bar =
     "<div style=\"display:flex;gap:.4rem;flex-wrap:wrap;margin-bottom:1rem;align-items:center\">"
     ++ "<span class=\"muted\">Filter:</span>"
-    ++ mk_filt "/feedback" ("All (" ++ int_to_bytes (list_len all_items) ++ ")") (app_f == "" && verdict_f == "" && status_f == "")
+    ++ mk_filt "/feedback" ("All (" ++ int_to_bytes (list_len all_items) ++ ")") (app_f == "" && verdict_f == "" && status_f == "" && source_f == "")
     ++ mk_filt "/feedback?verdict=on_track" "On Track" (verdict_f == "on_track")
     ++ mk_filt "/feedback?verdict=needs_polish" "Needs Polish" (verdict_f == "needs_polish")
     ++ mk_filt "/feedback?verdict=bug" "Bugs" (verdict_f == "bug")
     ++ mk_filt "/feedback?verdict=idea" "Ideas" (verdict_f == "idea")
     ++ mk_filt "/feedback?status=open" "Open Only" (status_f == "open")
+    ++ mk_filt "/feedback?source=mothership" "Mothership" (source_f == "mothership")
     ++ "<span class=\"muted\" style=\"margin-left:.5rem\">App:</span>"
+    ++ mk_filt "/feedback?app=notes" "notes" (app_f == "notes")
+    ++ mk_filt "/feedback?app=drive" "drive" (app_f == "drive")
+    ++ mk_filt "/feedback?app=erde" "erde" (app_f == "erde")
     ++ mk_filt "/feedback?app=office" "office" (app_f == "office")
     ++ mk_filt "/feedback?app=forge" "forge" (app_f == "forge")
     ++ mk_filt "/feedback?app=mail" "mail" (app_f == "mail")
@@ -3633,7 +3876,7 @@ def pp_os_handle_feedback_status_form req ident =
     if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_feedback_pane req ident "")
     else tcvm_pricklypear_resp_redirect "/feedback"
 
--- Universal Floating Feedback Widget (`/static/feedback.js`)
+-- Universal Feedback Popup Widget (`/static/feedback.js`)
 def pp_os_feedback_widget_js =
   bytes_join "\n" [
     "(function(){";
@@ -3641,64 +3884,230 @@ def pp_os_feedback_widget_js =
     "  window.__ppFeedbackInit = true;";
     "  var scriptEl = document.currentScript;";
     "  var apiBase = (scriptEl && scriptEl.getAttribute('data-api')) || '';";
-    "  function detectApp(){";
-    "    if (scriptEl && scriptEl.getAttribute('data-app')) return scriptEl.getAttribute('data-app');";
-    "    var h = location.hostname || '';";
-    "    var parts = h.split('.');";
-    "    if (parts.length >= 3 && ['office','forge','mail','music','bt'].indexOf(parts[0]) >= 0) return parts[0];";
-    "    var p = (location.pathname || '/').split('/').filter(Boolean);";
-    "    if (p[0] === 'apps' && p[1]) return p[1];";
-    "    return p[0] || 'pricklypear-os';";
+    "  var mode = (scriptEl && scriptEl.getAttribute('data-mode')) || 'floating';";
+    "  var msUrl = ((scriptEl && scriptEl.getAttribute('data-mothership')) || '').replace(/\\/+$/, '');";
+    "  var ppVer = (scriptEl && scriptEl.getAttribute('data-version')) || '';";
+    "  function parseHost(u){ try { return new URL(u).hostname.toLowerCase(); } catch (_) { return ''; } }";
+    "  function parseOrigin(u){ try { return new URL(u).origin.toLowerCase(); } catch (_) { return ''; } }";
+    "  var msHost = msUrl ? parseHost(msUrl) : '';";
+    "  var msOrigin = msUrl ? parseOrigin(msUrl) : '';";
+    "  var curHost = (location.hostname || '').toLowerCase();";
+    "  var isSelfMothership = !!(msHost && (location.origin.toLowerCase() === msOrigin || curHost === msHost || curHost.endsWith('.' + msHost)));";
+    "  function currentCtx(){";
+    "    if (typeof window.__ppFeedbackContext === 'function') {";
+    "      try { var c = window.__ppFeedbackContext(); if (c && c.app) return c; } catch (_) {}";
+    "    }";
+    "    var app = (scriptEl && scriptEl.getAttribute('data-app')) || '';";
+    "    if (!app) {";
+    "      var parts = curHost.split('.');";
+    "      if (parts.length >= 3 && ['office','forge','mail','music','bt'].indexOf(parts[0]) >= 0) app = parts[0];";
+    "      else {";
+    "        var p = (location.pathname || '/').split('/').filter(Boolean);";
+    "        app = (p[0] === 'apps' && p[1]) ? p[1] : (p[0] || 'pricklypear-os');";
+    "      }";
+    "    }";
+    "    return { app: app, appName: app, route: location.pathname + location.search, branch: '', batch: 'minimal' };";
     "  }";
     "  var st = document.createElement('style');";
-    "  st.textContent = '#pp-fb-btn{position:fixed;right:18px;bottom:18px;z-index:99990;background:#1f6feb;color:#fff;border:1px solid #388bfd;border-radius:999px;padding:8px 14px;font:600 13px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.45)}#pp-fb-btn:hover{background:#388bfd}#pp-fb-box{position:fixed;right:18px;bottom:64px;width:360px;max-width:calc(100vw - 24px);z-index:99991;background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:10px;padding:12px;box-shadow:0 12px 32px rgba(0,0,0,.6);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;display:none}#pp-fb-box.open{display:block}#pp-fb-box h3{margin:0 0 8px;font-size:14px;display:flex;justify-content:space-between;align-items:center}#pp-fb-box .vrow{display:flex;gap:4px;flex-wrap:wrap;margin:6px 0}#pp-fb-box .vbtn{background:#21262d;color:#c9d1d9;border:1px solid #30363d;border-radius:6px;padding:4px 8px;font:12px inherit;cursor:pointer}#pp-fb-box .vbtn.sel{background:#1f6feb;border-color:#58a6ff;color:#fff}#pp-fb-box textarea,#pp-fb-box input,#pp-fb-box select{width:100%;box-sizing:border-box;background:#0d1117;color:#e6edf3;border:1px solid #30363d;border-radius:6px;padding:6px 8px;font:12px inherit;margin:4px 0}#pp-fb-box .factions{display:flex;justify-content:space-between;align-items:center;margin-top:6px}#pp-fb-msg{font-size:12px;color:#7ee787;margin-top:4px}';";
+    "  st.textContent = '#pp-fb-btn{position:fixed;right:18px;bottom:18px;z-index:99990;background:var(--pp-accent-bg,#1f6feb);color:#fff;border:1px solid var(--pp-accent,#388bfd);border-radius:999px;padding:7px 13px;font:600 12px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;cursor:pointer;box-shadow:0 6px 20px rgba(0,0,0,.45)}#pp-fb-btn:hover{filter:brightness(1.1)}#pp-fb-backdrop{position:fixed;inset:0;z-index:99991;background:rgba(0,0,0,.45);display:none;align-items:flex-end;justify-content:flex-end;padding:56px 18px 22px}#pp-fb-backdrop.open{display:flex}#pp-fb-backdrop.is-shell{align-items:flex-start;justify-content:flex-end;padding-top:48px}#pp-fb-box{width:410px;max-width:calc(100vw - 24px);max-height:calc(100vh - 76px);overflow-y:auto;background:var(--pp-surface,#161b22);color:var(--pp-text,#e6edf3);border:1px solid var(--pp-border-strong,#30363d);border-radius:10px;padding:13px;box-shadow:0 16px 42px rgba(0,0,0,.62);font:13px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace}#pp-fb-box.dragover{border-color:var(--pp-accent,#58a6ff);box-shadow:0 0 0 2px var(--pp-accent,#58a6ff)}#pp-fb-box h3{margin:0 0 8px;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:8px}#pp-fb-box .fb-route{font-size:11px;color:var(--pp-muted,#8b949e);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin:-4px 0 8px}#pp-fb-box .vrow{display:grid;grid-template-columns:1fr 1fr;gap:5px;margin:6px 0}#pp-fb-box .vbtn{background:var(--pp-surface-2,#21262d);color:var(--pp-text,#c9d1d9);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:5px 8px;font:600 12px inherit;cursor:pointer;text-align:center}#pp-fb-box .vbtn.sel{background:var(--pp-accent-bg,#1f6feb);border-color:var(--pp-accent,#58a6ff);color:#fff}#pp-fb-box textarea,#pp-fb-box input[type=text],#pp-fb-box select{width:100%;box-sizing:border-box;background:var(--pp-bg,#0d1117);color:var(--pp-text,#e6edf3);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:6px 8px;font:12px inherit;margin:4px 0}#pp-fb-box .shot-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:5px 0}#pp-fb-box .shot-btn{background:var(--pp-surface-2,#21262d);color:var(--pp-text,#c9d1d9);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:4px 8px;font:600 11px inherit;cursor:pointer}#pp-fb-box .shot-btn:hover{border-color:var(--pp-accent,#58a6ff);color:#fff}#pp-fb-box .shot-hint{font-size:10.5px;color:var(--pp-muted,#8b949e)}#pp-fb-shots{display:flex;gap:6px;flex-wrap:wrap;margin:4px 0}#pp-fb-shots .shot-chip{position:relative;display:inline-flex;flex-direction:column;gap:2px;background:var(--pp-bg,#0d1117);border:1px solid var(--pp-border,#30363d);border-radius:6px;padding:3px;max-width:116px}#pp-fb-shots .shot-chip img{width:108px;height:62px;object-fit:cover;border-radius:4px;display:block}#pp-fb-shots .shot-chip span{font-size:10px;color:var(--pp-muted,#8b949e);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#pp-fb-shots .shot-rm{position:absolute;top:2px;right:2px;background:rgba(0,0,0,.78);color:#fff;border:0;border-radius:999px;width:18px;height:18px;line-height:16px;font-size:12px;cursor:pointer;padding:0}#pp-fb-box .ms-row{margin:6px 0;padding:7px 8px;border:1px solid var(--pp-border,#30363d);border-radius:6px;background:var(--pp-bg,#0d1117);font-size:11px}#pp-fb-box .ms-row label{display:flex;align-items:flex-start;gap:7px;margin:0;cursor:pointer;font-size:11.5px;color:var(--pp-text,#e6edf3)}#pp-fb-box .ms-row input[type=checkbox]{width:auto;margin:2px 0 0;flex:0 0 auto}#pp-fb-box .ms-hint{color:var(--pp-muted,#8b949e);margin-top:3px;font-size:10.5px;line-height:1.35}#pp-fb-box .factions{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:8px}#pp-fb-box .factions a{font-size:11.5px;color:var(--pp-accent,#58a6ff);text-decoration:none}#pp-fb-box .factions a:hover{text-decoration:underline}#pp-fb-msg{font-size:11.5px;color:var(--pp-ok,#7ee787);margin-top:6px;min-height:15px}';";
     "  document.head.appendChild(st);";
-    "  var btn = document.createElement('button');";
-    "  btn.id = 'pp-fb-btn'; btn.type = 'button'; btn.textContent = 'Feedback (Ctrl+Shift+F)';";
-    "  var box = document.createElement('div');";
-    "  box.id = 'pp-fb-box';";
-    "  box.innerHTML = '<h3><span>Feedback · <code id=\"pp-fb-app\"></code></span><button type=\"button\" id=\"pp-fb-x\" style=\"background:none;border:none;color:#8b949e;cursor:pointer;font-size:16px\">×</button></h3>' +";
-    "    '<div class=\"vrow\">' +";
-    "    '<button type=\"button\" class=\"vbtn\" data-v=\"on_track\">On track</button>' +";
-    "    '<button type=\"button\" class=\"vbtn sel\" data-v=\"needs_polish\">Needs polish</button>' +";
-    "    '<button type=\"button\" class=\"vbtn\" data-v=\"bug\">Bug</button>' +";
-    "    '<button type=\"button\" class=\"vbtn\" data-v=\"idea\">Idea</button>' +";
-    "    '</div>' +";
-    "    '<input id=\"pp-fb-title\" placeholder=\"Short title (optional)\">' +";
-    "    '<textarea id=\"pp-fb-notes\" rows=\"4\" placeholder=\"What did you notice, like, or want changed? (Ctrl+Enter to send)\"></textarea>' +";
-    "    '<div class=\"factions\"><select id=\"pp-fb-sev\" style=\"width:auto\"><option value=\"medium\">medium</option><option value=\"high\">high</option><option value=\"blocker\">blocker</option><option value=\"low\">low</option><option value=\"nit\">nit</option></select><button type=\"button\" id=\"pp-fb-send\" style=\"background:#238636;color:#fff;border:none;border-radius:6px;padding:6px 12px;font:600 12px inherit;cursor:pointer\">Send Feedback</button></div><div id=\"pp-fb-msg\"></div>';";
-    "  document.body.appendChild(btn); document.body.appendChild(box);";
-    "  var verdict = 'needs_polish';";
-    "  function toggle(force){";
-    "    var open = (typeof force === 'boolean') ? force : !box.classList.contains('open');";
-    "    box.classList.toggle('open', open);";
-    "    if (open) { document.getElementById('pp-fb-app').textContent = detectApp(); document.getElementById('pp-fb-notes').focus(); }";
+    "  if (mode !== 'shell') {";
+    "    var btn = document.createElement('button');";
+    "    btn.id = 'pp-fb-btn'; btn.type = 'button'; btn.textContent = 'Feedback'; btn.title = 'Send Feedback (Ctrl+Shift+F)';";
+    "    btn.onclick = function(){ toggle(); };";
+    "    document.body.appendChild(btn);";
     "  }";
-    "  btn.onclick = function(){ toggle(); };";
+    "  var msHtml = '';";
+    "  if (msUrl) {";
+    "    if (isSelfMothership) {";
+    "      msHtml = '<div class=\"ms-row\"><div style=\"color:var(--pp-ok,#7ee787)\">✓ Local CAS (this instance is the mothership · <code>' + msHost + '</code>)</div></div>';";
+    "    } else {";
+    "      msHtml = '<div class=\"ms-row\"><label><input type=\"checkbox\" id=\"pp-fb-ms\"><span>Also submit to Pricklypear mothership (<code>' + msHost + '</code>)</span></label>' +";
+    "        '<div class=\"ms-hint\">Saves to your local CAS first. When checked, also sends app, verdict, severity, title, notes, path &amp; OS version upstream (no cookies or private data).</div></div>';";
+    "    }";
+    "  }";
+    "  var bd = document.createElement('div');";
+    "  bd.id = 'pp-fb-backdrop';";
+    "  if (mode === 'shell') bd.className = 'is-shell';";
+    "  bd.innerHTML = '<div id=\"pp-fb-box\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Send Feedback\">' +";
+    "    '<h3><span>Feedback · <code id=\"pp-fb-app\"></code></span><button type=\"button\" id=\"pp-fb-x\" aria-label=\"Close\" style=\"background:none;border:none;color:var(--pp-muted,#8b949e);cursor:pointer;font-size:18px;line-height:1;padding:0 2px\">×</button></h3>' +";
+    "    '<div class=\"fb-route\" id=\"pp-fb-route\"></div>' +";
+    "    '<div class=\"vrow\">' +";
+    "    '<button type=\"button\" class=\"vbtn\" data-v=\"on_track\">✓ On track</button>' +";
+    "    '<button type=\"button\" class=\"vbtn sel\" data-v=\"needs_polish\">! Needs polish</button>' +";
+    "    '<button type=\"button\" class=\"vbtn\" data-v=\"bug\">● Bug</button>' +";
+    "    '<button type=\"button\" class=\"vbtn\" data-v=\"idea\">★ Idea</button>' +";
+    "    '</div>' +";
+    "    '<input type=\"text\" id=\"pp-fb-title\" placeholder=\"Short title (optional)\">' +";
+    "    '<textarea id=\"pp-fb-notes\" rows=\"4\" placeholder=\"What did you notice, like, or want changed? (Ctrl+V to paste screenshot · Ctrl+Enter to send)\"></textarea>' +";
+    "    '<div class=\"shot-bar\">' +";
+    "    '<button type=\"button\" class=\"shot-btn\" id=\"pp-fb-cap\" title=\"Capture tab or window screenshot\">📷 Capture Screen</button>' +";
+    "    '<button type=\"button\" class=\"shot-btn\" id=\"pp-fb-file-btn\" title=\"Attach PNG/JPEG/WebP screenshot\">Upload Image</button>' +";
+    "    '<input type=\"file\" id=\"pp-fb-file\" accept=\"image/png,image/jpeg,image/webp\" style=\"display:none\">' +";
+    "    '<span class=\"shot-hint\">or Ctrl+V / drop image</span>' +";
+    "    '</div><div id=\"pp-fb-shots\"></div>' +";
+    "    msHtml +";
+    "    '<div class=\"factions\"><select id=\"pp-fb-sev\" aria-label=\"Severity\" style=\"width:auto;margin:0\"><option value=\"medium\">medium</option><option value=\"high\">high</option><option value=\"blocker\">blocker</option><option value=\"low\">low</option><option value=\"nit\">nit</option></select><a href=\"/feedback\" target=\"_top\">Queue →</a><button type=\"button\" id=\"pp-fb-send\" style=\"background:var(--pp-ok-bg,#238636);color:#fff;border:none;border-radius:6px;padding:6px 12px;font:600 12px inherit;cursor:pointer\">Send Feedback</button></div><div id=\"pp-fb-msg\"></div></div>';";
+    "  document.body.appendChild(bd);";
+    "  var box = document.getElementById('pp-fb-box');";
+    "  var shotsEl = document.getElementById('pp-fb-shots');";
+    "  var fileIn = document.getElementById('pp-fb-file');";
+    "  var shots = [];";
+    "  var verdict = 'needs_polish';";
+    "  function renderShots(){";
+    "    shotsEl.innerHTML = '';";
+    "    shots.forEach(function(s, idx){";
+    "      var chip = document.createElement('div'); chip.className = 'shot-chip';";
+    "      var img = document.createElement('img'); img.src = s.previewUrl; img.alt = s.name;";
+    "      var lbl = document.createElement('span'); lbl.textContent = s.name + ' (' + Math.max(1, Math.round(s.bytes/1024)) + 'KB)';";
+    "      var rm = document.createElement('button'); rm.type = 'button'; rm.className = 'shot-rm'; rm.textContent = '×'; rm.title = 'Remove screenshot';";
+    "      rm.onclick = function(){ shots.splice(idx, 1); renderShots(); };";
+    "      chip.appendChild(img); chip.appendChild(lbl); chip.appendChild(rm); shotsEl.appendChild(chip);";
+    "    });";
+    "  }";
+    "  function compressCanvas(canvas, baseName){";
+    "    var maxDim = 1440; var w = canvas.width; var h = canvas.height;";
+    "    if (w > maxDim || h > maxDim) {";
+    "      var sc = Math.min(maxDim / w, maxDim / h);";
+    "      var c2 = document.createElement('canvas'); c2.width = Math.max(1, Math.round(w * sc)); c2.height = Math.max(1, Math.round(h * sc));";
+    "      c2.getContext('2d').drawImage(canvas, 0, 0, c2.width, c2.height); canvas = c2;";
+    "    }";
+    "    var mime = 'image/webp'; var dataUrl = canvas.toDataURL('image/webp', 0.82);";
+    "    if (!dataUrl || !dataUrl.startsWith('data:image/webp')) { mime = 'image/jpeg'; dataUrl = canvas.toDataURL('image/jpeg', 0.82); }";
+    "    var b64 = dataUrl.split(',')[1] || '';";
+    "    if (b64.length > 520000) { dataUrl = canvas.toDataURL(mime, 0.65); b64 = dataUrl.split(',')[1] || ''; }";
+    "    if (b64.length > 540000) {";
+    "      var c3 = document.createElement('canvas'); c3.width = Math.max(1, Math.round(canvas.width * 0.7)); c3.height = Math.max(1, Math.round(canvas.height * 0.7));";
+    "      c3.getContext('2d').drawImage(canvas, 0, 0, c3.width, c3.height);";
+    "      dataUrl = c3.toDataURL(mime, 0.65); b64 = dataUrl.split(',')[1] || '';";
+    "    }";
+    "    var ext = mime === 'image/webp' ? '.webp' : '.jpg';";
+    "    var cleanName = String(baseName || 'screenshot').replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/\\.[a-zA-Z0-9]+$/, '') + ext;";
+    "    return { name: cleanName, mime: mime, data_b64: b64, bytes: Math.floor(b64.length * 3 / 4), previewUrl: dataUrl };";
+    "  }";
+    "  async function addImageBlob(blob, name){";
+    "    var msgEl = document.getElementById('pp-fb-msg');";
+    "    if (shots.length >= 3) { msgEl.style.color = 'var(--pp-warn,#f2cc60)'; msgEl.textContent = 'Max 3 screenshots per feedback item.'; return; }";
+    "    var url = URL.createObjectURL(blob);";
+    "    try {";
+    "      var img = await new Promise(function(res, rej){ var im = new Image(); im.onload = function(){ res(im); }; im.onerror = rej; im.src = url; });";
+    "      var c = document.createElement('canvas'); c.width = img.naturalWidth || img.width; c.height = img.naturalHeight || img.height;";
+    "      c.getContext('2d').drawImage(img, 0, 0);";
+    "      shots.push(compressCanvas(c, name || 'screenshot'));";
+    "      renderShots();";
+    "      msgEl.style.color = 'var(--pp-ok,#7ee787)'; msgEl.textContent = 'Screenshot attached (' + shots.length + ').';";
+    "    } catch (e) { msgEl.style.color = 'var(--pp-err,#ff7b72)'; msgEl.textContent = 'Could not read image: ' + e; }";
+    "    finally { URL.revokeObjectURL(url); }";
+    "  }";
+    "  async function captureScreen(){";
+    "    var msgEl = document.getElementById('pp-fb-msg');";
+    "    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {";
+    "      msgEl.style.color = 'var(--pp-warn,#f2cc60)'; msgEl.textContent = 'Screen capture unavailable here — press Ctrl+V or Upload Image.'; return;";
+    "    }";
+    "    bd.style.visibility = 'hidden';";
+    "    var stream = null;";
+    "    try {";
+    "      stream = await navigator.mediaDevices.getDisplayMedia({ video: { preferCurrentTab: true }, audio: false });";
+    "      var vid = document.createElement('video'); vid.muted = true; vid.playsInline = true; vid.srcObject = stream;";
+    "      await vid.play();";
+    "      await new Promise(function(r){ setTimeout(r, 140); });";
+    "      var c = document.createElement('canvas'); c.width = vid.videoWidth || window.innerWidth; c.height = vid.videoHeight || window.innerHeight;";
+    "      c.getContext('2d').drawImage(vid, 0, 0, c.width, c.height);";
+    "      shots.push(compressCanvas(c, 'capture'));";
+    "      renderShots();";
+    "      msgEl.style.color = 'var(--pp-ok,#7ee787)'; msgEl.textContent = 'Captured screen (' + Math.max(1, Math.round(shots[shots.length-1].bytes/1024)) + 'KB).';";
+    "    } catch (e) {";
+    "      if (e && e.name !== 'AbortError' && e.name !== 'NotAllowedError') { msgEl.style.color = 'var(--pp-err,#ff7b72)'; msgEl.textContent = 'Capture failed: ' + e; }";
+    "    } finally {";
+    "      if (stream) stream.getTracks().forEach(function(t){ try { t.stop(); } catch (_) {} });";
+    "      bd.style.visibility = '';";
+    "    }";
+    "  }";
+    "  document.getElementById('pp-fb-cap').onclick = captureScreen;";
+    "  document.getElementById('pp-fb-file-btn').onclick = function(){ fileIn.click(); };";
+    "  fileIn.onchange = function(){ if (fileIn.files && fileIn.files[0]) { addImageBlob(fileIn.files[0], fileIn.files[0].name); fileIn.value = ''; } };";
+    "  box.addEventListener('paste', function(e){";
+    "    var cd = e.clipboardData; if (!cd || !cd.items) return;";
+    "    for (var i = 0; i < cd.items.length; i++) {";
+    "      if (cd.items[i].type && cd.items[i].type.indexOf('image/') === 0) {";
+    "        var f = cd.items[i].getAsFile(); if (f) { e.preventDefault(); addImageBlob(f, 'pasted'); break; }";
+    "      }";
+    "    }";
+    "  });";
+    "  box.addEventListener('dragover', function(e){ e.preventDefault(); box.classList.add('dragover'); });";
+    "  box.addEventListener('dragleave', function(){ box.classList.remove('dragover'); });";
+    "  box.addEventListener('drop', function(e){";
+    "    e.preventDefault(); box.classList.remove('dragover');";
+    "    var f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];";
+    "    if (f && f.type && f.type.indexOf('image/') === 0) addImageBlob(f, f.name);";
+    "  });";
+    "  function toggle(force){";
+    "    var open = (typeof force === 'boolean') ? force : !bd.classList.contains('open');";
+    "    bd.classList.toggle('open', open);";
+    "    if (open) {";
+    "      var c = currentCtx();";
+    "      document.getElementById('pp-fb-app').textContent = c.appName || c.app;";
+    "      document.getElementById('pp-fb-route').textContent = (c.branch ? c.branch + ' · ' : '') + (c.route || '/');";
+    "      document.getElementById('pp-fb-msg').textContent = '';";
+    "      document.getElementById('pp-fb-notes').focus();";
+    "    }";
+    "  }";
+    "  window.__ppToggleFeedback = toggle;";
+    "  bd.onclick = function(e){ if (e.target === bd) toggle(false); };";
     "  document.getElementById('pp-fb-x').onclick = function(){ toggle(false); };";
     "  box.querySelectorAll('.vbtn').forEach(function(b){ b.onclick = function(){ verdict = b.getAttribute('data-v'); box.querySelectorAll('.vbtn').forEach(function(x){ x.classList.toggle('sel', x===b); }); }; });";
     "  async function submit(){";
     "    var notesEl = document.getElementById('pp-fb-notes');";
     "    var titleEl = document.getElementById('pp-fb-title');";
     "    var sevEl = document.getElementById('pp-fb-sev');";
+    "    var msEl = document.getElementById('pp-fb-ms');";
     "    var msgEl = document.getElementById('pp-fb-msg');";
-    "    msgEl.style.color = '#8b949e'; msgEl.textContent = 'Saving to CAS...';";
+    "    var sendEl = document.getElementById('pp-fb-send');";
+    "    var c = currentCtx();";
+    "    var sendMs = !!(msEl && msEl.checked && msUrl && !isSelfMothership);";
+    "    var routeFull = c.route || (location.pathname + location.search);";
+    "    var routePath = String(routeFull).split('?')[0] || '/';";
+    "    msgEl.style.color = 'var(--pp-muted,#8b949e)'; msgEl.textContent = sendMs ? 'Saving to CAS & sending to mothership...' : 'Saving to local CAS...';";
+    "    sendEl.disabled = true;";
     "    try {";
     "      var hdrs = {'Content-Type':'application/json'};";
     "      var cm = document.querySelector('meta[name=\"pp-csrf\"]');";
     "      if (cm && cm.content) hdrs['X-CSRF-Token'] = cm.content;";
+    "      var localPayload = {app: c.app, verdict: verdict, severity: sevEl.value, title: titleEl.value, notes: notesEl.value, route: routeFull, url: location.origin + routeFull, viewport: window.innerWidth + 'x' + window.innerHeight, batch: c.batch || 'minimal'};";
+    "      if (shots.length) localPayload.attachments_b64 = shots.map(function(s){ return {name: s.name, mime: s.mime, data_b64: s.data_b64}; });";
     "      var r = await fetch(apiBase + '/api/feedback', {";
     "        method: 'POST', credentials: 'include', headers: hdrs,";
-    "        body: JSON.stringify({app: detectApp(), verdict: verdict, severity: sevEl.value, title: titleEl.value, notes: notesEl.value, route: location.pathname + location.search, url: location.href, viewport: window.innerWidth + 'x' + window.innerHeight})";
+    "        body: JSON.stringify(localPayload)";
     "      });";
     "      var d = await r.json();";
-    "      if (d && d.ok) { msgEl.style.color = '#7ee787'; msgEl.textContent = 'Saved ' + d.item.id + '!'; notesEl.value = ''; titleEl.value = ''; }";
-    "      else { msgEl.style.color = '#ff7b72'; msgEl.textContent = 'Error: ' + ((d && d.error) || r.status); }";
-    "    } catch (e) { msgEl.style.color = '#ff7b72'; msgEl.textContent = 'Network error: ' + e; }";
+    "      if (!d || !d.ok) { msgEl.style.color = 'var(--pp-err,#ff7b72)'; msgEl.textContent = 'Error: ' + ((d && d.error) || r.status); return; }";
+    "      if (typeof window.__ppOnFeedbackSaved === 'function') { try { window.__ppOnFeedbackSaved(d.item); } catch (_) {} }";
+    "      var statusTxt = 'Saved ' + d.item.id + ' to CAS';";
+    "      var statusColor = 'var(--pp-ok,#7ee787)';";
+    "      if (sendMs) {";
+    "        try {";
+    "          var msPayload = {app: c.app, verdict: verdict, severity: sevEl.value, title: titleEl.value, notes: notesEl.value, route: routePath, viewport: window.innerWidth + 'x' + window.innerHeight, version: ppVer, source_host: location.host || curHost || 'remote'};";
+    "          if (shots.length) msPayload.screenshot = {name: shots[0].name, mime: shots[0].mime, data_b64: shots[0].data_b64};";
+    "          var mr = await fetch(msUrl + '/api/feedback/intake', {";
+    "            method: 'POST', credentials: 'omit', mode: 'cors', headers: {'Content-Type':'application/json'},";
+    "            body: JSON.stringify(msPayload)";
+    "          });";
+    "          var md = await mr.json().catch(function(){ return null; });";
+    "          if (mr.ok && md && md.ok) { statusTxt += ' · Sent to mothership (' + md.id + ')!'; }";
+    "          else { statusColor = 'var(--pp-warn,#f2cc60)'; statusTxt += ' (mothership: ' + ((md && md.error) || mr.status) + ')'; }";
+    "        } catch (me) { statusColor = 'var(--pp-warn,#f2cc60)'; statusTxt += ' (mothership unreachable)'; }";
+    "      } else { statusTxt += '!'; }";
+    "      msgEl.style.color = statusColor; msgEl.textContent = statusTxt;";
+    "      notesEl.value = ''; titleEl.value = ''; shots = []; renderShots();";
+    "    } catch (e) { msgEl.style.color = 'var(--pp-err,#ff7b72)'; msgEl.textContent = 'Network error: ' + e; }";
+    "    finally { sendEl.disabled = false; }";
     "  }";
     "  document.getElementById('pp-fb-send').onclick = submit;";
     "  document.getElementById('pp-fb-notes').addEventListener('keydown', function(e){ if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); submit(); } });";
-    "  document.addEventListener('keydown', function(e){ if (e.ctrlKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); toggle(); } });";
+    "  document.addEventListener('keydown', function(e){";
+    "    if (e.ctrlKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) { e.preventDefault(); toggle(); }";
+    "    else if (e.key === 'Escape' && bd.classList.contains('open')) { e.preventDefault(); toggle(false); }";
+    "  });";
     "})();"
   ]
 
@@ -3779,6 +4188,15 @@ def pp_os_filmstrip_showcase_js =
     "      doc.querySelectorAll('a[href=\"/\"]').forEach(function(a){ a.setAttribute('href', app.url); });";
     "      var urlEl = fr.parentElement && fr.parentElement.querySelector('.fs-pane-url');";
     "      if (urlEl && fr.contentWindow) urlEl.textContent = fr.contentWindow.location.pathname + fr.contentWindow.location.search;";
+    "      if (!doc.__ppFbKeyBound) {";
+    "        doc.__ppFbKeyBound = true;";
+    "        doc.addEventListener('keydown', function(e){";
+    "          if (e.ctrlKey && e.shiftKey && (e.key === 'F' || e.key === 'f')) {";
+    "            e.preventDefault();";
+    "            if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback();";
+    "          }";
+    "        });";
+    "      }";
     "    } catch (e) {}";
     "  }";
     "  function ensureFrameEl(slug){";
@@ -4005,6 +4423,7 @@ def pp_os_filmstrip_showcase_js =
     "    out.push({kind:'Window', label:'Third Width Focused Pane (1/3)', sub:'33% sidecar width', run:function(){ var p=curPane(); if(p) setPaneWidth(p.slug,'third'); }});";
     "    out.push({kind:'Window', label:'Collapse / Restore Focused Pane (Alt+C)', sub:'42px vertical bar', run:function(){ var p=curPane(); if(p) setPaneWidth(p.slug, p.width==='collapsed'?'restore':'collapsed'); }});";
     "    out.push({kind:'Shell', label:'Toggle Left OS Rail (Alt+R)', sub:'Show/hide navigation sidebar', run:function(){ railCollapsed = !railCollapsed; renderRail(); }});";
+    "    if (exts.feedback_widget !== false) out.push({kind:'Feedback', label:'Send Feedback (Ctrl+Shift+F)', sub:'Save to local CAS or submit to mothership', run:function(){ if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback(true); }});";
     "    if (hasReview) out.push({kind:'Shell', label:'Toggle Feedback Drawer (Alt+P)', sub:'Show/hide right review drawer', run:function(){ panelOpen = !panelOpen; renderPanel(); }});";
     "    if (!lq) return out;";
     "    return out.filter(function(c){ return (c.kind + ' ' + c.label + ' ' + c.sub).toLowerCase().indexOf(lq) >= 0; });";
@@ -4031,6 +4450,8 @@ def pp_os_filmstrip_showcase_js =
     "  var erdeBtn = document.getElementById('fs-toggle-erde'); if (erdeBtn) erdeBtn.onclick = toggleErde;";
     "  var railErde = document.getElementById('fs-rail-erde'); if (railErde) railErde.onclick = toggleErde;";
     "  var railFb = document.getElementById('fs-rail-fb'); if (railFb) railFb.onclick = function(){ panelOpen = !panelOpen; renderPanel(); };";
+    "  var openFbBtn = document.getElementById('fs-open-feedback'); if (openFbBtn) openFbBtn.onclick = function(){ if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback(); };";
+    "  var railFbPop = document.getElementById('fs-rail-feedback'); if (railFbPop) railFbPop.onclick = function(){ if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback(); };";
     "  var railPal = document.getElementById('fs-rail-pal'); if (railPal) railPal.onclick = openPalette;";
     "  var openPal = document.getElementById('fs-open-pal'); if (openPal) openPal.onclick = openPalette;";
     "  var addDeskBtn = document.getElementById('fs-add-desk'); if (addDeskBtn) addDeskBtn.onclick = addDesktop;";
@@ -4061,6 +4482,15 @@ def pp_os_filmstrip_showcase_js =
     "    try { var el = frameCache[app.slug]; var fr = el && el.querySelector('iframe'); if (fr && fr.contentWindow) return fr.contentWindow.location.pathname + fr.contentWindow.location.search; } catch (_) {}";
     "    return app.url;";
     "  }";
+    "  window.__ppFeedbackContext = function(){";
+    "    var app = curApp();";
+    "    var r = app ? activeRoute(app) : (location.pathname + location.search);";
+    "    return { app: app ? app.slug : 'pricklypear-os', appName: app ? app.name : 'Pricklypear OS', route: r, branch: state.branch || 'system/main', batch: (curDesk() && curDesk().batchId) || 'minimal' };";
+    "  };";
+    "  window.__ppOnFeedbackSaved = function(item){";
+    "    if (!item) return;";
+    "    items.unshift(item); renderRail(); renderTopTabs(); renderPanel();";
+    "  };";
     "  async function submitFeedback(overrideVerdict){";
     "    var app = curApp(); if (!app) return;";
     "    var v = overrideVerdict || verdict;";
@@ -4226,7 +4656,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   let branch_str = bo ++ "/" ++ bn in
   let desktops = pp_os_group_apps_to_desktops st.apps st.desktop_order in
   let review_on = pp_os_ext_enabled st "review_drawer" in
-  let fb_widget_on = pp_os_ext_enabled st "feedback_widget" in
+  let fb_widget_on = pp_os_feedback_popup_enabled st in
   let feedback = if review_on then pp_os_fb_load <> else [] in
   let readable_branches = pp_os_list_readable_branches ident in
   let payload = json_encode (jobj [
@@ -4261,11 +4691,15 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   let review_btn =
     if review_on then
       "<button type=\"button\" id=\"fs-toggle-panel\" class=\"pp-btn-ghost is-active\" title=\"Toggle Feedback Drawer (Alt+P)\">Feedback</button>"
+    else if fb_widget_on then
+      "<button type=\"button\" id=\"fs-open-feedback\" class=\"pp-btn-ghost\" title=\"Send Feedback (Ctrl+Shift+F)\">Feedback</button>"
     else ""
   in
   let rail_fb_btn =
     if review_on then
       "<button type=\"button\" id=\"fs-rail-fb\" class=\"fs-rail-item\"><span class=\"fs-rnum\">F</span><span class=\"fs-rlbl\">Feedback Drawer</span></button>"
+    else if fb_widget_on then
+      "<button type=\"button\" id=\"fs-rail-feedback\" class=\"fs-rail-item\"><span class=\"fs-rnum\">F</span><span class=\"fs-rlbl\">Send Feedback</span></button>"
     else ""
   in
   let review_panel =
@@ -4333,6 +4767,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ "<script id=\"fs-shell-data\" type=\"application/json\">" ++ safe_payload ++ "</script>"
   ++ "<script src=\"/static/theme.js\" defer></script>"
   ++ "<script src=\"/static/filmstrip.js\" defer></script>"
+  ++ (if fb_widget_on then pp_os_feedback_script_tag "shell" else "")
   ++ "</body></html>"
 
 -- ============================================================================
@@ -4603,6 +5038,7 @@ def pp_os_render_studio_home ident =
   ++ "<script id=\"pp-studio-cfg\" type=\"application/json\">" ++ safe_cfg ++ "</script>"
   ++ "<script src=\"/static/theme.js\" defer></script>"
   ++ "<script src=\"/static/studio.js\" defer></script>"
+  ++ pp_os_feedback_script_tag "floating"
   ++ "</body></html>"
 
 def pp_os_render_users_page ident meta_csrf notice_html =
@@ -5742,6 +6178,10 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_api_live ident
   | path == "/api/auth/check" && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_auth_check req ident meta_csrf
+  | path == "/api/feedback/intake" && meth == "OPTIONS" ->
+      pp_os_intake_cors (tcvm_pricklypear_resp_new 204 [] "")
+  | path == "/api/feedback/intake" && meth == "POST" ->
+      pp_os_handle_api_feedback_intake req
   | (path == "/api/feedback" || path == "/api/feedback/status" || path == "/api/bugs" || path == "/api/bugs/status" || path == "/api/bugs/comment" || path == "/api/bugs/blob") && meth == "OPTIONS" ->
       pp_os_with_cors req (tcvm_pricklypear_resp_new 204 [] "")
   | (path == "/api/feedback" || path == "/api/bugs") && (meth == "GET" || meth == "HEAD") ->
@@ -5910,6 +6350,7 @@ def pp_os_dispatch_req req raw_req =
         && not (pp_os_has_bearer_auth req)
         && path != "/login"
         && path != "/invites/redeem"
+        && path != "/api/feedback/intake"
       in
       if needs_csrf && not (pp_os_csrf_ok req meta_csrf) then
         let is_json = bytes_starts_with "/api/" path || path == "/rpc" in
@@ -5921,7 +6362,10 @@ def pp_os_dispatch_req req raw_req =
         else resp
 
 export def pp_os_handle_raw raw_req =
-  match tcvm_pricklypear_parse_http_request raw_req with
+  if bytes_starts_with "OPTIONS /api/feedback/intake " raw_req || bytes_starts_with "OPTIONS /api/feedback/intake?" raw_req then
+    pp_os_intake_cors (tcvm_pricklypear_resp_new 204 [] "")
+  else
+    match tcvm_pricklypear_parse_http_request raw_req with
   | <"err" | tag> -> tcvm_pricklypear_error_to_http tag false false
   | <"ok" | req> ->
       let resp0 = pp_os_relax_sameorigin_frame_hdrs (pp_os_dispatch_req req raw_req) in
@@ -6157,7 +6601,7 @@ export def pp_os_app_list_cli branch_arg =
              <"desktop_order", jstr st.desktop_order>;
              <"extensions", jobj [
                <"review_drawer", jbool (pp_os_ext_enabled st "review_drawer")>;
-               <"feedback_widget", jbool (pp_os_ext_enabled st "feedback_widget")>
+               <"feedback_widget", jbool (pp_os_feedback_popup_enabled st)>
              ]>;
              <"apps", jarr (list_map pp_os_app_to_json (pp_os_sort_apps st.apps))>
            ])
@@ -6182,6 +6626,27 @@ export def pp_os_set_domain dom_str =
   let clean = pp_os_bare_host (ascii_lower (bytes_trim dom_str)) in
   match pp_os_store_save pp_os_domain_config_root clean with
   | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"domain", jstr clean>; <"hash", jstr h>])
+  | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_os_set_mothership url_str =
+  let t = pp_os_strip_trailing_slashes (bytes_trim url_str) in
+  let lt = ascii_lower t in
+  if t == "" || lt == "off" || lt == "none" then
+    (match pp_os_store_save pp_os_mothership_url_root "off" with
+     | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"mothership_url", jstr "">; <"hash", jstr h>])
+     | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+  else if not (pp_os_valid_mothership_url t) then
+    json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_mothership_url">])
+  else
+    (match pp_os_store_save pp_os_mothership_url_root t with
+     | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"mothership_url", jstr t>; <"hash", jstr h>])
+     | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+
+export def pp_os_set_mothership_intake mode_str =
+  let lt = ascii_lower (bytes_trim mode_str) in
+  let norm = if lt == "on" || lt == "true" || lt == "1" then "on" else "off" in
+  match pp_os_store_save pp_os_mothership_intake_root norm with
+  | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"mothership_intake", jstr norm>; <"hash", jstr h>])
   | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
 
 export def pp_os_vault_set_pubkey pub_hex =
@@ -6317,6 +6782,12 @@ spec pp_os_pkg_prefix
     && not (list_mem "pads" slugs)
     && pp_os_ext_enabled st "review_drawer"
     && not (pp_os_ext_enabled st "feedback_widget")
+    && pp_os_feedback_popup_enabled st
+    && not (pp_os_feedback_popup_enabled { apps = []; exts = [<"feedback_widget", "off">]; desktop_order = "Workspace,System" })
+    && pp_os_valid_mothership_url "https://pricklypear.rocks"
+    && pp_os_valid_mothership_url "http://127.0.0.1:18080"
+    && not (pp_os_valid_mothership_url "javascript:alert(1)")
+    && not (pp_os_valid_mothership_url "http://evil.example.com")
     && first_desk == "System"
     && pp_os_branch_ref_valid "system" "showcase"
     && pp_os_slug_valid "my-app_1"

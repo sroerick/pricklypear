@@ -143,6 +143,18 @@ set_domain() {
   fix_store_perms
 }
 
+set_mothership() {
+  local url="${1:-}"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_set_mothership "$url"
+  fix_store_perms
+}
+
+set_mothership_intake() {
+  local mode="${1:-off}"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_set_mothership_intake "$mode"
+  fix_store_perms
+}
+
 list_catalog() {
   local p bn
   shopt -s nullglob
@@ -344,6 +356,8 @@ case "${1:-help}" in
   init-vault)          init_vault ;;
   seed-admin)          shift; seed_admin "$@" ;;
   set-domain)          shift; set_domain "$@" ;;
+  set-mothership)      shift; set_mothership "$@" ;;
+  mothership-intake)   shift; set_mothership_intake "$@" ;;
   catalog)             list_catalog ;;
   install|install-pkg) shift; install_pkg "$@" ;;
   remove|remove-pkg)   shift; remove_pkg "$@" ;;
@@ -352,6 +366,6 @@ case "${1:-help}" in
   erde-tick)           erde_tick ;;
   status)              systemctl status --no-pager pricklypear-os pricklypear-erde-worker.timer caddy ;;
   *)
-    echo "Usage: pp-os-ctl <boot|init-vault|seed-admin|set-domain <dom>|catalog|install <pkg>|remove <pkg>|branch <fork|ext>|app <list|install|uninstall|promote>|erde-tick|status>"
+    echo "Usage: pp-os-ctl <boot|init-vault|seed-admin|set-domain <dom>|set-mothership <url|off>|mothership-intake <on|off>|catalog|install <pkg>|remove <pkg>|branch <fork|ext>|app <list|install|uninstall|promote>|erde-tick|status>"
     ;;
 esac

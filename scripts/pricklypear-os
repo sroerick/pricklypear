@@ -24,6 +24,8 @@ Commands:
   seed-admin <store_dir> <user> <pass> [token]
                                         Seed admin account & system/main branch in CAS store
   set-domain <store_dir> <domain>       Configure base domain for subdomain cookie/auth scoping (empty to clear)
+  set-mothership <store_dir> <url|off>  Configure upstream feedback mothership URL (default: https://pricklypear.rocks)
+  mothership-intake <store_dir> <on|off> Enable or disable public POST /api/feedback/intake on this instance
   serve <store_dir> [port]              Run live tcvm serve VM (default port: 18080)
   install-pkg <store_dir> <pkg.tpack>   Add an opt-in .tpack to the CAS image (does not mount on any desktop yet)
   branch <store_dir> fork <branch> [parent]
@@ -111,7 +113,7 @@ cmd_build() {
     --dep "$ROOT/bundles/pp_bugs.tpack" \
     --dep "$ROOT/bundles/pp_drive.tpack" \
     --dep "$ROOT/bundles/pp_htmx.tpack" \
-    pkg/pp_os_runtime 0.7.0 \
+    pkg/pp_os_runtime 0.8.1 \
     "$ROOT/packages/pp_os_runtime/pp_os_runtime.tuna" \
     "$ROOT/bundles/pp_os_runtime.tpack" \
     > "$ROOT/bundles/pp_os_runtime.manifest"
@@ -295,13 +297,27 @@ cmd_erde_tick() {
   "$TCVM" call "$store" --authority worker pp_os_erde_worker_tick "$user"
 }
 
+cmd_set_mothership() {
+  local store="${1:?missing store_dir}"
+  local url="${2:-}"
+  "$TCVM" call "$store" --authority data pp_os_set_mothership "$url"
+}
+
+cmd_mothership_intake() {
+  local store="${1:?missing store_dir}"
+  local mode="${2:-off}"
+  "$TCVM" call "$store" --authority data pp_os_set_mothership_intake "$mode"
+}
+
 case "${1:-help}" in
-  build)       shift; cmd_build "$@" ;;
-  boot)        shift; cmd_boot "$@" ;;
-  init-vault)  shift; cmd_init_vault "$@" ;;
-  seed-admin)  shift; cmd_seed_admin "$@" ;;
-  set-domain)  shift; cmd_set_domain "$@" ;;
-  serve)       shift; cmd_serve "$@" ;;
+  build)             shift; cmd_build "$@" ;;
+  boot)              shift; cmd_boot "$@" ;;
+  init-vault)        shift; cmd_init_vault "$@" ;;
+  seed-admin)        shift; cmd_seed_admin "$@" ;;
+  set-domain)        shift; cmd_set_domain "$@" ;;
+  set-mothership)    shift; cmd_set_mothership "$@" ;;
+  mothership-intake) shift; cmd_mothership_intake "$@" ;;
+  serve)             shift; cmd_serve "$@" ;;
   install-pkg) shift; cmd_install_pkg "$@" ;;
   branch)      shift; cmd_branch "$@" ;;
   app)         shift; cmd_app "$@" ;;
