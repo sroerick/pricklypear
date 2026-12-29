@@ -64,6 +64,7 @@ ALLOWED_LLM_HOSTS = frozenset({
     "api.openai.com",
     "api.anthropic.com",
     "openrouter.ai",
+    "api.fireworks.ai",
     "generativelanguage.googleapis.com",
 })
 

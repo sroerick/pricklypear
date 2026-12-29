@@ -94,6 +94,14 @@ def resolve_llm_config(model: str, base_url_override: str = "", api_key_override
             "api_key": api_key_override or get_key("SYNTHETIC_API_KEY"),
             "model": model,
         }
+    if (ml.startswith("accounts/fireworks/") or ml.startswith("fireworks:")) and get_key("FIREWORKS_API_KEY"):
+        fw_model = model[len("fireworks:"):] if ml.startswith("fireworks:") else model
+        return {
+            "wire": "openai",
+            "base_url": (base_url_override or "https://api.fireworks.ai/inference/v1").rstrip("/"),
+            "api_key": api_key_override or get_key("FIREWORKS_API_KEY"),
+            "model": fw_model,
+        }
     if get_key("OPENROUTER_API_KEY") and "/" in model:
         return {
             "wire": "openai",

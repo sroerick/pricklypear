@@ -1465,6 +1465,7 @@ def ew_allowed_llm_hosts =
     "api.openai.com";
     "api.anthropic.com";
     "openrouter.ai";
+    "api.fireworks.ai";
     "generativelanguage.googleapis.com"
   ]
 
@@ -1928,6 +1929,8 @@ spec pp_os_horse_tools
   accept "validates base_url allowlist and key_env regex while rewriting USER:<slot> to USER_API_KEY" =
     ew_runtime_llm_cfg (<"llm_cfg" | "openai", "https://api.openai.com/v1", "gpt-4o", "USER:openai", 4096>)
       == <"ok" | <"llm_cfg" | "openai", "https://api.openai.com/v1", "gpt-4o", "USER_API_KEY", 4096>>
+    && ew_runtime_llm_cfg (<"llm_cfg" | "openai", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3p2", "USER:fireworks", 4096>)
+      == <"ok" | <"llm_cfg" | "openai", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3p2", "USER_API_KEY", 4096>>
     && ew_runtime_llm_cfg (<"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 4096>)
       == <"ok" | <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 4096>>
     && ew_runtime_llm_cfg (<"llm_cfg" | "openai", "https://evil.example.com/v1", "m", "SYNTHETIC_API_KEY", 4096>)

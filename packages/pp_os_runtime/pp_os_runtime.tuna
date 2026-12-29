@@ -4056,6 +4056,7 @@ def pp_os_horse_approved_host h =
   || h == "api.openai.com"
   || h == "api.anthropic.com"
   || h == "openrouter.ai"
+  || h == "api.fireworks.ai"
   || h == "generativelanguage.googleapis.com"
 
 def pp_os_horse_extract_https_host url =
@@ -4308,7 +4309,7 @@ def pp_os_render_profile_page ident notice_html =
       ++ "<div class=\"card\"><h2>Deploy or Rotate a Provider Key</h2>"
       ++ "<form method=\"post\" action=\"/profile/keys\">"
       ++ "<label>Slot name (a-z, 0-9, -, _)<input name=\"slot\" placeholder=\"e.g. openai, anthropic, synthetic\" value=\"synthetic\"></label>"
-      ++ "<label>Provider<select name=\"provider\"><option value=\"synthetic\">synthetic (OpenAI wire)</option><option value=\"openai\">openai</option><option value=\"anthropic\">anthropic</option><option value=\"openrouter\">openrouter</option><option value=\"custom\">custom</option></select></label>"
+      ++ "<label>Provider<select name=\"provider\"><option value=\"synthetic\">synthetic (OpenAI wire)</option><option value=\"fireworks\">fireworks (DeepSeek V3.2)</option><option value=\"openai\">openai</option><option value=\"anthropic\">anthropic</option><option value=\"openrouter\">openrouter</option><option value=\"custom\">custom</option></select></label>"
       ++ "<label>API Key (sealed immediately; never displayed again)<input name=\"api_key\" type=\"password\" autocomplete=\"off\" placeholder=\"sk-...\"></label>"
       ++ "<button type=\"submit\">Seal &amp; Save to Profile</button></form></div>"
       ++ "<h2>Deployed Sealed Keys</h2>" ++ table_html
@@ -4337,6 +4338,7 @@ def pp_os_activate_provider_key ident slot prov =
   let <wire, base_url, model> =
     match clean_prov with
     | "anthropic" -> <"anthropic", "https://api.anthropic.com", "claude-sonnet-4-20250514">
+    | "fireworks" -> <"openai", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3p2">
     | "openai" -> <"openai", "https://api.openai.com", "gpt-4o">
     | "openrouter" -> <"openai", "https://openrouter.ai/api", "anthropic/claude-sonnet-4">
     | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text">
@@ -4405,6 +4407,7 @@ def pp_os_handle_profile_use req ident =
       let <wire, base_url, model> =
         match prov with
         | "anthropic" -> <"anthropic", "https://api.anthropic.com", "claude-sonnet-4-20250514">
+        | "fireworks" -> <"openai", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3p2">
         | "openai" -> <"openai", "https://api.openai.com", "gpt-4o">
         | "openrouter" -> <"openai", "https://openrouter.ai/api", "anthropic/claude-sonnet-4">
         | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text">

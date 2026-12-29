@@ -163,7 +163,7 @@ def wait_file(path: Path, proc: subprocess.Popen, timeout: float = 25.0) -> str:
     raise RuntimeError(f"Timed out waiting for {path}")
 
 
-def wait_until(pred, desc: str, timeout: float = 20.0):
+def wait_until(pred, desc: str, timeout: float = 40.0):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:

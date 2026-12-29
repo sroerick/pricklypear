@@ -429,8 +429,8 @@ export def pp_cas_sync_get_object hex_hash =
   let h = bytes_trim hex_hash in
   if not (pp_cas_sync_is_hex64 h) then <"err" | "bad_hash">
   else
-    match prim("store.get", h) with
-    | <true, tr> -> <"ok" | pp_cas_sync_tpk3_encode tr>
+    match prim("store.get_raw", h) with
+    | <true, bs> -> <"ok" | bs>
     | _ -> <"err" | "not_found">
 
 export def pp_cas_sync_get_object_b64 hex_hash =
