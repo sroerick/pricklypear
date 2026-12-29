@@ -258,4 +258,4 @@ curl -fsS -o /dev/null -w "blobs=%{http_code} " http://127.0.0.1:18086/api/drive
 curl -fsS -o /dev/null -w "erde_worker=%{http_code}\n" http://127.0.0.1:18087/health
 ls -la /etc/pricklypear/vault.key /etc/pricklypear/vault.pub /etc/pricklypear/llm.env /etc/pricklypear/mail.env /etc/pricklypear/blobs.env
 systemctl is-active pricklypear-os pricklypear-blobs pricklypear-erde-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
-echo "==> Pricklypear OS v0.9.2 (Live route-scoped CSRF + crisp chat scroll pinning + 0% idle worker CPU) is live!"
+echo "==> Pricklypear OS v0.9.3 (TEA init/update/view live apps + multi-session Erde + persisted thinking/tools) is live!"

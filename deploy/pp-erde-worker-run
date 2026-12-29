@@ -68,6 +68,7 @@ ALLOWED_LLM_HOSTS = frozenset({
 })
 
 USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
+SESS_RE = re.compile(r"^[a-z0-9._-]{1,40}$")
 KEY_ENV_RE = re.compile(r"^(?:USER:[a-z0-9_-]{1,32}|[A-Z][A-Z0-9_]{0,63})$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -1371,45 +1372,52 @@ class ErdeStreamHub:
     """Coordinates live streaming turns & background draining for all users."""
 
     def __init__(self) -> None:
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._states: dict[str, LiveTurnState] = {}
         self._active_threads: dict[str, threading.Thread] = {}
         self._seen_pending_roots: dict[str, str] = {}
         self._stop = threading.Event()
 
-    def get_state(self, user: str) -> LiveTurnState:
+    def get_state(self, user: str, tid: str = "") -> LiveTurnState:
+        key = f"{user}:{tid or user}"
         with self._lock:
-            st = self._states.get(user)
+            st = self._states.get(key)
             if st is None:
-                st = LiveTurnState(user)
-                self._states[user] = st
+                st = LiveTurnState(key)
+                self._states[key] = st
             return st
 
-    def ensure_user_running(self, user: str) -> LiveTurnState:
-        st = self.get_state(user)
+    def ensure_user_running(self, user: str, req_tid: str = "") -> tuple[LiveTurnState, str]:
+        try:
+            arg = f"{user}:{req_tid}" if req_tid else user
+            raw = tcvm_call("data", "pp_os_erde_worker_status_json", arg)
+            doc = json.loads(raw)
+            eff_tid = req_tid or str(doc.get("active_session") or doc.get("id") or user)
+            pend_list = doc.get("pending") or []
+            pend = int(doc.get("pending_count", 0))
+        except Exception:
+            eff_tid = req_tid or user
+            pend_list = []
+            pend = 0
+        st = self.get_state(user, eff_tid)
         with self._lock:
             th = self._active_threads.get(user)
             if th is not None and th.is_alive():
-                return st
-            # Quick check if there is pending work in CAS
-            try:
-                raw = tcvm_call("data", "pp_os_erde_worker_status_json", user)
-                doc = json.loads(raw)
-                pend = int(doc.get("pending_count", 0))
-            except Exception:
-                pend = 0
+                return st, eff_tid
             if pend <= 0:
-                return st
-            st.reset_for_run()
+                return st, eff_tid
+            next_tid = str(pend_list[0]) if pend_list else eff_tid
+            run_st = self.get_state(user, next_tid)
+            run_st.reset_for_run()
             t = threading.Thread(
                 target=self._run_user_streaming_turn,
-                args=(user, st),
-                name=f"erde-stream-{user}",
+                args=(user, next_tid, run_st),
+                name=f"erde-stream-{user}-{next_tid}",
                 daemon=True,
             )
             self._active_threads[user] = t
             t.start()
-            return st
+            return (run_st if next_tid == eff_tid else st), eff_tid
 
     def sweep_pending_once(self) -> None:
         try:
@@ -1445,8 +1453,9 @@ class ErdeStreamHub:
         except Exception as exc:
             log_err("worker_sweep_error", error=str(exc))
 
-    def _run_user_streaming_turn(self, user: str, st: LiveTurnState) -> None:
+    def _run_user_streaming_turn(self, user: str, expected_tid: str, st: LiveTurnState) -> None:
         secret = ""
+        tid = expected_tid or user
         try:
             verify_worker_image_integrity(STORE)
             raw_claim = tcvm_call("data", "pp_os_erde_worker_claim_json", user)
@@ -1458,7 +1467,7 @@ class ErdeStreamHub:
                 st.finish_err(str(claim.get("error") or "Failed to claim pending turn."))
                 return
 
-            tid = str(claim.get("thread_id") or user)
+            tid = str(claim.get("thread_id") or tid)
             prompt = str(claim.get("prompt") or "")
             history = claim.get("history") or []
             cfg = claim.get("llm_cfg") or {}
@@ -1609,13 +1618,14 @@ class ErdeStreamHub:
                     final_text = st.snapshot()["reply"].strip() or "(max tool steps reached)"
 
             clean_final = _scrub_secret(final_text or "(empty reply)", secret)
-            self._commit_finish(user, tid, "ok", clean_final)
+            final_segs = st.snapshot().get("segments") or []
+            self._commit_finish(user, tid, "ok", clean_final, final_segs)
             st.finish_ok(clean_final)
         except Exception as exc:
             err_msg = _scrub_secret(str(exc), secret) or "Worker streaming error."
             log_err("stream_turn_error", user=user, error=err_msg)
             try:
-                self._commit_finish(user, user, "error", err_msg)
+                self._commit_finish(user, tid, "error", err_msg, st.snapshot().get("segments") or [])
             except Exception:
                 pass
             st.finish_err(err_msg)
@@ -1679,14 +1689,16 @@ class ErdeStreamHub:
         except Exception as exc:
             log_err("commit_trace_error", user=user, error=str(exc))
 
-    def _commit_finish(self, user: str, tid: str, kind: str, text: str) -> None:
-        payload = json.dumps({
+    def _commit_finish(self, user: str, tid: str, kind: str, text: str, segments: list[dict] | None = None) -> None:
+        doc = {
             "user": user,
             "thread_id": tid,
             "kind": kind,
             "text": text,
-        })
-        tcvm_call("data", "pp_os_erde_worker_finish_json", payload)
+        }
+        if segments:
+            doc["segments"] = json.dumps(segments)
+        tcvm_call("data", "pp_os_erde_worker_finish_json", json.dumps(doc))
 
 
 def _render_tool_chips_html(tools: list[dict[str, str]]) -> str:
@@ -1859,15 +1871,20 @@ def _make_stream_handler(hub: ErdeStreamHub):
             self.end_headers()
             self.close_connection = True
 
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            req_tid = (qs.get("s") or [""])[0].strip().lower()
+            if req_tid and not SESS_RE.fullmatch(req_tid):
+                req_tid = ""
+
             writer = _ChunkedMultipartWriter(self.wfile, STREAM_BOUNDARY)
             try:
-                st = hub.ensure_user_running(user)
+                st, eff_tid = hub.ensure_user_running(user, req_tid)
                 snap = st.snapshot()
 
                 # If nothing is actively running, check CAS state and close cleanly
                 if not snap["running"]:
                     try:
-                        raw_st = tcvm_call("data", "pp_os_erde_worker_status_json", user)
+                        raw_st = tcvm_call("data", "pp_os_erde_worker_status_json", f"{user}:{eff_tid}")
                         sdoc = json.loads(raw_st)
                     except Exception:
                         sdoc = {}

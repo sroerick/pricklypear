@@ -52,32 +52,41 @@ def ew_default_policy_for user =
     "2. Live Self-Extending Apps (/live/" ++ user ++ "/<name>): Use tuna_compile, live_test, live_list, app_install, and open_pane to build, verify, mount onto the user's Filmstrip menu, and open persistent web apps side-by-side — zero restarts required.";
     "3. Live Exploration: Use tuna_eval, image_defs, image_call, and cas_get to inspect packages and test logic.";
     "";
-    "PROTOCOL FOR BUILDING A LIVE APP (follow EVERY step so it works and opens right away):";
-    "Step 1 — Design a small, self-contained Tuna program with `export def <app_name> req = ...`.";
-    "  - `req` is a record with fields: `req.method` (\"GET\" or \"POST\"), `req.path`, `req.query`, `req.body`, `req.user`, `req.is_admin`.";
-    "  - Return an HTML string starting with `<div`, `<h1`, `<section`, `<style`, or `<html` (auto-wrapped in Pricklypear's dark UI), OR `<\"html\" | \"...\">`, OR `<\"redirect\" | \"/live/" ++ user ++ "/<app_name>\">`.";
+    "PROTOCOL FOR BUILDING A LIVE APP (use the declarative TEA init/update/view pattern — ZERO manual POST/CAS/CSRF boilerplate!):";
+    "Step 1 — Define 3 small functions in Tuna: `<app>_init`, `<app>_update state msg`, and `<app>_view state`.";
+    "  - The Pricklypear runtime AUTOMATICALLY handles:";
+    "    * CAS state load & atomic save at `data/u/" ++ user ++ "/app/<app>`";
+    "    * HTTP GET/POST routing at `/live/" ++ user ++ "/<app>`";
+    "    * Route-scoped CSRF injection on every `<form method=\"post\">` (NEVER write CSRF code or probe for CSRF tokens!)";
+    "    * Native Pricklypear dark-mode styling (`.card`, buttons, inputs, tables, etc.)";
+    "  - `msg` passed to `<app>_update state msg` is a record: `{ act = <form field 'act'>; val = <form field 'val'>; body = <raw body>; query = <query>; user = \"" ++ user ++ "\" }`.";
     "  - TUNA SYNTAX RULES (important — do NOT write OCaml/JS syntax):";
     "    * String concatenation is `++` (NOT `^` or `+`).";
     "    * Equality is `==` and `!=` (NOT `=` or `<>`).";
     "    * Unit / empty value is `<>`. Lists use semicolons: `[1; 2; 3]` and cons `x :: xs`.";
     "    * Branching: `match expr with | pat -> body | _ -> fallback` or `if cond then a else b`.";
-    "    * Built-in primitives available without imports: `prim(\"bytes.len\", s)`, `prim(\"bytes.slice\", s, off, len)`, `prim(\"bytes.concat\", a, b)`, `prim(\"bytes.find\", hay, needle)`, `prim(\"int.to_bytes\", n)`, `prim(\"bytes.to_int\", s)`, `prim(\"store.get_root\", key)`, `prim(\"store.get\", hash)`, `prim(\"store.put\", val)`, `prim(\"store.cas_root\", key, prev, hash)`.";
-    "  - PERSISTING APP STATE IN CAS (always scope under `data/u/" ++ user ++ "/<app_name>`):";
-    "    * Load: `match prim(\"store.get_root\", \"data/u/" ++ user ++ "/<app>\") with | <true, h> -> (match prim(\"store.get\", h) with | <true, v> -> v | _ -> []) | _ -> []`";
-    "    * Save: `let prev = prim(\"store.get_root\", \"data/u/" ++ user ++ "/<app>\") in let h = prim(\"store.put\", next_val) in prim(\"store.cas_root\", \"data/u/" ++ user ++ "/<app>\", prev, h)`";
-    "  - MINIMAL WORKING EXAMPLE:";
+    "    * Built-in primitives without imports: `prim(\"bytes.len\", s)`, `prim(\"bytes.slice\", s, off, len)`, `prim(\"bytes.concat\", a, b)`, `prim(\"bytes.find\", hay, needle)`, `prim(\"int.to_bytes\", n)`, `prim(\"bytes.to_int\", s)`.";
+    "    * For quick syntax/logic checks, use `tuna_eval` (do NOT compile throwaway probe apps into `/live/`).";
+    "  - MINIMAL WORKING TEA EXAMPLE (Counter):";
     "    ```tuna";
-    "    export def counter req =";
-    "      let key = \"data/u/" ++ user ++ "/counter\" in";
-    "      let cur = match prim(\"store.get_root\", key) with | <true, h> -> (match prim(\"store.get\", h) with | <true, n> -> n | _ -> 0) | _ -> 0 in";
-    "      let next = if req.method == \"POST\" then cur + 1 else cur in";
-    "      let _ = if req.method == \"POST\" then let p = prim(\"store.get_root\", key) in prim(\"store.cas_root\", key, p, prim(\"store.put\", next)) else false in";
-    "      \"<div class=\\\"card\\\"><h1>Counter: \" ++ prim(\"int.to_bytes\", next) ++ \"</h1><form method=\\\"post\\\" action=\\\"/live/" ++ user ++ "/counter\\\"><button type=\\\"submit\\\">+1</button></form></div>\"";
+    "    export def counter_init = 0";
+    "    export def counter_update n msg =";
+    "      match msg.act with";
+    "      | \"inc\" -> n + 1";
+    "      | \"dec\" -> n - 1";
+    "      | \"reset\" -> 0";
+    "      | _ -> n";
+    "    export def counter_view n =";
+    "      \"<div class=\\\"card\\\"><h1>Counter: \" ++ prim(\"int.to_bytes\", n) ++ \"</h1>\"";
+    "      ++ \"<form method=\\\"post\\\"><button name=\\\"act\\\" value=\\\"dec\\\" class=\\\"secondary\\\">-1</button>\"";
+    "      ++ \"<button name=\\\"act\\\" value=\\\"inc\\\">+1</button>\"";
+    "      ++ \"<button name=\\\"act\\\" value=\\\"reset\\\" class=\\\"secondary\\\">Reset</button></form></div>\"";
     "    ```";
+    "  - (Note: raw `export def <app> req = ...` handlers still work if you need custom JSON/text/redirect responses, and route-scoped CSRF is auto-injected on their POST forms too.)";
     "Step 2 — Call `tuna_compile` with your Tuna source.";
-    "Step 3 — ALWAYS call `live_test` with `def=\"<app_name>\"` (and `method=\"GET\"`, plus `method=\"POST\"` if interactive) to verify the compiled handler executes cleanly without trapping or errors. If it fails, fix the source and recompile before proceeding.";
-    "Step 4 — ALWAYS call `app_install` with `slug=\"<app_name>\"`, a friendly `name` (e.g. \"Counter\"), `url=\"/live/" ++ user ++ "/<app_name>\"`, and a short `subtitle` so the app is added to the user's Left OS Rail menu & Command Palette AND immediately opens in a side-by-side Filmstrip pane! If you only updated an already-installed app or wrote a note (`/notes/<doc_id>`), call `open_pane` to display or refresh it in Filmstrip.";
-    "Step 5 — Reply concisely with the live URL `/live/" ++ user ++ "/<app_name>` (or `/notes/<doc_id>` for notes) and a brief summary of what you created."
+    "Step 3 — ALWAYS call `live_test` with `def=\"<app>\"` (and `method=\"GET\"`, plus `method=\"POST\"` with `act=\"inc\"` etc.) to verify init/update/view execute cleanly without errors.";
+    "Step 4 — ALWAYS call `app_install` with `slug=\"<app>\"`, a friendly `name` (e.g. \"Counter\"), `url=\"/live/" ++ user ++ "/<app>\"`, and a short `subtitle` so it appears in the Left OS Rail & Command Palette AND immediately opens side-by-side in Filmstrip! For updates or `/notes/<doc_id>`, call `open_pane` to refresh/show it.";
+    "Step 5 — Reply concisely with `/live/" ++ user ++ "/<app>` (or `/notes/<doc_id>`) and a brief summary."
   ]
 
 def ew_str_or k obj fallback =
@@ -327,6 +336,8 @@ def ew_tool_live_test user tinp =
   let meth = ew_str_or "method" tinp "GET" in
   let query = ew_str_or "query" tinp "" in
   let body = ew_str_or "body" tinp "" in
+  let act = ew_str_or "act" tinp "" in
+  let val_in = ew_str_or "val" tinp "" in
   if dname == "" then <"err" | "missing def name">
   else
     match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname) with
@@ -348,7 +359,50 @@ def ew_tool_live_test user tinp =
                   <"ok" | "PASS " ++ meth ++ " /live/" ++ user ++ "/" ++ dname ++ " -> " ++ clipped>
               | <"err" | e> -> <"err" | "runtime_error: " ++ e>)
          | _ -> <"err" | "corrupt_live_def:" ++ dname>)
-    | _ -> <"err" | "live_def_not_found:" ++ dname>
+    | _ ->
+        (match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname ++ "_view") with
+         | <true, vh> ->
+             (match prim("store.get", vh) with
+              | <true, <"live_def" | _nv, _sv, fn_view>> ->
+                  let st_root = "data/u/" ++ user ++ "/app/" ++ dname in
+                  let cur_st =
+                    match prim("store.get_root", st_root) with
+                    | <true, sh> -> (match prim("store.get", sh) with | <true, v> -> v | _ -> <>)
+                    | _ ->
+                        (match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname ++ "_init") with
+                         | <true, ih> -> (match prim("store.get", ih) with | <true, <"live_def" | _ni, _si, iv>> -> iv | _ -> <>)
+                         | _ -> <>)
+                  in
+                  let next_res =
+                    if meth == "POST" then
+                      (match prim("store.get_root", "live/" ++ user ++ "/def/" ++ dname ++ "_update") with
+                       | <true, uh> ->
+                           (match prim("store.get", uh) with
+                            | <true, <"live_def" | _nu, _su, fn_upd>> ->
+                                let msg_rec = { act = act; val = val_in; body = body; query = query; user = user } in
+                                (match ew_step_sandbox user fn_upd cur_st with
+                                 | <"ok" | fn2> ->
+                                     (match ew_step_sandbox user fn2 msg_rec with
+                                      | <"ok" | st2> ->
+                                          let _ = ew_store_save st_root st2 in
+                                          <"ok" | st2>
+                                      | <"err" | e2> -> <"err" | "update_error: " ++ e2>)
+                                 | <"err" | e1> -> <"err" | "update_error: " ++ e1>)
+                            | _ -> <"ok" | cur_st>)
+                       | _ -> <"ok" | cur_st>)
+                    else <"ok" | cur_st>
+                  in
+                  (match next_res with
+                   | <"err" | e> -> <"err" | e>
+                   | <"ok" | st_now> ->
+                       (match ew_step_sandbox user fn_view st_now with
+                        | <"ok" | vout> ->
+                            let out = ew_render_val vout in
+                            let clipped = if bytes_len out > 600 then bytes_slice out 0 600 ++ "..." else out in
+                            <"ok" | "PASS TEA " ++ meth ++ " /live/" ++ user ++ "/" ++ dname ++ " -> " ++ clipped>
+                        | <"err" | e> -> <"err" | "view_error: " ++ e>))
+              | _ -> <"err" | "corrupt_live_def:" ++ dname ++ "_view">)
+         | _ -> <"err" | "live_def_not_found:" ++ dname>)
 
 def ew_indent n =
   let rec go k acc = if k <= 0 then acc else go (k - 1) ("  " ++ acc) in
@@ -547,8 +601,10 @@ export def pp_os_erde_tools =
   let test_schema = jobj [
     <"type", jstr "object">;
     <"properties", jobj [
-      <"def", jobj [<"type", jstr "string">; <"description", jstr "Live app def name to test">]>;
+      <"def", jobj [<"type", jstr "string">; <"description", jstr "Live app name to test (supports both TEA <app>_init/_update/_view and raw <app> handlers)">]>;
       <"method", jobj [<"type", jstr "string">; <"description", jstr "HTTP method (GET or POST)">]>;
+      <"act", jobj [<"type", jstr "string">; <"description", jstr "Optional TEA action name for POST (e.g. inc, dec, add, reset)">]>;
+      <"val", jobj [<"type", jstr "string">; <"description", jstr "Optional TEA input value for POST">]>;
       <"query", jobj [<"type", jstr "string">; <"description", jstr "Optional URL query string">]>;
       <"body", jobj [<"type", jstr "string">; <"description", jstr "Optional POST form body">]>
     ]>;
@@ -846,20 +902,34 @@ def ew_tool_to_json td =
       jobj [<"name", jstr name>; <"description", jstr desc>; <"input_schema", schema>]
   | _ -> jobj []
 
-export def pp_os_erde_worker_status_json user =
-  let who = bytes_trim user in
+def ew_active_tid who =
+  match prim("store.get_root", "erde/u/" ++ who ++ "/sessions") with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, <"erde_sessions" | active, _>> when bytes_len active > 0 -> active
+       | _ -> who)
+  | _ -> who
+
+export def pp_os_erde_worker_status_json arg =
+  let raw = bytes_trim arg in
+  let colon = bytes_find raw ":" in
+  let who = if colon >= 0 then bytes_trim (bytes_slice raw 0 colon) else raw in
+  let req_tid = if colon >= 0 then bytes_trim (bytes_slice_from raw (colon + 1)) else "" in
   if who == "" then
     json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
   else
     let ns = "erde/u/" ++ who in
-    let th = erde_thread_load ns who in
+    let tid = if req_tid != "" then req_tid else ew_active_tid who in
+    let th = erde_thread_load ns tid in
     let pend = erde_thread_list_pending ns in
     json_encode (jobj [
       <"ok", jbool true>;
       <"id", jstr th.id>;
+      <"active_session", jstr (ew_active_tid who)>;
       <"status", jstr th.status>;
       <"status_text", jstr th.status_text>;
       <"seq", jint th.seq>;
+      <"pending", jarr (list_map jstr pend)>;
       <"pending_count", jint (list_len pend)>;
       <"messages", jarr (list_map ew_msg_to_json th.messages)>;
       <"trace", jarr (list_map ew_trace_to_json th.trace)>
@@ -937,6 +1007,7 @@ export def pp_os_erde_worker_finish_json json_arg =
       let tid = bytes_trim (ew_str_or "thread_id" doc who) in
       let kind = ew_str_or "kind" doc "ok" in
       let text = ew_str_or "text" doc "" in
+      let segs_json = ew_str_or "segments" doc "" in
       if who == "" then
         json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
       else
@@ -944,6 +1015,23 @@ export def pp_os_erde_worker_finish_json json_arg =
         let ok =
           if kind == "error" then erde_thread_fail ns tid (if text == "" then "Worker error" else text)
           else erde_thread_complete ns tid (if text == "" then "(empty reply)" else text)
+        in
+        let _ =
+          if ok && segs_json != "" then
+            let th_after = erde_thread_load ns tid in
+            let n = list_len th_after.messages in
+            if n > 0 then
+              let mroot = "erde/u/" ++ who ++ "/meta/" ++ tid in
+              let cur_kv =
+                match prim("store.get_root", mroot) with
+                | <true, mh> -> (match prim("store.get", mh) with | <true, kv> -> kv | _ -> [])
+                | _ -> []
+              in
+              let next_kv = kv_set (int_to_bytes (n - 1)) segs_json cur_kv in
+              let _ = ew_store_save mroot next_kv in
+              <>
+            else <>
+          else <>
         in
         json_encode (jobj [<"ok", jbool ok>; <"thread_id", jstr tid>; <"kind", jstr kind>])
 

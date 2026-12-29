@@ -136,7 +136,7 @@ import "pkg/pp_htmx" [
   pp_hx_optimistic_css
 ]
 
-def pp_os_version = "0.9.2"
+def pp_os_version = "0.9.3"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -1914,11 +1914,37 @@ def pp_os_apply_live_sandbox resp =
   in
   tcvm_pricklypear_resp_new resp.status hdrs2 resp.body
 
+def pp_os_live_wrap_html body =
+  let low = ascii_lower (bytes_trim body) in
+  if bytes_starts_with "<!doctype" low || bytes_starts_with "<html" low then body
+  else
+    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    ++ "<style>"
+    ++ ":root{color-scheme:dark;--bg:#0d1117;--surf:#161b22;--bd:#30363d;--txt:#e6edf3;--mut:#8b949e;--acc:#388bfd;--ok:#238636;--err:#f85149}"
+    ++ "*{box-sizing:border-box}"
+    ++ "body{margin:0;padding:1.1rem;background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;font-size:14px;line-height:1.5}"
+    ++ ".card{background:var(--surf);border:1px solid var(--bd);border-radius:10px;padding:1rem 1.15rem;max-width:640px;margin:0 auto .85rem}"
+    ++ "h1,h2,h3{margin:.1rem 0 .65rem;line-height:1.25}h1{font-size:1.35rem}h2{font-size:1.1rem}"
+    ++ "p{margin:.35rem 0}a{color:var(--acc)}.muted{color:var(--mut)}"
+    ++ "form{display:flex;flex-wrap:wrap;gap:.45rem;align-items:center;margin:.5rem 0}"
+    ++ "input,textarea,select{background:var(--bg);color:var(--txt);border:1px solid var(--bd);border-radius:7px;padding:.42rem .6rem;font:inherit}"
+    ++ "input:focus,textarea:focus,select:focus{outline:none;border-color:var(--acc)}"
+    ++ "button{background:var(--acc);color:#fff;border:1px solid transparent;border-radius:7px;padding:.42rem .8rem;font:inherit;font-weight:600;cursor:pointer}"
+    ++ "button:hover{filter:brightness(1.1)}"
+    ++ "button.secondary{background:var(--bg);color:var(--txt);border-color:var(--bd)}"
+    ++ "button.danger{background:var(--err)}"
+    ++ "ul,ol{padding-left:1.25rem;margin:.45rem 0}li{margin:.25rem 0}"
+    ++ "code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--bg);border:1px solid var(--bd);border-radius:6px}"
+    ++ "code{padding:.1rem .32rem;font-size:.86em}pre{padding:.6rem .75rem;overflow:auto}"
+    ++ "table{border-collapse:collapse;width:100%;margin:.5rem 0}th,td{border:1px solid var(--bd);padding:.4rem .55rem;text-align:left}"
+    ++ "</style></head><body>" ++ body ++ "</body></html>"
+
 def pp_os_result_to_http ident active_path is_sandboxed val =
   let base_resp =
     match val with
     | <"html" | body> when pp_os_probe_bytes body ->
-        if is_sandboxed then tcvm_pricklypear_resp_html 200 body
+        if is_sandboxed then tcvm_pricklypear_resp_html 200 (pp_os_live_wrap_html body)
         else tcvm_pricklypear_resp_html 200 (pp_os_decorate_html ident active_path body)
     | <"json" | body> when pp_os_probe_bytes body -> tcvm_pricklypear_resp_json 200 body
     | <"text" | body> when pp_os_probe_bytes body -> tcvm_pricklypear_resp_text 200 body
@@ -1944,7 +1970,7 @@ def pp_os_result_to_http ident active_path is_sandboxed val =
            || bytes_starts_with "<main" low
            || bytes_starts_with "<style" low
            || bytes_starts_with "<form" low then
-          if is_sandboxed then tcvm_pricklypear_resp_html 200 s
+          if is_sandboxed then tcvm_pricklypear_resp_html 200 (pp_os_live_wrap_html s)
           else tcvm_pricklypear_resp_html 200 (pp_os_page_at active_path "Live App" ident s)
         else tcvm_pricklypear_resp_text 200 s
   in
@@ -1953,6 +1979,53 @@ def pp_os_result_to_http ident active_path is_sandboxed val =
 def pp_os_make_req_record req ident =
   { method = req.method; path = req.path; query = req.query;
     body = req.body; user = ident.name; is_admin = ident.is_admin }
+
+def pp_os_handle_live_tea req owner def_name fn_view =
+  let owner_ident = { id = owner; name = owner; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
+  let state_root = "data/u/" ++ owner ++ "/app/" ++ def_name in
+  let cur_state =
+    match pp_os_store_load state_root with
+    | <"some" | _h, st> -> st
+    | _ ->
+        (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_init")) with
+         | <"some" | _h2, <"live_def" | _n, _s, init_v>> -> init_v
+         | _ -> <>)
+  in
+  let eff_res =
+    if req.method == "POST" then
+      (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_update")) with
+       | <"some" | _hu, <"live_def" | _nu, _su, fn_upd>> ->
+           let kvs = pp_os_parse_form req.body in
+           let msg_rec = {
+             act = pp_os_form_get kvs "act";
+             val = pp_os_form_get kvs "val";
+             body = req.body;
+             query = req.query;
+             user = owner
+           } in
+           (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_upd cur_state with
+            | <"ok" | fn_step2, _> ->
+                (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_step2 msg_rec with
+                 | <"ok" | next_st, _> ->
+                     let _ = pp_os_store_save state_root next_st in
+                     <"ok" | next_st>
+                 | <"err" | r2, _> -> <"err" | r2>)
+            | <"err" | r1, _> -> <"err" | r1>)
+       | _ -> <"ok" | cur_state>)
+    else <"ok" | cur_state>
+  in
+  match eff_res with
+  | <"err" | reason> ->
+      pp_os_apply_live_sandbox
+        (tcvm_pricklypear_resp_html 500
+          (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live app update error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>")))
+  | <"ok" | st_now> ->
+      (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_view st_now with
+       | <"ok" | val, _> -> pp_os_result_to_http owner_ident req.path true val
+       | <"err" | reason, _> ->
+           pp_os_apply_live_sandbox
+             (tcvm_pricklypear_resp_html 500
+               (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live app view error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
 
 def pp_os_handle_live_route req ident =
   if ident.id == "" then
@@ -1968,7 +2041,6 @@ def pp_os_handle_live_route req ident =
           tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" false false
         else
           (match pp_os_store_load (pp_os_live_def_root owner def_name) with
-           | <"none" |> -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
            | <"some" | _h, <"live_def" | _name, _src, fn_val>> ->
                let owner_ident = { id = owner; name = owner; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
                let arg_rec = pp_os_make_req_record req owner_ident in
@@ -1977,8 +2049,12 @@ def pp_os_handle_live_route req ident =
                 | <"err" | reason, _trace> ->
                     pp_os_apply_live_sandbox
                       (tcvm_pricklypear_resp_html 500
-                        ("<!doctype html><meta charset=\"utf-8\"><h1>Live handler error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre>")))
-           | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false)
+                        (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live handler error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
+           | _ ->
+               (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_view")) with
+                | <"some" | _hv, <"live_def" | _nv, _sv, fn_view>> ->
+                    pp_os_handle_live_tea req owner def_name fn_view
+                | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false))
     | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
 
 def pp_os_handle_dynamic_app req ident =
@@ -2028,9 +2104,143 @@ def pp_os_erde_effective_llm_cfg ns =
   | <true, _> -> erde_thread_get_llm_cfg ns
   | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_erde_default_max_tokens>
 
+def pp_os_erde_sess_id_valid tid =
+  let n = bytes_len tid in
+  if n < 1 || n > 40 then false
+  else
+    let rec ok i =
+      if i >= n then true
+      else
+        let c = bytes_at tid i in
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46 then ok (i + 1)
+        else false
+    in
+    ok 0
+
+def pp_os_erde_sessions_root user = "erde/u/" ++ user ++ "/sessions"
+def pp_os_erde_meta_root user tid = "erde/u/" ++ user ++ "/meta/" ++ tid
+
+def pp_os_erde_sessions_load user =
+  match pp_os_store_load (pp_os_erde_sessions_root user) with
+  | <"some" | _h, <"erde_sessions" | active, items>> ->
+      if items == [] then <user, [<"sess" | user, "Main chat">]>
+      else <active, items>
+  | _ -> <user, [<"sess" | user, "Main chat">]>
+
+def pp_os_erde_sessions_save user active items =
+  pp_os_store_save (pp_os_erde_sessions_root user) (<"erde_sessions" | active, items>)
+
+def pp_os_erde_active_tid user =
+  let <active, _items> = pp_os_erde_sessions_load user in
+  if pp_os_erde_sess_id_valid active then active else user
+
+def pp_os_erde_sess_has tid items =
+  list_fold (fn acc it ->
+    acc || (match it with | <"sess" | sid, _> -> sid == tid | _ -> false)
+  ) false items
+
+def pp_os_erde_clip_title s =
+  let clean = bytes_trim (bytes_replace "\r" " " (bytes_replace "\n" " " s)) in
+  if bytes_len clean == 0 then "Chat"
+  else if bytes_len clean > 42 then bytes_slice clean 0 42 ++ "…"
+  else clean
+
+def pp_os_erde_autotitle user tid prompt =
+  let <active, items> = pp_os_erde_sessions_load user in
+  let upd = list_map (fn it ->
+    match it with
+    | <"sess" | sid, title> when sid == tid && (title == "New chat" || title == "Main chat") ->
+        <"sess" | sid, pp_os_erde_clip_title prompt>
+    | _ -> it
+  ) items in
+  let _ = pp_os_erde_sessions_save user active upd in
+  <>
+
+def pp_os_erde_new_sess user =
+  let <_active, items> = pp_os_erde_sessions_load user in
+  let salt = user ++ ":" ++ int_to_bytes (prim("host.now_ns", <>)) ++ ":" ++ int_to_bytes (list_len items) in
+  let tid = "s-" ++ bytes_slice (bytes_sha256 salt) 0 8 in
+  let kept = if list_len items >= 29 then list_take 29 items else items in
+  let next_items = <"sess" | tid, "New chat"> :: kept in
+  let _ = pp_os_erde_sessions_save user tid next_items in
+  tid
+
+def pp_os_erde_select_sess user tid =
+  let clean = ascii_lower (bytes_trim tid) in
+  let <active, items> = pp_os_erde_sessions_load user in
+  if pp_os_erde_sess_id_valid clean && pp_os_erde_sess_has clean items then
+    let _ = pp_os_erde_sessions_save user clean items in
+    clean
+  else active
+
+def pp_os_erde_delete_sess user tid =
+  let clean = ascii_lower (bytes_trim tid) in
+  let ns = "erde/u/" ++ user in
+  let <active, items> = pp_os_erde_sessions_load user in
+  let target = if pp_os_erde_sess_id_valid clean && pp_os_erde_sess_has clean items then clean else active in
+  let _ = erde_thread_clear ns target in
+  let _ = pp_os_store_save (pp_os_erde_meta_root user target) [] in
+  let rem = list_filter (fn it -> match it with | <"sess" | sid, _> -> sid != target | _ -> false) items in
+  let <next_act, next_items> =
+    match rem with
+    | [] -> <user, [<"sess" | user, "Main chat">]>
+    | <"sess" | first_id, _> :: _ ->
+        let eff_a = if active == target then first_id else active in
+        <eff_a, rem>
+    | _ -> <user, [<"sess" | user, "Main chat">]>
+  in
+  let _ = pp_os_erde_sessions_save user next_act next_items in
+  next_act
+
+def pp_os_erde_meta_load user tid =
+  match pp_os_store_load (pp_os_erde_meta_root user tid) with
+  | <"some" | _h, kvs> -> kvs
+  | _ -> []
+
+def pp_os_erde_render_saved_segs segs_json fallback_txt =
+  match json_parse segs_json with
+  | <"ok" | arr> ->
+      (match json_as_arr arr with
+       | <"some" | segs> ->
+           let render_one = fn seg ->
+             let kind = pp_os_str_or "kind" seg "" in
+             if kind == "thinking" then
+               let t = bytes_trim (pp_os_str_or "text" seg "") in
+               if t == "" then ""
+               else "<details class=\"erde-thinking\"><summary>Thought process</summary><div class=\"erde-think-txt\">" ++ pp_os_html_esc t ++ "</div></details>"
+             else if kind == "tools" then
+               let items = match json_get "items" seg with | <"some" | v> -> (match json_as_arr v with | <"some" | xs> -> xs | _ -> []) | _ -> [] in
+               if items == [] then ""
+               else
+                 let mk_chip = fn it ->
+                   let nm = pp_os_str_or "name" it "" in
+                   let sm = pp_os_str_or "summary" it "" in
+                   let st = pp_os_str_or "status" it "ok" in
+                   let cls = if st == "err" then "is-err" else "is-done" in
+                   let ic = if st == "err" then "✗" else "✓" in
+                   "<div class=\"erde-tool-chip " ++ cls ++ "\"><span class=\"erde-tool-ic\">" ++ ic ++ "</span> <strong>" ++ pp_os_html_esc nm ++ "</strong><span class=\"erde-tool-sum\">" ++ pp_os_html_esc sm ++ "</span></div>"
+                 in
+                 let nms = list_map (fn it -> pp_os_str_or "name" it "") items in
+                 let cnt = list_len items in
+                 let noun = if cnt == 1 then "tool call" else "tool calls" in
+                 let sum_nms = bytes_join ", " (list_take 4 nms) ++ (if cnt > 4 then " +" ++ int_to_bytes (cnt - 4) else "") in
+                 "<div class=\"erde-live-tools\"><details class=\"erde-tools-box\"><summary>🔧 " ++ int_to_bytes cnt ++ " " ++ noun ++ " · <span class=\"erde-tools-names\">" ++ pp_os_html_esc sum_nms ++ "</span></summary><div class=\"erde-tools-list\">" ++ bytes_join "" (list_map mk_chip items) ++ "</div></details></div>"
+             else if kind == "text" then
+               let t = bytes_trim (pp_os_str_or "text" seg "") in
+               if t == "" then ""
+               else "<div class=\"erde-txt\">" ++ pp_os_html_esc t ++ "</div>"
+             else ""
+           in
+           let out = bytes_join "" (list_map render_one segs) in
+           if out == "" then "<div class=\"erde-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>"
+           else "<div class=\"erde-live-body\">" ++ out ++ "</div>"
+       | _ -> "<div class=\"erde-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>")
+  | _ -> "<div class=\"erde-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>"
+
 def pp_os_erde_thread_json ident =
   let ns = pp_os_erde_ns ident in
-  let th = erde_thread_load ns ident.name in
+  let <active_tid, sess_items> = pp_os_erde_sessions_load ident.name in
+  let th = erde_thread_load ns active_tid in
   let pend = erde_thread_list_pending ns in
   let cfg = pp_os_erde_effective_llm_cfg ns in
   let pol = erde_thread_get_policy ns pp_os_erde_default_policy in
@@ -2044,10 +2254,17 @@ def pp_os_erde_thread_json ident =
     | <"trace" | kind, label, detail> -> jobj [<"kind", jstr kind>; <"label", jstr label>; <"detail", jstr detail>]
     | _ -> jobj []
   in
+  let mk_sess = fn it ->
+    match it with
+    | <"sess" | sid, title> -> jobj [<"id", jstr sid>; <"title", jstr title>; <"active", jbool (sid == active_tid)>]
+    | _ -> jobj []
+  in
   jobj [
     <"ok", jbool true>;
     <"namespace", jstr ns>;
     <"id", jstr th.id>;
+    <"active_session", jstr active_tid>;
+    <"sessions", jarr (list_map mk_sess sess_items)>;
     <"status", jstr th.status>;
     <"status_text", jstr th.status_text>;
     <"seq", jint th.seq>;
@@ -2084,7 +2301,9 @@ def pp_os_ensure_welcome_note user =
 
 def pp_os_render_erde_pane ident notice_html =
   let ns = pp_os_erde_ns ident in
-  let th = erde_thread_load ns ident.name in
+  let <active_tid, sess_items> = pp_os_erde_sessions_load ident.name in
+  let th = erde_thread_load ns active_tid in
+  let meta_kv = pp_os_erde_meta_load ident.name active_tid in
   let pend = erde_thread_list_pending ns in
   let cfg = pp_os_erde_effective_llm_cfg ns in
   let pol = erde_thread_get_policy ns "" in
@@ -2111,7 +2330,12 @@ def pp_os_render_erde_pane ident notice_html =
               if is_u then
                 "<div id=\"" ++ mid ++ "\" class=\"erde-msg is-user\"><div class=\"erde-txt\">" ++ pp_os_html_esc text ++ "</div></div>"
               else
-                "<div id=\"" ++ mid ++ "\" class=\"erde-msg is-agent\"><div class=\"erde-role\"><span class=\"erde-av\"></span>Erde</div><div class=\"erde-txt\">" ++ pp_os_html_esc text ++ "</div></div>"
+                let inner_html =
+                  match kv_get (int_to_bytes i) meta_kv with
+                  | <"some" | segs_j> -> pp_os_erde_render_saved_segs segs_j text
+                  | _ -> "<div class=\"erde-txt\">" ++ pp_os_html_esc text ++ "</div>"
+                in
+                "<div id=\"" ++ mid ++ "\" class=\"erde-msg is-agent\"><div class=\"erde-role\"><span class=\"erde-av\"></span>Erde</div>" ++ inner_html ++ "</div>"
           | _ -> ""
         in
         render_msgs_idx (i + 1) rest (h :: acc)
@@ -2169,7 +2393,23 @@ def pp_os_render_erde_pane ident notice_html =
   in
   let stream_conn_html =
     if is_busy then
-      "<div id=\"erde-stream-conn\" hx-multipart:connect=\"/erde/stream\" hx-multipart:close=\"erde:done\" hx-optimistic=\"off\" hidden></div>"
+      "<div id=\"erde-stream-conn\" hx-multipart:connect=\"/erde/stream?s=" ++ pp_os_html_esc active_tid ++ "\" hx-multipart:close=\"erde:done\" hx-optimistic=\"off\" hidden></div>"
+    else ""
+  in
+  let sess_opts =
+    bytes_join "" (list_map (fn it ->
+      match it with
+      | <"sess" | sid, title> ->
+          let sel = if sid == active_tid then " selected" else "" in
+          "<option value=\"" ++ pp_os_html_esc sid ++ "\"" ++ sel ++ ">" ++ pp_os_html_esc title ++ "</option>"
+      | _ -> ""
+    ) sess_items)
+  in
+  let del_sess_html =
+    if list_len sess_items > 1 then
+      "<form method=\"post\" action=\"/erde/delete\" hx-post=\"/erde/delete\" hx-target=\"#erde-pane\" class=\"pp-inline-form\">"
+      ++ "<input type=\"hidden\" name=\"s\" value=\"" ++ pp_os_html_esc active_tid ++ "\">"
+      ++ "<button type=\"submit\" class=\"erde-ibtn\" title=\"Delete this chat session\">🗑</button></form>"
     else ""
   in
   "<style>"
@@ -2182,6 +2422,7 @@ def pp_os_render_erde_pane ident notice_html =
   ++ ".erde-head-l{display:flex;align-items:center;gap:.45rem;min-width:0}"
   ++ ".erde-head h1{margin:0;font-size:.94rem;font-weight:700;display:flex;align-items:center;gap:.4rem;white-space:nowrap}"
   ++ ".erde-mdl-chip{font-size:.71rem;color:var(--pp-muted);font-family:var(--pp-mono,ui-monospace,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px}"
+  ++ ".erde-sess-sel{width:auto;max-width:190px;margin:0;padding:.16rem .42rem;font-size:.74rem;background:var(--pp-bg);color:var(--pp-text);border:1px solid var(--pp-border);border-radius:6px;cursor:pointer}"
   ++ ".erde-head-acts{display:flex;align-items:center;gap:.3rem;flex:0 0 auto}"
   ++ ".erde-ibtn{background:transparent;color:var(--pp-muted);border:1px solid transparent;border-radius:6px;padding:.2rem .48rem;font-size:.75rem;cursor:pointer;font-family:inherit}"
   ++ ".erde-ibtn:hover,.erde-ibtn.is-open{background:var(--pp-bg);color:var(--pp-text);border-color:var(--pp-border)}"
@@ -2240,14 +2481,19 @@ def pp_os_render_erde_pane ident notice_html =
   ++ ".erde-send-btn{flex:0 0 auto;padding:.36rem .78rem;border-radius:8px;font-size:.8rem;font-weight:600;margin:0;white-space:nowrap}"
   ++ ".erde-comp-hint{display:flex;justify-content:space-between;align-items:center;margin-top:.3rem;font-size:.7rem;color:var(--pp-muted);padding:0 .15rem}"
   ++ "</style>"
-  ++ "<div id=\"erde-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\">"
+  ++ "<div id=\"erde-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\" data-sid=\"" ++ pp_os_html_esc active_tid ++ "\">"
   ++ "<div class=\"erde-head\">"
   ++ "<div class=\"erde-head-l\"><h1>Erde <span id=\"erde-status-badge\" class=\"badge\">" ++ pp_os_html_esc st_lbl ++ "</span></h1>"
-  ++ "<span class=\"erde-mdl-chip\" title=\"" ++ pp_os_html_esc model ++ " · " ++ int_to_bytes max_tok ++ " tok\">" ++ pp_os_html_esc model ++ "</span></div>"
+  ++ "<form method=\"post\" action=\"/erde/select\" hx-post=\"/erde/select\" hx-target=\"#erde-pane\" hx-trigger=\"change\" class=\"pp-inline-form\">"
+  ++ "<select name=\"s\" class=\"erde-sess-sel\" aria-label=\"Chat sessions\">" ++ sess_opts ++ "</select></form>"
+  ++ "<form method=\"post\" action=\"/erde/new\" hx-post=\"/erde/new\" hx-target=\"#erde-pane\" class=\"pp-inline-form\">"
+  ++ "<button type=\"submit\" class=\"erde-ibtn\" title=\"Start a new chat session\">+ New</button></form>"
+  ++ "</div>"
   ++ "<div class=\"erde-head-acts\">"
-  ++ "<button type=\"button\" id=\"erde-settings-btn\" class=\"erde-ibtn\" title=\"Model &amp; Tool Settings\">⚙ Settings</button>"
+  ++ "<button type=\"button\" id=\"erde-settings-btn\" class=\"erde-ibtn\" title=\"Model &amp; Tool Settings\">⚙</button>"
+  ++ del_sess_html
   ++ "<form method=\"post\" action=\"/erde/clear\" hx-post=\"/erde/clear\" hx-target=\"#erde-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#erde-msgs\" class=\"pp-inline-form\">"
-  ++ "<button type=\"submit\" class=\"erde-ibtn\" title=\"Clear chat history\">Clear</button></form>"
+  ++ "<button type=\"submit\" class=\"erde-ibtn\" title=\"Clear current chat\">Clear</button></form>"
   ++ "</div></div>"
   ++ "<div id=\"erde-settings-drawer\" hidden><div class=\"erde-set-in\">"
   ++ "<div class=\"muted\" style=\"font-size:.75rem\">namespace: <code>" ++ pp_os_html_esc ns ++ "</code> · max_tokens: " ++ int_to_bytes max_tok ++ " · pending: " ++ int_to_bytes (list_len pend) ++ " · seq: " ++ int_to_bytes th.seq ++ " · <a href=\"/profile\">Manage API Keys →</a></div>"
@@ -2282,7 +2528,8 @@ def pp_os_render_erde_pane ident notice_html =
   ++ "function bindScroll(){var sc=document.getElementById('erde-scroll');if(sc&&!sc.dataset.ppScBound){sc.dataset.ppScBound='1';window.__ppErdePinned=true;sc.addEventListener('scroll',function(){window.__ppErdePinned=(sc.scrollHeight-sc.scrollTop-sc.clientHeight)<80;},{passive:true});}}"
   ++ "function scrollBottom(force){var sc=document.getElementById('erde-scroll');if(sc&&(force||window.__ppErdePinned!==false))sc.scrollTop=sc.scrollHeight;var ths=document.querySelectorAll('#erde-live-body .erde-think-txt');var th=ths.length?ths[ths.length-1]:null;if(th&&th.scrollHeight>th.clientHeight&&(th.scrollHeight-th.scrollTop-th.clientHeight)<90)th.scrollTop=th.scrollHeight;}"
   ++ "function ensureStream(){var c=document.getElementById('erde-stream-conn');if(c&&window.htmx&&(!c._htmx||!c._htmx.multipart)){try{window.htmx.ajax('GET',c.getAttribute('hx-multipart:connect')||'/erde/stream',{source:c});}catch(_){}}}"
-  ++ "function enhanceMsgs(){document.querySelectorAll('#erde-msgs .erde-msg.is-agent').forEach(function(card){if(card.id==='erde-live'||card.dataset.ppEnh==='1')return;var ts=card.querySelectorAll('.erde-txt');if(!ts.length)return;card.dataset.ppEnh='1';var allRaw='';ts.forEach(function(t){var raw=t.textContent||'';allRaw+='\\n'+raw;t.innerHTML=fmtMd(raw);});var m=allRaw.match(/\\/(?:live\\/[a-z0-9._-]+\\/[a-z0-9_-]+|notes\\/[a-z0-9_-]+)/gi);if(!m||!m.length)return;var seen={},row=document.createElement('div');row.className='erde-open-row';m.forEach(function(u){if(seen[u])return;seen[u]=1;var slug=u.split('/').pop();var b=document.createElement('button');b.type='button';b.className='erde-open-btn';b.textContent='Open '+u+' in pane ↗';b.onclick=function(){window.__ppErdeAction({action:'open_pane',url:u,slug:slug,name:slug,install:u.indexOf('/live/')===0});};row.appendChild(b);});card.appendChild(row);});}"
+  ++ "function pinApp(u,slug,btn){var parts=u.split('/');var owner=parts[2]||'';var name=slug.replace(/[-_]+/g,' ').replace(/\\b\\w/g,function(c){return c.toUpperCase();});btn.disabled=true;btn.textContent='Pinning…';var hdrs={'Content-Type':'application/json'};var cm=document.querySelector('meta[name=\"pp-csrf\"]');if(cm&&cm.content)hdrs['X-CSRF-Token']=cm.content;fetch('/api/apps/install',{method:'POST',credentials:'include',headers:hdrs,body:JSON.stringify({branch:owner+'/personal',slug:slug,name:name,url:u,subtitle:'Live app',desktop:'Workspace',kind:'live'})}).then(function(r){return r.json().catch(function(){return null;}).then(function(d){return {ok:r.ok&&d&&d.ok,err:(d&&d.error)||r.status};});}).then(function(res){if(res.ok){btn.textContent='✓ In Menu';btn.classList.add('is-pinned');window.__ppErdeAction({action:'open_pane',url:u,slug:slug,name:name,subtitle:'Live app',desktop:'Workspace',install:true});}else{btn.disabled=false;btn.textContent='+ Pin to Menu (err)';}}).catch(function(){btn.disabled=false;btn.textContent='+ Pin to Menu';});}"
+  ++ "function enhanceMsgs(){document.querySelectorAll('#erde-msgs .erde-msg.is-agent').forEach(function(card){if(card.id==='erde-live'||card.dataset.ppEnh==='1')return;var ts=card.querySelectorAll('.erde-txt');if(!ts.length)return;card.dataset.ppEnh='1';var allRaw='';ts.forEach(function(t){var raw=t.textContent||'';allRaw+='\\n'+raw;t.innerHTML=fmtMd(raw);});var m=allRaw.match(/\\/(?:live\\/[a-z0-9._-]+\\/[a-z0-9_-]+|notes\\/[a-z0-9_-]+)/gi);if(!m||!m.length)return;var seen={},row=document.createElement('div');row.className='erde-open-row';m.forEach(function(u){if(seen[u])return;seen[u]=1;var slug=u.split('/').pop();var b=document.createElement('button');b.type='button';b.className='erde-open-btn';b.textContent='Open '+u+' in pane ↗';b.onclick=function(){window.__ppErdeAction({action:'open_pane',url:u,slug:slug,name:slug,install:u.indexOf('/live/')===0});};row.appendChild(b);if(u.indexOf('/live/')===0){var p=document.createElement('button');p.type='button';p.className='erde-open-btn';p.textContent='+ Pin to Menu';p.onclick=function(){pinApp(u,slug,p);};row.appendChild(p);}});card.appendChild(row);});}"
   ++ "function wireComposer(){var ta=document.getElementById('erde-prompt');if(ta&&!ta.dataset.ppBound){ta.dataset.ppBound='1';var grow=function(){ta.style.height='auto';ta.style.height=Math.min(160,Math.max(24,ta.scrollHeight))+'px';};ta.addEventListener('input',grow);ta.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(ta.value.trim())ta.form.requestSubmit();}});grow();}var sb=document.getElementById('erde-settings-btn'),dr=document.getElementById('erde-settings-drawer');if(sb&&dr&&!sb.dataset.ppBound){sb.dataset.ppBound='1';sb.onclick=function(){var show=dr.hasAttribute('hidden');if(show)dr.removeAttribute('hidden');else dr.setAttribute('hidden','');sb.classList.toggle('is-open',show);};}document.querySelectorAll('.erde-chip').forEach(function(c){if(c.dataset.ppBound)return;c.dataset.ppBound='1';c.onclick=function(){var ta2=document.getElementById('erde-prompt');if(ta2){ta2.value=c.getAttribute('data-prompt')||'';ta2.form.requestSubmit();}};});}"
   ++ "bindScroll();enhanceMsgs();wireComposer();scrollBottom(true);setTimeout(ensureStream,60);"
   ++ "if(!window.__ppErdeChatHooked){window.__ppErdeChatHooked=true;document.addEventListener('htmx:after:swap',function(ev){bindScroll();enhanceMsgs();wireComposer();if(ev.target&&ev.target.id==='erde-pane'){window.__ppErdePinned=true;scrollBottom(true);setTimeout(ensureStream,30);var ta=document.getElementById('erde-prompt');if(ta&&document.activeElement!==ta&&!document.querySelector('#erde-settings-drawer:not([hidden])')){try{ta.focus();}catch(_){}}}else{scrollBottom(false);}});document.addEventListener('htmx:multipart:after:part',function(){enhanceMsgs();scrollBottom(false);});}"
@@ -2300,12 +2547,14 @@ def pp_os_mp_part boundary target swap ctype trigger body =
   ++ "\r\n"
   ++ body
 
-def pp_os_handle_erde_stream ident =
+def pp_os_handle_erde_stream req ident =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false true
   else
     let bnd = "pp-erde-stream" in
     let ns = pp_os_erde_ns ident in
-    let th = erde_thread_load ns ident.name in
+    let qs = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "s"))) in
+    let tid = if pp_os_erde_sess_id_valid qs then qs else pp_os_erde_active_tid ident.name in
+    let th = erde_thread_load ns tid in
     let is_busy = th.status == "pending" || th.status == "running" in
     let mk_tr = fn t ->
       match t with
@@ -2389,7 +2638,9 @@ def pp_os_handle_erde_post req ident is_json =
       else tcvm_pricklypear_resp_html 400 (pp_os_render_erde_page ident "<p class=\"err\">Prompt cannot be empty.</p>")
     else
       let ns = pp_os_erde_ns ident in
-      let ok = erde_thread_post_user ns ident.name trimmed in
+      let tid = pp_os_erde_active_tid ident.name in
+      let _ = pp_os_erde_autotitle ident.name tid trimmed in
+      let ok = erde_thread_post_user ns tid trimmed in
       if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
       else if ok then
         (if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
@@ -2400,7 +2651,43 @@ def pp_os_handle_erde_post req ident is_json =
 def pp_os_handle_erde_clear req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
   else
-    let _ = erde_thread_clear (pp_os_erde_ns ident) ident.name in
+    let tid = pp_os_erde_active_tid ident.name in
+    let _ = erde_thread_clear (pp_os_erde_ns ident) tid in
+    let _ = pp_os_store_save (pp_os_erde_meta_root ident.name tid) [] in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/erde"
+
+def pp_os_handle_erde_new req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
+  else
+    let _ = pp_os_erde_new_sess ident.name in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/erde"
+
+def pp_os_handle_erde_select req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
+  else
+    let sid =
+      if is_json then
+        (match json_parse req.body with | <"ok" | doc> -> pp_os_str_or "id" doc (pp_os_str_or "s" doc "") | _ -> "")
+      else pp_os_form_get (pp_os_parse_form req.body) "s"
+    in
+    let _ = pp_os_erde_select_sess ident.name sid in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/erde"
+
+def pp_os_handle_erde_delete req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
+  else
+    let sid =
+      if is_json then
+        (match json_parse req.body with | <"ok" | doc> -> pp_os_str_or "id" doc (pp_os_str_or "s" doc "") | _ -> "")
+      else pp_os_form_get (pp_os_parse_form req.body) "s"
+    in
+    let _ = pp_os_erde_delete_sess ident.name sid in
     if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
     else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
     else tcvm_pricklypear_resp_redirect "/erde"
@@ -6547,12 +6834,16 @@ def pp_os_rpc_dispatch id_val method params ident =
         let prompt = bytes_trim (pp_os_str_or "prompt" params "") in
         if bytes_len prompt == 0 then pp_os_rpc_err id_val (-32602) "empty prompt"
         else
-          let _ = erde_thread_post_user (pp_os_erde_ns ident) ident.name prompt in
+          let tid = pp_os_erde_active_tid ident.name in
+          let _ = pp_os_erde_autotitle ident.name tid prompt in
+          let _ = erde_thread_post_user (pp_os_erde_ns ident) tid prompt in
           pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
   | "erde.clear" ->
       if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
       else
-        let _ = erde_thread_clear (pp_os_erde_ns ident) ident.name in
+        let tid = pp_os_erde_active_tid ident.name in
+        let _ = erde_thread_clear (pp_os_erde_ns ident) tid in
+        let _ = pp_os_store_save (pp_os_erde_meta_root ident.name tid) [] in
         pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
   | "branch.put" -> pp_os_rpc_branch_put id_val params ident
   | "branch.lookup" -> pp_os_rpc_branch_lookup id_val params ident
@@ -7505,9 +7796,17 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
   | path == "/api/drive/reachable-blobs" && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_api_drive_reachable_blobs req ident
   | path == "/erde" && (meth == "GET" || meth == "HEAD") ->
+      let qs = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "s"))) in
+      let _ = if ident.id != "" && qs != "" then pp_os_erde_select_sess ident.name qs else "" in
       tcvm_pricklypear_resp_html 200 (pp_os_render_erde_page ident "")
   | path == "/erde/stream" && (meth == "GET" || meth == "HEAD") ->
-      pp_os_handle_erde_stream ident
+      pp_os_handle_erde_stream req ident
+  | path == "/erde/new" && meth == "POST" ->
+      pp_os_handle_erde_new req ident false
+  | path == "/erde/select" && meth == "POST" ->
+      pp_os_handle_erde_select req ident false
+  | path == "/erde/delete" && meth == "POST" ->
+      pp_os_handle_erde_delete req ident false
   | path == "/erde/post" && meth == "POST" ->
       pp_os_handle_erde_post req ident false
   | path == "/erde/clear" && meth == "POST" ->
@@ -7516,7 +7815,16 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_erde_config req ident false
   | path == "/api/erde/thread" && (meth == "GET" || meth == "HEAD") ->
       if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
-      else tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+      else
+        let qs = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "s"))) in
+        let _ = if qs != "" then pp_os_erde_select_sess ident.name qs else "" in
+        tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+  | path == "/api/erde/sessions/new" && meth == "POST" ->
+      pp_os_handle_erde_new req ident true
+  | path == "/api/erde/sessions/select" && meth == "POST" ->
+      pp_os_handle_erde_select req ident true
+  | path == "/api/erde/sessions/delete" && meth == "POST" ->
+      pp_os_handle_erde_delete req ident true
   | path == "/api/erde/post" && meth == "POST" ->
       pp_os_handle_erde_post req ident true
   | path == "/api/erde/clear" && meth == "POST" ->

@@ -115,7 +115,7 @@ cmd_build() {
     --dep "$ROOT/bundles/pp_bugs.tpack" \
     --dep "$ROOT/bundles/pp_drive.tpack" \
     --dep "$ROOT/bundles/pp_htmx.tpack" \
-    pkg/pp_os_runtime 0.9.2 \
+    pkg/pp_os_runtime 0.9.3 \
     "$ROOT/packages/pp_os_runtime/pp_os_runtime.tuna" \
     "$ROOT/bundles/pp_os_runtime.tpack" \
     > "$ROOT/bundles/pp_os_runtime.manifest"
@@ -128,7 +128,7 @@ cmd_build() {
     --dep "$TPACK_REPOS/tcvm-pp-notes/bundles/tcvm_pp_notes.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_runner.tpack" \
-    pkg/pp_os_erde_worker 0.9.1 \
+    pkg/pp_os_erde_worker 0.9.3 \
     "$ROOT/packages/pp_os_erde_worker/pp_os_erde_worker.tuna" \
     "$ROOT/bundles/pp_os_erde_worker.tpack" \
     > "$ROOT/bundles/pp_os_erde_worker.manifest"
