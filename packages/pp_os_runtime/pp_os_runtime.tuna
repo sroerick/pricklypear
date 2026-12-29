@@ -3701,7 +3701,7 @@ def pp_os_render_horse_pane ident notice_html =
   let stop_btn_html =
     if is_busy then
       "<form method=\"post\" action=\"/horse/stop\" hx-post=\"/horse/stop\" hx-target=\"#horse-pane\" class=\"pp-inline-form\">"
-      ++ "<button type=\"submit\" class=\"horse-ibtn horse-stop-btn\" title=\"Stop current run\">⏹ Stop</button></form>"
+      ++ "<button type=\"submit\" class=\"horse-ibtn horse-stop-btn\" title=\"Stop current run\">■ Stop</button></form>"
     else ""
   in
   let del_sess_html =
@@ -3717,16 +3717,17 @@ def pp_os_render_horse_pane ident notice_html =
   ++ ".pp-os-bar{flex:0 0 auto;margin:0!important;border-radius:0!important;border-left:0;border-right:0;border-top:0}"
   ++ ".pp-main{flex:1 1 auto;min-height:0;max-width:none!important;width:100%;margin:0!important;padding:0!important;display:flex;flex-direction:column;overflow:hidden}"
   ++ "#horse-pane{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;width:100%;background:var(--pp-bg)}"
-  ++ ".horse-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.45rem .8rem;background:var(--pp-surface);border-bottom:1px solid var(--pp-border)}"
-  ++ ".horse-head-l{display:flex;align-items:center;gap:.45rem;min-width:0}"
-  ++ ".horse-head h1{margin:0;font-size:.94rem;font-weight:700;display:flex;align-items:center;gap:.4rem;white-space:nowrap}"
+  ++ ".horse-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:.4rem;padding:.45rem .7rem;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);min-width:0}"
+  ++ ".horse-head-l{flex:1 1 auto;display:flex;align-items:center;gap:.35rem;min-width:0;overflow:hidden}"
+  ++ ".horse-head h1{margin:0;font-size:.94rem;font-weight:700;display:flex;align-items:center;gap:.35rem;white-space:nowrap;flex:0 0 auto}"
   ++ ".horse-mdl-chip{font-size:.71rem;color:var(--pp-muted);font-family:var(--pp-mono,ui-monospace,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px}"
-  ++ ".horse-sess-sel{width:auto;max-width:190px;margin:0;padding:.16rem .42rem;font-size:.74rem;background:var(--pp-bg);color:var(--pp-text);border:1px solid var(--pp-border);border-radius:6px;cursor:pointer}"
-  ++ ".horse-head-acts{display:flex;align-items:center;gap:.3rem;flex:0 0 auto}"
-  ++ ".horse-ibtn{background:transparent;color:var(--pp-muted);border:1px solid transparent;border-radius:6px;padding:.2rem .48rem;font-size:.75rem;cursor:pointer;font-family:inherit}"
+  ++ ".horse-sess-form{flex:0 1 170px;min-width:0;display:flex}"
+  ++ ".horse-sess-sel{width:100%;max-width:170px;min-width:0;margin:0;padding:.16rem .38rem;font-size:.74rem;background:var(--pp-bg);color:var(--pp-text);border:1px solid var(--pp-border);border-radius:6px;cursor:pointer;overflow:hidden;text-overflow:ellipsis}"
+  ++ ".horse-head-acts{display:flex;align-items:center;gap:.25rem;flex:0 0 auto;white-space:nowrap}"
+  ++ ".horse-ibtn{background:transparent;color:var(--pp-muted);border:1px solid transparent;border-radius:6px;padding:.2rem .42rem;font-size:.74rem;cursor:pointer;font-family:inherit;white-space:nowrap;flex:0 0 auto;line-height:1.25}"
   ++ ".horse-ibtn:hover,.horse-ibtn.is-open{background:var(--pp-bg);color:var(--pp-text);border-color:var(--pp-border)}"
-  ++ ".horse-stop-btn{color:var(--pp-err)!important;border-color:rgba(248,81,73,.4)!important}"
-  ++ ".horse-stop-btn:hover{background:rgba(248,81,73,.14)!important}"
+  ++ ".horse-stop-btn{color:var(--pp-err)!important;border-color:rgba(248,81,73,.45)!important;background:rgba(248,81,73,.08)!important}"
+  ++ ".horse-stop-btn:hover{background:rgba(248,81,73,.18)!important}"
   ++ "#horse-settings-drawer{flex:0 0 auto;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);padding:.7rem .85rem;max-height:52vh;overflow-y:auto}"
   ++ "#horse-settings-drawer[hidden]{display:none}"
   ++ ".horse-set-in{max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:.6rem}"
@@ -3785,14 +3786,14 @@ def pp_os_render_horse_pane ident notice_html =
   ++ "<div id=\"horse-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\" data-sid=\"" ++ pp_os_html_esc active_tid ++ "\">"
   ++ "<div class=\"horse-head\">"
   ++ "<div class=\"horse-head-l\"><h1>Horse <span id=\"horse-status-badge\" class=\"badge\">" ++ pp_os_html_esc st_lbl ++ "</span></h1>"
-  ++ "<form method=\"post\" action=\"/horse/select\" hx-post=\"/horse/select\" hx-target=\"#horse-pane\" hx-trigger=\"change\" class=\"pp-inline-form\">"
+  ++ "<form method=\"post\" action=\"/horse/select\" hx-post=\"/horse/select\" hx-target=\"#horse-pane\" hx-trigger=\"change\" class=\"pp-inline-form horse-sess-form\">"
   ++ "<select name=\"s\" class=\"horse-sess-sel\" aria-label=\"Chat sessions\">" ++ sess_opts ++ "</select></form>"
   ++ "<form method=\"post\" action=\"/horse/new\" hx-post=\"/horse/new\" hx-target=\"#horse-pane\" class=\"pp-inline-form\">"
   ++ "<button type=\"submit\" class=\"horse-ibtn\" title=\"Start a new chat session\">+ New</button></form>"
   ++ "</div>"
   ++ "<div class=\"horse-head-acts\">"
-  ++ "<span id=\"horse-stop-slot\">" ++ stop_btn_html ++ "</span>"
-  ++ "<button type=\"button\" id=\"horse-settings-btn\" class=\"horse-ibtn\" title=\"Model &amp; Tool Settings\">⚙</button>"
+  ++ "<span id=\"horse-stop-slot\" style=\"display:inline-flex;align-items:center\">" ++ stop_btn_html ++ "</span>"
+  ++ "<button type=\"button\" id=\"horse-settings-btn\" class=\"horse-ibtn\" title=\"Model &amp; Tool Settings\">&#x2699;&#xFE0E;</button>"
   ++ del_sess_html
   ++ "<form method=\"post\" action=\"/horse/clear\" hx-post=\"/horse/clear\" hx-target=\"#horse-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#horse-msgs\" class=\"pp-inline-form\">"
   ++ "<button type=\"submit\" class=\"horse-ibtn\" title=\"Clear current chat\">Clear</button></form>"
@@ -6471,7 +6472,7 @@ def pp_os_filmstrip_showcase_js =
     "      '<button type=\"button\" class=\"fs-wbtn fs-wcycle\" data-w=\"half\" title=\"Cycle pane width\">½</button>' +";
     "      '<button type=\"button\" class=\"fs-ibtn fs-mv-l\" title=\"Move pane left\">←</button>' +";
     "      '<button type=\"button\" class=\"fs-ibtn fs-mv-r\" title=\"Move pane right\">→</button>' +";
-    "      '<button type=\"button\" class=\"fs-ibtn fs-pin\" title=\"Pin pane\">📌</button>' +";
+    "      '<button type=\"button\" class=\"fs-ibtn fs-pin\" title=\"Pin pane\"><svg width=\"12\" height=\"12\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M9.5 2.5L13.5 6.5L11.5 8.5L10.5 7.5L7.5 10.5L8 12.5L6.5 14L4.5 12L2 14.5L4 12L2 10L3.5 8.5L5.5 9L8.5 6L7.5 5L9.5 2.5Z\"/></svg></button>' +";
     "      '<button type=\"button\" class=\"fs-ibtn fs-home\" title=\"App home\">⌂</button>' +";
     "      '<button type=\"button\" class=\"fs-ibtn fs-reload\" title=\"Reload\">↻</button>' +";
     "      '<a class=\"fs-ibtn\" target=\"_blank\" rel=\"noopener\" title=\"Open in browser tab\" href=\"' + esc(app.url) + '\">↗</a>' +";
@@ -6633,7 +6634,8 @@ def pp_os_filmstrip_showcase_js =
     "      var app = appInfo(p.slug); var row = document.createElement('div');";
     "      row.className = 'fs-rail-open-row' + (p.slug === d.focusSlug ? ' is-active' : '');";
     "      var b = document.createElement('button'); b.type = 'button'; b.className = 'fs-rail-open-btn';";
-    "      b.innerHTML = '<span class=\"fs-rlbl\">' + (p.pinned ? '📌 ' : '') + esc(app.name) + '</span><span class=\"fs-wchip\">' + (p.width==='collapsed'?'—':p.width==='third'?'⅓':p.width==='half'?'½':'⬜') + '</span>';";
+    "      var pinSvg = '<svg width=\"11\" height=\"11\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\" style=\"vertical-align:-1px;margin-right:4px;opacity:.8\" aria-hidden=\"true\"><path d=\"M9.5 2.5L13.5 6.5L11.5 8.5L10.5 7.5L7.5 10.5L8 12.5L6.5 14L4.5 12L2 14.5L4 12L2 10L3.5 8.5L5.5 9L8.5 6L7.5 5L9.5 2.5Z\"/></svg>';";
+    "      b.innerHTML = '<span class=\"fs-rlbl\">' + (p.pinned ? pinSvg : '') + esc(app.name) + '</span><span class=\"fs-wchip\">' + (p.width==='collapsed'?'—':p.width==='third'?'⅓':p.width==='half'?'½':'⬜') + '</span>';";
     "      b.onclick = function(){ if (p.width === 'collapsed') setPaneWidth(p.slug, 'restore'); else focusPane(p.slug); };";
     "      var x = document.createElement('button'); x.type = 'button'; x.className = 'fs-rail-x'; x.textContent = '×'; x.title = 'Close';";
     "      x.onclick = function(){ closePane(p.slug); };";
