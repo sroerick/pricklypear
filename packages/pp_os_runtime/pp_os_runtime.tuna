@@ -7777,6 +7777,8 @@ def pp_os_notes_css =
   ++ ".ol-acts{display:inline-flex;align-items:center;gap:2px;opacity:0;transition:opacity .12s ease;flex:0 0 auto}"
   ++ ".ol-row:hover .ol-acts,.ol-row:focus-within .ol-acts{opacity:1}"
   ++ ".ol-inline-form{margin:4px 0 6px 26px;padding:8px 10px;background:var(--pp-surface);border:1px solid var(--pp-accent);border-radius:8px;display:flex;flex-direction:column;gap:6px}"
+  ++ ".ol-main.is-editing{display:none}"
+  ++ ".ol-inline-form.is-edit{margin:0;flex:1 1 auto;min-width:0}"
   ++ ".ol-inline-form input,.ol-inline-form textarea{margin:0;font-size:.84rem;background:var(--pp-bg);padding:5px 8px}"
   ++ ".ol-inline-bar{display:flex;align-items:center;justify-content:flex-end;gap:4px}"
   ++ ".ol-doc-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}"
@@ -7793,7 +7795,7 @@ def pp_os_notes_js =
     "  if (window.__ppNotesInit) return;";
     "  window.__ppNotesInit = true;";
     "  function csrfToken(){ var m = document.querySelector('meta[name=\"pp-csrf\"]'); return (m && m.content) || ''; }";
-    "  function closeInlineForms(){ document.querySelectorAll('.ol-inline-form').forEach(function(f){ f.remove(); }); }";
+    "  function closeInlineForms(){ document.querySelectorAll('.ol-main.is-editing').forEach(function(m){ m.classList.remove('is-editing'); }); document.querySelectorAll('.ol-inline-form').forEach(function(f){ f.remove(); }); }";
     "  async function postAction(docUrl, params){";
     "    var hdrs = {'Content-Type':'application/x-www-form-urlencoded', 'HX-Request':'true'};";
     "    var c = csrfToken(); if (c) { hdrs['X-CSRF-Token'] = c; params.csrf = c; }";
@@ -7825,7 +7827,12 @@ def pp_os_notes_js =
     "      if (e.key === 'Escape') { e.preventDefault(); closeInlineForms(); }";
     "      else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); f.requestSubmit(); }";
     "    });";
-    "    anchorEl.insertAdjacentElement('afterend', f);";
+    "    if (mode === 'edit') {";
+    "      f.classList.add('is-edit');";
+    "      var main = anchorEl.querySelector(':scope > .ol-main');";
+    "      if (main) { main.classList.add('is-editing'); main.insertAdjacentElement('afterend', f); }";
+    "      else { anchorEl.insertAdjacentElement('afterend', f); }";
+    "    } else { anchorEl.insertAdjacentElement('afterend', f); }";
     "    ti.focus();";
     "  }";
     "  document.addEventListener('click', function(e){";
