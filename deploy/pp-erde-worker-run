@@ -1233,6 +1233,7 @@ class LiveTurnState:
         self.thinking = ""
         self.reply = ""
         self.tools: list[dict[str, str]] = []
+        self.segments: list[dict] = []
         self.ui_actions: list[dict] = []
         self.finished_at = 0.0
 
@@ -1245,6 +1246,7 @@ class LiveTurnState:
             self.thinking = ""
             self.reply = ""
             self.tools = []
+            self.segments = []
             self.ui_actions = []
             self.finished_at = 0.0
             self.version += 1
@@ -1262,8 +1264,11 @@ class LiveTurnState:
             return
         with self.cond:
             self.thinking += chunk
-            if not self.reply and self.phase == "connecting…":
-                self.phase = "thinking…"
+            if self.segments and self.segments[-1]["kind"] == "thinking":
+                self.segments[-1]["text"] += chunk
+            else:
+                self.segments.append({"kind": "thinking", "text": chunk})
+            self.phase = "thinking…"
             self.version += 1
             self.cond.notify_all()
 
@@ -1272,24 +1277,39 @@ class LiveTurnState:
             return
         with self.cond:
             self.reply += chunk
+            if self.segments and self.segments[-1]["kind"] == "text":
+                self.segments[-1]["text"] += chunk
+            else:
+                self.segments.append({"kind": "text", "text": chunk})
             self.phase = "writing…"
             self.version += 1
             self.cond.notify_all()
 
-    def start_tool(self, name: str) -> int:
+    def start_tool(self, name: str) -> tuple[int, int]:
         with self.cond:
-            idx = len(self.tools)
-            self.tools.append({"name": name, "status": "running", "summary": "running…"})
+            item = {"name": name, "status": "running", "summary": "running…"}
+            self.tools.append(item)
+            if self.segments and self.segments[-1]["kind"] == "tools":
+                seg_idx = len(self.segments) - 1
+                item_idx = len(self.segments[-1]["items"])
+                self.segments[-1]["items"].append(dict(item))
+            else:
+                seg_idx = len(self.segments)
+                item_idx = 0
+                self.segments.append({"kind": "tools", "items": [dict(item)]})
             self.phase = f"running {name}…"
             self.version += 1
             self.cond.notify_all()
-            return idx
+            return (seg_idx, item_idx)
 
-    def finish_tool(self, idx: int, ok: bool, summary: str) -> None:
+    def finish_tool(self, handle: tuple[int, int], ok: bool, summary: str) -> None:
+        seg_idx, item_idx = handle
         with self.cond:
-            if 0 <= idx < len(self.tools):
-                self.tools[idx]["status"] = "ok" if ok else "err"
-                self.tools[idx]["summary"] = summary
+            if 0 <= seg_idx < len(self.segments) and self.segments[seg_idx]["kind"] == "tools":
+                items = self.segments[seg_idx]["items"]
+                if 0 <= item_idx < len(items):
+                    items[item_idx]["status"] = "ok" if ok else "err"
+                    items[item_idx]["summary"] = summary
             self.phase = "thinking…"
             self.version += 1
             self.cond.notify_all()
@@ -1309,6 +1329,7 @@ class LiveTurnState:
         with self.cond:
             self.error = err_msg
             self.reply = f"Error: {err_msg}"
+            self.segments.append({"kind": "text", "text": self.reply})
             self.phase = "error"
             self.running = False
             self.done = True
@@ -1326,6 +1347,12 @@ class LiveTurnState:
 
     def snapshot(self) -> dict:
         with self.cond:
+            segs_copy = []
+            for s in self.segments:
+                if s["kind"] == "tools":
+                    segs_copy.append({"kind": "tools", "items": [dict(x) for x in s["items"]]})
+                else:
+                    segs_copy.append({"kind": s["kind"], "text": s["text"]})
             return {
                 "version": self.version,
                 "running": self.running,
@@ -1335,6 +1362,7 @@ class LiveTurnState:
                 "thinking": self.thinking,
                 "reply": self.reply,
                 "tools": [dict(t) for t in self.tools],
+                "segments": segs_copy,
                 "ui_actions": [dict(a) for a in self.ui_actions],
             }
 
@@ -1346,6 +1374,7 @@ class ErdeStreamHub:
         self._lock = threading.Lock()
         self._states: dict[str, LiveTurnState] = {}
         self._active_threads: dict[str, threading.Thread] = {}
+        self._seen_pending_roots: dict[str, str] = {}
         self._stop = threading.Event()
 
     def get_state(self, user: str) -> LiveTurnState:
@@ -1384,15 +1413,33 @@ class ErdeStreamHub:
 
     def sweep_pending_once(self) -> None:
         try:
-            verify_worker_image_integrity(STORE)
-            raw = tcvm_call("data", "pp_os_vault_list_users", "")
-            doc = json.loads(raw)
-            for u in doc.get("users", []):
-                uname = str(u.get("user") or "")
-                if not uname or not USER_RE.fullmatch(uname):
+            # Fast pure-Python check of CAS pending root files (~0.1ms, 0% idle CPU)
+            # Only spawn tcvm when a user's pending root hash actually changed!
+            roots_dir = os.path.join(STORE, "roots")
+            changed_users: list[str] = []
+            try:
+                entries = os.listdir(roots_dir)
+            except OSError:
+                return
+            for fn in entries:
+                if not (fn.startswith("erde_2fu_2f") and fn.endswith("_2fpending.root")):
                     continue
-                if int(u.get("pending_count", 0)) > 0:
-                    self.ensure_user_running(uname)
+                uname = fn[len("erde_2fu_2f"):-len("_2fpending.root")]
+                if not USER_RE.fullmatch(uname):
+                    continue
+                p = os.path.join(roots_dir, fn)
+                try:
+                    cur_h = _read_regular_nofollow(p, max_bytes=256).decode("ascii", errors="ignore").strip()
+                except Exception:
+                    continue
+                if cur_h and self._seen_pending_roots.get(uname) != cur_h:
+                    self._seen_pending_roots[uname] = cur_h
+                    changed_users.append(uname)
+            if not changed_users:
+                return
+            verify_worker_image_integrity(STORE)
+            for uname in changed_users:
+                self.ensure_user_running(uname)
         except WorkerImageIntegrityError as exc:
             log_critical("worker_image_integrity_failed", store=STORE, error=str(exc))
         except Exception as exc:
@@ -1505,7 +1552,7 @@ class ErdeStreamHub:
                             "content": out_str,
                         })
                     if st.snapshot()["reply"]:
-                        st.append_reply("\n\n")
+                        st.reply += "\n\n"
                 else:
                     final_text = st.snapshot()["reply"].strip() or "(max tool steps reached)"
             else:
@@ -1557,7 +1604,7 @@ class ErdeStreamHub:
                         })
                     ant_msgs.append({"role": "user", "content": result_blocks})
                     if st.snapshot()["reply"]:
-                        st.append_reply("\n\n")
+                        st.reply += "\n\n"
                 else:
                     final_text = st.snapshot()["reply"].strip() or "(max tool steps reached)"
 
@@ -1680,21 +1727,35 @@ def _render_tool_chips_html(tools: list[dict[str, str]]) -> str:
     )
 
 
-def _render_final_msg_html(reply: str, thinking: str, tools: list[dict[str, str]]) -> str:
-    think_html = ""
-    if thinking.strip():
-        think_html = (
-            '<details class="erde-thinking">'
-            '<summary>Thought process</summary>'
-            f'<div class="erde-think-txt">{html.escape(thinking)}</div>'
-            '</details>'
-        )
-    tools_html = f'<div class="erde-live-tools">{_render_tool_chips_html(tools)}</div>' if tools else ""
+def _render_final_msg_html(reply: str, segments: list[dict] | None = None) -> str:
+    body_parts: list[str] = []
+    has_text = False
+    for seg in (segments or []):
+        kind = seg.get("kind")
+        if kind == "thinking":
+            t = str(seg.get("text") or "").strip()
+            if t:
+                body_parts.append(
+                    '<details class="erde-thinking">'
+                    '<summary>Thought process</summary>'
+                    f'<div class="erde-think-txt">{html.escape(t)}</div>'
+                    '</details>'
+                )
+        elif kind == "tools":
+            items = seg.get("items") or []
+            if items:
+                body_parts.append(f'<div class="erde-live-tools">{_render_tool_chips_html(items)}</div>')
+        elif kind == "text":
+            t = str(seg.get("text") or "").strip()
+            if t:
+                has_text = True
+                body_parts.append(f'<div class="erde-txt">{html.escape(t)}</div>')
+    if not has_text and reply:
+        body_parts.append(f'<div class="erde-txt">{html.escape(reply)}</div>')
     return (
         '<div class="erde-msg is-agent">'
         '<div class="erde-role"><span class="erde-av"></span>Erde</div>'
-        f'{think_html}{tools_html}'
-        f'<div class="erde-txt">{html.escape(reply)}</div>'
+        f'<div class="erde-live-body">{"".join(body_parts)}</div>'
         '</div>'
     )
 
@@ -1819,7 +1880,7 @@ def _make_stream_handler(hub: ErdeStreamHub):
 
                     if snap["done"] and (time.monotonic() - st.finished_at) < 15.0:
                         if snap["error"]:
-                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["thinking"], snap["tools"]))
+                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
                             writer.send_part("#erde-status-badge", "textContent", "error", "text/plain; charset=utf-8")
                             err_banner = (
                                 '<div class="erde-banner is-err"><strong>Worker error:</strong> '
@@ -1827,11 +1888,11 @@ def _make_stream_handler(hub: ErdeStreamHub):
                             )
                             writer.send_part("#erde-banner-slot", "innerHTML", err_banner)
                         else:
-                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"] or last_asst, snap["thinking"], snap["tools"]))
+                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"] or last_asst, snap["segments"]))
                             writer.send_part("#erde-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
                             writer.send_part("#erde-banner-slot", "innerHTML", "")
                     elif last_asst:
-                        writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(last_asst, "", []))
+                        writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(last_asst, None))
                         badge = "error" if cas_status == "error" else "ready"
                         writer.send_part("#erde-status-badge", "textContent", badge, "text/plain; charset=utf-8")
                         if cas_status == "error":
@@ -1850,13 +1911,10 @@ def _make_stream_handler(hub: ErdeStreamHub):
                     writer.close()
                     return
 
-                # Actively streaming! Push live deltas as multipart parts.
+                # Actively streaming! Push chronological segments in exact order.
                 sent_version = -1
-                think_opened = False
                 sent_phase = ""
-                sent_think_len = 0
-                sent_reply_len = 0
-                sent_tools_json = ""
+                sent_seg_state: dict[int, str] = {}
                 sent_actions_cnt = 0
 
                 while True:
@@ -1867,25 +1925,42 @@ def _make_stream_handler(hub: ErdeStreamHub):
                             sent_phase = snap["phase"]
                             writer.send_part("#erde-live-phase", "textContent", sent_phase, "text/plain; charset=utf-8")
 
-                        t_txt = snap["thinking"]
-                        if len(t_txt) != sent_think_len:
-                            sent_think_len = len(t_txt)
-                            if not think_opened:
-                                think_opened = True
-                                box_html = (
-                                    '<details class="erde-thinking" open>'
-                                    '<summary>Thinking…</summary>'
-                                    f'<div id="erde-live-think" class="erde-think-txt">{html.escape(t_txt)}</div>'
-                                    '</details>'
-                                )
-                                writer.send_part("#erde-live-think-slot", "innerHTML", box_html)
-                            else:
-                                writer.send_part("#erde-live-think", "textContent", t_txt, "text/plain; charset=utf-8")
-
-                        t_json = json.dumps(snap["tools"], sort_keys=True)
-                        if t_json != sent_tools_json:
-                            sent_tools_json = t_json
-                            writer.send_part("#erde-live-tools", "innerHTML", _render_tool_chips_html(snap["tools"]))
+                        for sidx, seg in enumerate(snap.get("segments") or []):
+                            kind = seg["kind"]
+                            if kind == "thinking":
+                                t_txt = seg["text"]
+                                key = f"th:{len(t_txt)}"
+                                if sidx not in sent_seg_state:
+                                    sent_seg_state[sidx] = key
+                                    box_html = (
+                                        f'<div id="erde-seg-{sidx}">'
+                                        '<details class="erde-thinking" open>'
+                                        '<summary>Thinking…</summary>'
+                                        f'<div id="erde-seg-{sidx}-txt" class="erde-think-txt">{html.escape(t_txt)}</div>'
+                                        '</details></div>'
+                                    )
+                                    writer.send_part("#erde-live-body", "beforeend", box_html)
+                                elif sent_seg_state[sidx] != key:
+                                    sent_seg_state[sidx] = key
+                                    writer.send_part(f"#erde-seg-{sidx}-txt", "textContent", t_txt, "text/plain; charset=utf-8")
+                            elif kind == "text":
+                                r_txt = seg["text"]
+                                key = f"tx:{len(r_txt)}"
+                                if sidx not in sent_seg_state:
+                                    sent_seg_state[sidx] = key
+                                    writer.send_part("#erde-live-body", "beforeend", f'<div id="erde-seg-{sidx}" class="erde-txt">{html.escape(r_txt)}</div>')
+                                elif sent_seg_state[sidx] != key:
+                                    sent_seg_state[sidx] = key
+                                    writer.send_part(f"#erde-seg-{sidx}", "textContent", r_txt, "text/plain; charset=utf-8")
+                            elif kind == "tools":
+                                items = seg["items"]
+                                key = "tl:" + json.dumps(items, sort_keys=True)
+                                if sidx not in sent_seg_state:
+                                    sent_seg_state[sidx] = key
+                                    writer.send_part("#erde-live-body", "beforeend", f'<div id="erde-seg-{sidx}" class="erde-live-tools">{_render_tool_chips_html(items)}</div>')
+                                elif sent_seg_state[sidx] != key:
+                                    sent_seg_state[sidx] = key
+                                    writer.send_part(f"#erde-seg-{sidx}", "innerHTML", _render_tool_chips_html(items))
 
                         acts = snap.get("ui_actions") or []
                         if len(acts) > sent_actions_cnt:
@@ -1897,14 +1972,9 @@ def _make_stream_handler(hub: ErdeStreamHub):
                             )
                             writer.send_part("#erde-live-actions", "innerHTML", f"<script>{calls}</script>")
 
-                        r_txt = snap["reply"]
-                        if len(r_txt) != sent_reply_len:
-                            sent_reply_len = len(r_txt)
-                            writer.send_part("#erde-live-reply", "textContent", r_txt, "text/plain; charset=utf-8")
-
                     if snap["done"] or not snap["running"]:
                         if snap["error"]:
-                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["thinking"], snap["tools"]))
+                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
                             writer.send_part("#erde-status-badge", "textContent", "error", "text/plain; charset=utf-8")
                             err_banner = (
                                 '<div class="erde-banner is-err"><strong>Worker error:</strong> '
@@ -1912,7 +1982,7 @@ def _make_stream_handler(hub: ErdeStreamHub):
                             )
                             writer.send_part("#erde-banner-slot", "innerHTML", err_banner)
                         else:
-                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["thinking"], snap["tools"]))
+                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
                             writer.send_part("#erde-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
                             writer.send_part("#erde-banner-slot", "innerHTML", "")
                         writer.send_part("#erde-stream-conn", "delete", "", trigger="erde:done")
