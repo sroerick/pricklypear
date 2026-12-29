@@ -1,8 +1,8 @@
 (package
   (name "pkg/pp_htmx")
-  (version "0.1.0")
-  (root_hash "770dfb21ac32b2aeeb8cf8124a4733fc99f7d5f2cb53210df086ce93151ac2bb")
-  (spec_hash "e685b7309613a2bd507b80cafce3434597a70b61eacd901fe5f266fbbff7c37e")
-  (tpack_bytes 399115)
+  (version "0.2.0")
+  (root_hash "49343fcdb80c95b3f8dfecf3971e5c2f1dffd68480bb4d2209090b048319b957")
+  (spec_hash "3fdefc2dbbc0a6467d4dc8ba213d14c05e665d8421f8cf1f5cf1a45bc321cc09")
+  (tpack_bytes 707674)
   (deps ("core/std" "499af014beff1c76a0cb20ef6480ab5f05f9e7002c191bda9b5fb488b1845e3b"))
-  (defs ("pp_htmx_js" "3a38a0ecec1cc3597af0af17c2771684c1f1919752e70427e0c226346f1b8e5b") ("pp_htmx_version" "69e343d99bd2172fa697935d68a1fe8b7610b4f249d34da5e0593159834a63d1") ("pp_hx_optimistic_css" "d256f52ed2843b030b52cc0550652d3c7a42435fe04c133696511db70c816d95") ("pp_hx_optimistic_js" "5e7ccbb98dbc0cde06bc2d3c0e56b14f37d9539c080bab27b7e68f2de682222c")))
+  (defs ("pp_htmx_js" "3a38a0ecec1cc3597af0af17c2771684c1f1919752e70427e0c226346f1b8e5b") ("pp_htmx_version" "69e343d99bd2172fa697935d68a1fe8b7610b4f249d34da5e0593159834a63d1") ("pp_hx_multipart_js" "c41477ae1c76a8123077e7b43035c04609460d6ae241322c6fe70bde4888763e") ("pp_hx_optimistic_css" "d256f52ed2843b030b52cc0550652d3c7a42435fe04c133696511db70c816d95") ("pp_hx_optimistic_js" "5e7ccbb98dbc0cde06bc2d3c0e56b14f37d9539c080bab27b7e68f2de682222c")))

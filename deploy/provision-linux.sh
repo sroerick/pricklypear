@@ -233,8 +233,9 @@ runuser -u pricklypear-suite -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/v
   /usr/local/bin/pp-seed-showcase pre
 
 systemctl daemon-reload
-systemctl enable pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt caddy >/dev/null
-systemctl restart pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt
+systemctl disable --now pricklypear-erde-worker.timer >/dev/null 2>&1 || true
+systemctl enable pricklypear-os pricklypear-blobs pricklypear-erde-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt caddy >/dev/null
+systemctl restart pricklypear-os pricklypear-blobs pricklypear-erde-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt
 for _ in $(seq 1 120); do
   if curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1; then
     break
@@ -253,7 +254,8 @@ curl -fsS -o /dev/null -w "forge=%{http_code} " http://127.0.0.1:18082/health
 curl -fsS -o /dev/null -w "mail=%{http_code} " http://127.0.0.1:18083/api/health
 curl -fsS -o /dev/null -w "music=%{http_code} " http://127.0.0.1:18084/
 curl -fsS -o /dev/null -w "bt=%{http_code} " http://127.0.0.1:18085/api/health
-curl -fsS -o /dev/null -w "blobs=%{http_code}\n" http://127.0.0.1:18086/api/drive/blobs/health
+curl -fsS -o /dev/null -w "blobs=%{http_code} " http://127.0.0.1:18086/api/drive/blobs/health
+curl -fsS -o /dev/null -w "erde_worker=%{http_code}\n" http://127.0.0.1:18087/health
 ls -la /etc/pricklypear/vault.key /etc/pricklypear/vault.pub /etc/pricklypear/llm.env /etc/pricklypear/mail.env /etc/pricklypear/blobs.env
-systemctl is-active pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
-echo "==> Pricklypear OS v0.8.3 (OmniOutliner Notes + Erde auto-poll/32k tokens) is live!"
+systemctl is-active pricklypear-os pricklypear-blobs pricklypear-erde-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
+echo "==> Pricklypear OS v0.8.5 (Live hx-multipart Erde streaming: thinking, tool traces & replies) is live!"

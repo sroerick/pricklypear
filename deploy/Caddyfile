@@ -22,6 +22,19 @@
 (pp_minimal_routes) {
 	import pp_security_common
 
+	# --- Live Erde hx-multipart Streaming (capability-separated worker) ---
+	@erde_stream path /erde/stream
+	handle @erde_stream {
+		forward_auth 127.0.0.1:18080 {
+			uri /api/auth/check
+			copy_headers X-Pricklypear-User X-Pricklypear-Admin
+		}
+		reverse_proxy 127.0.0.1:18087 {
+			header_up X-Real-IP {remote_host}
+			flush_interval -1
+		}
+	}
+
 	# --- Drive 1:1 Raw Blob Gateway & One-Click Executable Export ---
 	@drive_blobs path /api/drive/blobs/* /api/export/download /download/pricklypear-linux-x86_64
 	handle @drive_blobs {
@@ -170,6 +183,19 @@
 		reverse_proxy 127.0.0.1:18085 {
 			header_up X-Real-IP {remote_host}
 			header_down -X-Frame-Options
+		}
+	}
+
+	# --- Live Erde hx-multipart Streaming (capability-separated worker) ---
+	@erde_stream path /erde/stream
+	handle @erde_stream {
+		forward_auth 127.0.0.1:18080 {
+			uri /api/auth/check
+			copy_headers X-Pricklypear-User X-Pricklypear-Admin
+		}
+		reverse_proxy 127.0.0.1:18087 {
+			header_up X-Real-IP {remote_host}
+			flush_interval -1
 		}
 	}
 

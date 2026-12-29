@@ -21,21 +21,8 @@ fi
 echo "==> Initializing X25519 sealed-box vault keypair (private key isolated in worker container)..."
 python3 /usr/local/bin/pp-erde-worker-run --init-vault "$VAULT_KEY" "$VAULT_PUB"
 
-stop=0
-trap 'stop=1' TERM INT
-
-echo "==> Erde worker running (poll interval: ${INTERVAL}s)..."
-while (( ! stop )); do
-  rc=0
-  out="$(python3 /usr/local/bin/pp-erde-worker-run 2>&1)" || rc=$?
-  ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  if (( rc != 0 )); then
-    printf '[erde-worker] ts=%s level=error exit_code=%d output=%s\n' "$ts" "$rc" "${out//$'\n'/ | }" >&2
-  elif [[ -n "$out" && "$out" != "idle" && "$out" != "busy" ]]; then
-    printf '[erde-worker] ts=%s level=info output=%s\n' "$ts" "${out//$'\n'/ | }"
-  fi
-  # Interruptible sleep
-  sleep "$INTERVAL" &
-  wait $! || true
-done
-echo "==> Erde worker stopped cleanly."
+echo "==> Starting Erde streaming worker (bind=${PP_WORKER_BIND:-0.0.0.0}:${PP_WORKER_PORT:-18087}, sweep=${INTERVAL}s)..."
+export PP_WORKER_BIND="${PP_WORKER_BIND:-0.0.0.0}"
+export PP_WORKER_PORT="${PP_WORKER_PORT:-18087}"
+export PP_WORKER_INTERVAL="$INTERVAL"
+exec python3 /usr/local/bin/pp-erde-worker-run --serve

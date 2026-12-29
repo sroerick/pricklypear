@@ -131,11 +131,12 @@ import "pkg/pp_drive" [
 import "pkg/pp_htmx" [
   pp_htmx_version,
   pp_htmx_js,
+  pp_hx_multipart_js,
   pp_hx_optimistic_js,
   pp_hx_optimistic_css
 ]
 
-def pp_os_version = "0.8.3"
+def pp_os_version = "0.8.5"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -1080,6 +1081,7 @@ def pp_os_style =
 
 def pp_os_htmx_scripts =
   "<script src=\"/static/htmx.min.js\" defer></script>"
+  ++ "<script src=\"/static/hx-multipart.js\" defer></script>"
   ++ "<script src=\"/static/hx-optimistic.js\" defer></script>"
 
 def pp_os_nav_link active_path href label =
@@ -2075,9 +2077,7 @@ def pp_os_render_erde_pane ident notice_html =
       ++ pp_os_html_esc (if th.status_text == "" then "Could not reach model." else th.status_text)
       ++ " · <a href=\"/profile\">Configure API Key →</a></div>"
     else if is_busy then
-      "<div class=\"erde-banner is-busy\"><span class=\"erde-dot\"></span> "
-      ++ pp_os_html_esc (if th.status_text != "" then th.status_text else "Erde is thinking…")
-      ++ " (auto-updating)</div>"
+      ""
     else if not has_user_keys && key_name == "SYNTHETIC_API_KEY" then
       "<div class=\"erde-banner is-tip\">Tip: add your OpenAI, Anthropic, or Synthetic API key in <a href=\"/profile\">Profile &amp; Keys →</a> to run Erde.</div>"
     else ""
@@ -2098,10 +2098,21 @@ def pp_os_render_erde_pane ident notice_html =
     else if th.status == "error" then "error"
     else "ready"
   in
-  let poll_attr = if is_busy then " data-erde-poll=\"1\"" else "" in
-  let poll_script =
+  let live_card_html =
     if is_busy then
-      "<script>(function(){if(window.__ppErdePoll)clearTimeout(window.__ppErdePoll);window.__ppErdePoll=setTimeout(function(){fetch('/api/erde/thread',{credentials:'include'}).then(function(r){return r.ok?r.json():null;}).then(function(d){if(!d||!d.ok)return;if(d.status!=='pending'&&d.status!=='running'){location.reload();}else{var el=document.getElementById('erde-pane');if(el&&el.getAttribute('data-erde-poll')==='1'){window.__ppErdePoll=setTimeout(function(){location.reload();},2500);}}}).catch(function(){});},2000);})();</script>"
+      "<div id=\"erde-live\" class=\"erde-msg is-agent is-streaming\">"
+      ++ "<div class=\"erde-role\">Erde <span id=\"erde-live-phase\" class=\"erde-phase\">"
+      ++ pp_os_html_esc (if th.status_text != "" then th.status_text else "thinking…")
+      ++ "</span></div>"
+      ++ "<div id=\"erde-live-think-slot\"></div>"
+      ++ "<div id=\"erde-live-tools\" class=\"erde-live-tools\"></div>"
+      ++ "<div id=\"erde-live-reply\" class=\"erde-txt\"></div>"
+      ++ "</div>"
+    else ""
+  in
+  let stream_conn_html =
+    if is_busy then
+      "<div id=\"erde-stream-conn\" hx-multipart:connect=\"/erde/stream\" hx-multipart:close=\"erde:done\" hx-optimistic=\"off\" hidden></div>"
     else ""
   in
   "<style>"
@@ -2120,8 +2131,19 @@ def pp_os_render_erde_pane ident notice_html =
   ++ ".erde-empty p{margin:.25rem 0}"
   ++ ".erde-msg{border-radius:10px;padding:.7rem .85rem;border:1px solid var(--pp-border);background:var(--pp-surface)}"
   ++ ".erde-msg.is-user{background:var(--pp-bg);border-color:var(--pp-accent)}"
-  ++ ".erde-role{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--pp-muted);margin-bottom:.25rem}"
+  ++ ".erde-msg.is-streaming{border-color:var(--pp-accent);box-shadow:0 0 0 1px rgba(56,139,253,.18)}"
+  ++ ".erde-role{font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--pp-muted);margin-bottom:.25rem;display:flex;align-items:center;gap:.45rem}"
   ++ ".erde-msg.is-user .erde-role{color:var(--pp-accent)}"
+  ++ ".erde-phase{font-weight:500;text-transform:none;letter-spacing:0;font-size:.72rem;color:var(--pp-accent);animation:pp-pulse 1.3s infinite ease-in-out}"
+  ++ ".erde-thinking{margin:.25rem 0 .45rem;border:1px solid var(--pp-border);border-radius:7px;background:var(--pp-bg);padding:.35rem .55rem}"
+  ++ ".erde-thinking summary{cursor:pointer;font-size:.74rem;color:var(--pp-muted);user-select:none}"
+  ++ ".erde-think-txt{margin-top:.35rem;white-space:pre-wrap;word-break:break-word;font-family:var(--pp-mono,ui-monospace,monospace);font-size:.76rem;line-height:1.42;color:var(--pp-muted);max-height:220px;overflow-y:auto}"
+  ++ ".erde-live-tools{display:flex;flex-direction:column;gap:.25rem;margin:.2rem 0 .35rem}"
+  ++ ".erde-live-tools:empty{display:none}"
+  ++ ".erde-tool-chip{display:flex;align-items:center;gap:.35rem;font-size:.76rem;padding:.24rem .5rem;border-radius:6px;border:1px solid var(--pp-border);background:var(--pp-bg);overflow:hidden}"
+  ++ ".erde-tool-chip.is-running{border-color:var(--pp-accent)}"
+  ++ ".erde-tool-chip.is-err{border-color:var(--pp-err)}"
+  ++ ".erde-tool-sum{color:var(--pp-muted);font-family:var(--pp-mono,ui-monospace,monospace);font-size:.72rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
   ++ ".erde-txt{white-space:pre-wrap;word-break:break-word;font-size:.88rem;line-height:1.5}"
   ++ ".erde-composer{background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:10px;padding:.7rem}"
   ++ ".erde-composer textarea{margin:0 0 .5rem;font-size:.88rem}"
@@ -2129,15 +2151,16 @@ def pp_os_render_erde_pane ident notice_html =
   ++ ".erde-settings{border:1px solid var(--pp-border);border-radius:8px;padding:.45rem .7rem;background:var(--pp-surface)}"
   ++ ".erde-settings summary{cursor:pointer;font-size:.8rem;color:var(--pp-muted);user-select:none}"
   ++ "</style>"
-  ++ "<div id=\"erde-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\"" ++ poll_attr ++ ">"
+  ++ "<div id=\"erde-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\">"
   ++ "<div class=\"erde-head\">"
-  ++ "<h1>Erde <span class=\"badge\">" ++ pp_os_html_esc st_lbl ++ "</span></h1>"
+  ++ "<h1>Erde <span id=\"erde-status-badge\" class=\"badge\">" ++ pp_os_html_esc st_lbl ++ "</span></h1>"
   ++ "<div class=\"erde-head-acts\">"
   ++ "<form method=\"post\" action=\"/erde/clear\" hx-post=\"/erde/clear\" hx-target=\"#erde-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#erde-msgs\" class=\"pp-inline-form\">"
   ++ "<button type=\"submit\" class=\"pp-btn-ghost\" style=\"font-size:.76rem;padding:.22rem .55rem\">Clear</button></form>"
   ++ "</div></div>"
-  ++ notice_html ++ status_banner
-  ++ "<div id=\"erde-msgs\">" ++ msgs_html ++ "</div>"
+  ++ notice_html ++ "<div id=\"erde-banner-slot\">" ++ status_banner ++ "</div>"
+  ++ "<div id=\"erde-msgs\">" ++ msgs_html ++ live_card_html ++ "</div>"
+  ++ stream_conn_html
   ++ "<div class=\"erde-composer\">"
   ++ "<form id=\"erde-form\" method=\"post\" action=\"/erde/post\" hx-post=\"/erde/post\" hx-target=\"#erde-pane\" hx-optimistic=\"append:#erde-msgs\">"
   ++ "<textarea id=\"erde-prompt\" name=\"prompt\" rows=\"3\" placeholder=\"Ask Erde anything… (Ctrl+Enter to send)\" onkeydown=\"if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();this.form.requestSubmit();}\"></textarea>"
@@ -2158,8 +2181,82 @@ def pp_os_render_erde_pane ident notice_html =
   ++ "<button type=\"submit\" style=\"margin-top:.35rem\">Save Settings</button></form>"
   ++ "<div><strong style=\"font-size:.78rem\">Latest Tool Trace</strong>" ++ tr_html ++ "</div>"
   ++ "</div></details>"
-  ++ poll_script
   ++ "</div>"
+
+def pp_os_mp_part boundary target swap ctype trigger body =
+  let trig_hdr = if trigger == "" then "" else "HX-Trigger: " ++ trigger ++ "\r\n" in
+  "--" ++ boundary ++ "\r\n"
+  ++ "Content-Type: " ++ ctype ++ "\r\n"
+  ++ "Content-Length: " ++ int_to_bytes (bytes_len body) ++ "\r\n"
+  ++ "HX-Target: " ++ target ++ "\r\n"
+  ++ "HX-Swap: " ++ swap ++ "\r\n"
+  ++ trig_hdr
+  ++ "\r\n"
+  ++ body
+
+def pp_os_handle_erde_stream ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false true
+  else
+    let bnd = "pp-erde-stream" in
+    let ns = pp_os_erde_ns ident in
+    let th = erde_thread_load ns ident.name in
+    let is_busy = th.status == "pending" || th.status == "running" in
+    let mk_tr = fn t ->
+      match t with
+      | <"trace" | _k, lbl, det> ->
+          "<div class=\"erde-tool-chip is-done\"><span class=\"erde-tool-ic\">✓</span> <strong>"
+          ++ pp_os_html_esc lbl ++ "</strong><span class=\"erde-tool-sum\">"
+          ++ pp_os_html_esc det ++ "</span></div>"
+      | _ -> ""
+    in
+    let parts =
+      if is_busy then
+        let ph = if th.status_text != "" then th.status_text else "thinking…" in
+        let tools_h = bytes_join "" (list_map mk_tr th.trace) in
+        [
+          pp_os_mp_part bnd "#erde-live-phase" "textContent" "text/plain; charset=utf-8" "" ph;
+          pp_os_mp_part bnd "#erde-live-tools" "innerHTML" "text/html; charset=utf-8" "" tools_h
+        ]
+      else
+        let last_asst =
+          match list_rev th.messages with
+          | <"msg" | "assistant", txt> :: _ -> txt
+          | _ -> ""
+        in
+        let p_live =
+          if last_asst != "" then
+            let tools_h =
+              if th.trace == [] then ""
+              else "<div class=\"erde-live-tools\">" ++ bytes_join "" (list_map mk_tr th.trace) ++ "</div>"
+            in
+            let card =
+              "<div class=\"erde-msg is-agent\"><div class=\"erde-role\">Erde</div>"
+              ++ tools_h ++ "<div class=\"erde-txt\">" ++ pp_os_html_esc last_asst ++ "</div></div>"
+            in
+            pp_os_mp_part bnd "#erde-live" "outerHTML" "text/html; charset=utf-8" "" card
+          else
+            pp_os_mp_part bnd "#erde-live" "delete" "text/html; charset=utf-8" "" ""
+        in
+        let badge = if th.status == "error" then "error" else "ready" in
+        let banner =
+          if th.status == "error" then
+            "<div class=\"erde-banner is-err\"><strong>Worker error:</strong> "
+            ++ pp_os_html_esc (if th.status_text == "" then "Could not reach model." else th.status_text)
+            ++ " · <a href=\"/profile\">Configure API Key →</a></div>"
+          else ""
+        in
+        [
+          p_live;
+          pp_os_mp_part bnd "#erde-status-badge" "textContent" "text/plain; charset=utf-8" "" badge;
+          pp_os_mp_part bnd "#erde-banner-slot" "innerHTML" "text/html; charset=utf-8" "" banner;
+          pp_os_mp_part bnd "#erde-stream-conn" "delete" "text/html; charset=utf-8" "erde:done" ""
+        ]
+    in
+    let body = bytes_join "\r\n" parts ++ "\r\n--" ++ bnd ++ "--\r\n" in
+    tcvm_pricklypear_resp_new 200 [
+      <"Content-Type", "multipart/mixed; boundary=" ++ bnd>;
+      <"Cache-Control", "no-cache, no-store, no-transform">
+    ] body
 
 def pp_os_render_erde_page ident notice_html =
   if ident.id == "" then
@@ -6962,6 +7059,8 @@ def pp_os_try_static req =
         <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_theme_js>
     | path == "/static/htmx.min.js" ->
         <"some" | pp_os_with_cors req (tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=3600">] pp_htmx_js)>
+    | path == "/static/hx-multipart.js" ->
+        <"some" | pp_os_with_cors req (tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=3600">] pp_hx_multipart_js)>
     | path == "/static/hx-optimistic.js" ->
         <"some" | pp_os_with_cors req (tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_hx_optimistic_js)>
     | path == "/static/feedback.js" ->
@@ -7262,6 +7361,8 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_api_drive_reachable_blobs req ident
   | path == "/erde" && (meth == "GET" || meth == "HEAD") ->
       tcvm_pricklypear_resp_html 200 (pp_os_render_erde_page ident "")
+  | path == "/erde/stream" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_erde_stream ident
   | path == "/erde/post" && meth == "POST" ->
       pp_os_handle_erde_post req ident false
   | path == "/erde/clear" && meth == "POST" ->

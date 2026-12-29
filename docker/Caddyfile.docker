@@ -29,6 +29,17 @@
 
 {$PP_CADDY_SITE::80} {
 	import pp_security
+	@erde_stream path /erde/stream
+	handle @erde_stream {
+		forward_auth pricklypear:18080 {
+			uri /api/auth/check
+			copy_headers X-Pricklypear-User X-Pricklypear-Admin
+		}
+		reverse_proxy erde-worker:18087 {
+			header_up X-Real-IP {remote_host}
+			flush_interval -1
+		}
+	}
 	@drive_blobs path /api/drive/blobs/*
 	handle @drive_blobs {
 		reverse_proxy pricklypear-blobs:18086 {

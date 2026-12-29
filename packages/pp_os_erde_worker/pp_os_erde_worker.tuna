@@ -720,6 +720,123 @@ export def pp_os_erde_worker_fail_pending json_arg =
                <"message", jstr safe_msg>
              ]))
 
+def ew_msg_to_json m =
+  match m with
+  | <"msg" | role, content> -> jobj [<"role", jstr role>; <"content", jstr content>]
+  | _ -> jobj []
+
+def ew_trace_to_json t =
+  match t with
+  | <"trace" | kind, label, detail> -> jobj [<"kind", jstr kind>; <"label", jstr label>; <"detail", jstr detail>]
+  | _ -> jobj []
+
+def ew_tool_to_json td =
+  match td with
+  | <"tool_def" | name, desc, schema> ->
+      jobj [<"name", jstr name>; <"description", jstr desc>; <"input_schema", schema>]
+  | _ -> jobj []
+
+export def pp_os_erde_worker_status_json user =
+  let who = bytes_trim user in
+  if who == "" then
+    json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+  else
+    let ns = "erde/u/" ++ who in
+    let th = erde_thread_load ns who in
+    let pend = erde_thread_list_pending ns in
+    json_encode (jobj [
+      <"ok", jbool true>;
+      <"id", jstr th.id>;
+      <"status", jstr th.status>;
+      <"status_text", jstr th.status_text>;
+      <"seq", jint th.seq>;
+      <"pending_count", jint (list_len pend)>;
+      <"messages", jarr (list_map ew_msg_to_json th.messages)>;
+      <"trace", jarr (list_map ew_trace_to_json th.trace)>
+    ])
+
+export def pp_os_erde_worker_claim_json user =
+  let who = bytes_trim user in
+  if who == "" then
+    json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+  else
+    let ns = "erde/u/" ++ who in
+    match erde_thread_claim_next ns with
+    | <"none" |> ->
+        json_encode (jobj [<"ok", jbool true>; <"status", jstr "idle">])
+    | <"some" | tid, th> ->
+        (match ew_split_last_user th.messages with
+         | <"none" |> ->
+             let _ = erde_thread_fail ns tid "no pending user message found" in
+             json_encode (jobj [<"ok", jbool false>; <"status", jstr "error">; <"thread_id", jstr tid>; <"error", jstr "no pending user message found">])
+         | <"some" | hist, prompt> ->
+             let eff_raw_cfg =
+               match prim("store.get_root", ns ++ "/llm_cfg") with
+               | <true, _> -> erde_thread_get_llm_cfg ns
+               | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 32768>
+             in
+             (match ew_runtime_llm_cfg eff_raw_cfg with
+              | <"err" | reason> ->
+                  let _ = erde_thread_fail ns tid ("invalid LLM config: " ++ reason) in
+                  json_encode (jobj [<"ok", jbool false>; <"status", jstr "error">; <"thread_id", jstr tid>; <"error", jstr ("invalid LLM config: " ++ reason)>])
+              | <"ok" | _> ->
+                  let cfg_json =
+                    match eff_raw_cfg with
+                    | <"llm_cfg" | wire, base_url, model, key_name, max_tok> ->
+                        jobj [
+                          <"wire", jstr wire>;
+                          <"base_url", jstr base_url>;
+                          <"model", jstr model>;
+                          <"key_env", jstr key_name>;
+                          <"max_tokens", jint max_tok>
+                        ]
+                    | _ -> jobj []
+                  in
+                  let policy = erde_thread_get_policy ns (ew_default_policy_for who) in
+                  json_encode (jobj [
+                    <"ok", jbool true>;
+                    <"status", jstr "claimed">;
+                    <"thread_id", jstr tid>;
+                    <"prompt", jstr prompt>;
+                    <"history", jarr (list_map ew_msg_to_json hist)>;
+                    <"llm_cfg", cfg_json>;
+                    <"policy", jstr policy>;
+                    <"tools", jarr (list_map ew_tool_to_json pp_os_erde_tools)>
+                  ])))
+
+export def pp_os_erde_worker_trace_json json_arg =
+  match json_parse json_arg with
+  | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
+  | <"ok" | doc> ->
+      let who = bytes_trim (ew_str_or "user" doc "") in
+      let tid = bytes_trim (ew_str_or "thread_id" doc who) in
+      let kind = ew_str_or "kind" doc "tool" in
+      let label = ew_str_or "label" doc "" in
+      let detail = ew_str_or "detail" doc "" in
+      if who == "" then
+        json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+      else
+        let ok = erde_thread_append_trace ("erde/u/" ++ who) tid kind label detail in
+        json_encode (jobj [<"ok", jbool ok>])
+
+export def pp_os_erde_worker_finish_json json_arg =
+  match json_parse json_arg with
+  | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
+  | <"ok" | doc> ->
+      let who = bytes_trim (ew_str_or "user" doc "") in
+      let tid = bytes_trim (ew_str_or "thread_id" doc who) in
+      let kind = ew_str_or "kind" doc "ok" in
+      let text = ew_str_or "text" doc "" in
+      if who == "" then
+        json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+      else
+        let ns = "erde/u/" ++ who in
+        let ok =
+          if kind == "error" then erde_thread_fail ns tid (if text == "" then "Worker error" else text)
+          else erde_thread_complete ns tid (if text == "" then "(empty reply)" else text)
+        in
+        json_encode (jobj [<"ok", jbool ok>; <"thread_id", jstr tid>; <"kind", jstr kind>])
+
 export def pp_os_erde_worker_tick user =
   let who = if bytes_trim user == "" then "admin" else bytes_trim user in
   let ns = "erde/u/" ++ who in

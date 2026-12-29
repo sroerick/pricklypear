@@ -57,10 +57,11 @@ services:
       target: worker
     platform: linux/amd64
     restart: unless-stopped
-    # Isolated on worker-egress only (communicates with web strictly via CAS volume,
-    # never able to reach showcase or internal web HTTP ports over the network).
+    # Isolated on worker-egress + internal erde-stream-net (Caddy reverse-proxies
+    # /erde/stream only; worker still cannot reach pricklypear or showcase HTTP).
     networks:
       - worker-egress
+      - erde-stream-net
     depends_on:
       pricklypear:
         condition: service_healthy
@@ -142,6 +143,7 @@ services:
     networks:
       - core-net
       - showcase-net
+      - erde-stream-net
     depends_on:
       pricklypear:
         condition: service_healthy
@@ -274,6 +276,9 @@ networks:
     driver: bridge
   worker-egress:
     driver: bridge
+  erde-stream-net:
+    driver: bridge
+    internal: true
   showcase-net:
     driver: bridge
     internal: true
