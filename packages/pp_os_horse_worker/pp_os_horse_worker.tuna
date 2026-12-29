@@ -381,6 +381,24 @@ def ew_tool_tuna_eval user src =
          | <"ok" | val> -> <"ok" | ew_render_val val>
          | <"err" | e> -> <"err" | e>)
 
+def ew_tea_bases_of dnames =
+  let rec go xs acc =
+    match xs with
+    | [] -> acc
+    | d :: rest ->
+        if ew_ends_with "_view" d && bytes_len d > 5 then
+          go rest (bytes_slice d 0 (bytes_len d - 5) :: acc)
+        else go rest acc
+  in
+  go dnames []
+
+def rec ew_is_tea_entrypoint bases dname =
+  match bases with
+  | [] -> false
+  | b :: rest ->
+      if dname == b ++ "_init" || dname == b ++ "_update" || dname == b ++ "_view" || dname == b ++ "_merge" then true
+      else ew_is_tea_entrypoint rest dname
+
 def ew_tool_tuna_compile user src =
   let trimmed = bytes_trim src in
   if bytes_len trimmed == 0 then <"err" | "empty source">
@@ -393,14 +411,22 @@ def ew_tool_tuna_compile user src =
         | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
         | _ -> []
       in
-      let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") defs in
+      let all_dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") defs in
+      let tea_bases = ew_tea_bases_of all_dnames in
+      let target_defs =
+        if tea_bases == [] then defs
+        else list_filter (fn kv -> match kv with | <k, _> -> ew_is_tea_entrypoint tea_bases k | _ -> false) defs
+      in
+      let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") target_defs in
       let rec save xs idx urls =
         match xs with
         | [] ->
             let _ = ew_store_save idx_root idx in
             <"ok" | "compiled: " ++ bytes_join ", " (list_rev urls)>
         | <dname, fn_val> :: rest ->
-            let rec_obj = <"live_def" | dname, trimmed, fn_val> in
+            let is_tea_aux = ew_ends_with "_init" dname || ew_ends_with "_update" dname || ew_ends_with "_merge" dname in
+            let src_keep = if is_tea_aux then "" else trimmed in
+            let rec_obj = <"live_def" | dname, src_keep, fn_val> in
             (match ew_store_save ("live/" ++ user ++ "/def/" ++ dname) rec_obj with
              | <"ok" | dh> ->
                  let idx1 = kv_set dname dh idx in
@@ -413,8 +439,33 @@ def ew_tool_tuna_compile user src =
                          kv_del base idx1
                        else idx1
                      in
+                     let sroot = "data/u/" ++ user ++ "/app/" ++ base in
+                     let _ =
+                       match prim("store.get_root", sroot) with
+                       | <true, prev_h> ->
+                           (match prim("store.get", prev_h) with
+                            | <true, prev_raw> ->
+                                let prev_st =
+                                  match prev_raw with
+                                  | <"pp_tea_commit" | pst, _, _, _, _, _> -> pst
+                                  | _ -> prev_raw
+                                in
+                                let prev_ch =
+                                  match prev_raw with
+                                  | <"pp_tea_commit" | _, _, _, pch, _, _> -> pch
+                                  | _ -> ""
+                                in
+                                if prev_ch != dh then
+                                  let up_msg = { act = "upgrade"; val = "code"; body = ""; query = ""; user = user } in
+                                  let cval = <"pp_tea_commit" | prev_st, [prev_h], up_msg, dh, 0, "upgrade"> in
+                                  let _ = ew_store_save sroot cval in
+                                  <>
+                                else <>
+                            | _ -> <>)
+                       | _ -> <>
+                     in
                      <idx_clean, "/live/" ++ user ++ "/" ++ base ++ " (TEA " ++ dname ++ ")">
-                   else if not (ew_ends_with "_init" dname) && not (ew_ends_with "_update" dname) && not (ew_ends_with "_view" dname) then
+                   else if not is_tea_aux && not (ew_ends_with "_view" dname) then
                      let idx_clean =
                        if not (list_mem (dname ++ "_view") dnames) then
                          let _ = ew_tombstone_live_def user (dname ++ "_view") in
@@ -429,7 +480,7 @@ def ew_tool_tuna_compile user src =
              | <"err" | e> -> <"err" | e>)
         | _ :: rest -> save rest idx urls
       in
-      save defs cur_idx []
+      save target_defs cur_idx []
   | <false, err_msg> -> <"err" | "compile_error: " ++ ew_render_val err_msg>
   | _ -> <"err" | "compile_error">
 

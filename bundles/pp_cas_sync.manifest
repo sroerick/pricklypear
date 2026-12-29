@@ -1,8 +1,8 @@
 (package
   (name "pkg/pp_cas_sync")
   (version "0.1.0")
-  (root_hash "6654d74adfde8768dbd48c8e9b9828037e827fb2e80654ba7b75ba79738df316")
-  (spec_hash "8979b24e6013966b5cf38d6d37a7bf76c0beb833374592b203b6b41812280ce4")
-  (tpack_bytes 131111)
+  (root_hash "1d1495fab1c1d621ac51807e70c3d1a7fbef88edc7e77fea2a81273dbd5d746c")
+  (spec_hash "1e48b8b4d7cd99387b584fbaff13b21f2e715a0e895401f4b62fa4227240d75c")
+  (tpack_bytes 133106)
   (deps ("core/bytes" "9c4d84d8d7c13464035d8dca3fa04a92391fba614393e42cc5980d16deaed05f") ("core/std" "499af014beff1c76a0cb20ef6480ab5f05f9e7002c191bda9b5fb488b1845e3b"))
-  (defs ("pp_cas_sync_extract_refs" "a26916552efc251f289d006c1be9cf6d963db704ff911593d9c0d3ae437ef50f") ("pp_cas_sync_get_object" "772acc584732d06819e21bf60c6856d565a0a769085d46ff91fbb33df5da1d54") ("pp_cas_sync_get_object_b64" "d0eefc73789154235369faf17933b7d53325249c7f093f08d553e906c0e3b4c7") ("pp_cas_sync_is_hex64" "270a963a4b677f4af2ad7cc20e3428b83be26ff1be1cca40b85d47a0ef958d67") ("pp_cas_sync_object_refs" "c3cfa053c9669d4678a672dd7acb390eed18a86f9c12e8a77d97ba8c5ddea74a") ("pp_cas_sync_put_object_b64" "63624db340cbbf07452775c9581e9bffe458e033e5451b5e3195ada4afb31c0c") ("pp_cas_sync_put_object_raw" "32e40b6da57f70ef74ca89a7250a22551ae66e562d16cab093320d32ce98ddf5") ("pp_cas_sync_tpk3_decode" "b8ca072d9c919b4dbf3687b2a693133da393fcf93e76e6e82a7fee94ab80f8e6") ("pp_cas_sync_tpk3_encode" "c2716df255988bc42c6386942b2dff849b10fb60cbbcbcbfbbc7cb6e2e9f98bc")))
+  (defs ("pp_cas_sync_extract_refs" "33463d3ac70858ce266d216e4558664c82de6615b684c40501887d23675e6400") ("pp_cas_sync_get_object" "47f894c2f5802868f6e2ff232d92ae911958b6f812c286d53fabda594170dd68") ("pp_cas_sync_get_object_b64" "d78639d9f25c7733a899164fa67fe7e67b803cb98dd02a97f602620cc2d73295") ("pp_cas_sync_is_hex64" "270a963a4b677f4af2ad7cc20e3428b83be26ff1be1cca40b85d47a0ef958d67") ("pp_cas_sync_object_refs" "6cdf5fde4c9606fbf280623b0f416e33e43a78cff4bae44c498da03f76d01b05") ("pp_cas_sync_put_object_b64" "63624db340cbbf07452775c9581e9bffe458e033e5451b5e3195ada4afb31c0c") ("pp_cas_sync_put_object_raw" "32e40b6da57f70ef74ca89a7250a22551ae66e562d16cab093320d32ce98ddf5") ("pp_cas_sync_tpk3_decode" "b8ca072d9c919b4dbf3687b2a693133da393fcf93e76e6e82a7fee94ab80f8e6") ("pp_cas_sync_tpk3_encode" "dfc3cc20e980038d9e07a02ad9fb1f8b6def01ca8b4ab5aa871bee79914b0a54")))

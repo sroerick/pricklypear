@@ -1319,18 +1319,42 @@ def pp_os_clear_patch ident target =
            | <"ok" | _, _> -> <"ok" | t>
            | <"err" | e> -> <"err" | e>)
 
+def pp_os_tea_bases_of dnames =
+  let rec go xs acc =
+    match xs with
+    | [] -> acc
+    | d :: rest ->
+        if pp_os_ends_with "_view" d && bytes_len d > 5 then
+          go rest (bytes_slice d 0 (bytes_len d - 5) :: acc)
+        else go rest acc
+  in
+  go dnames []
+
+def pp_os_is_tea_entrypoint bases dname =
+  list_fold (fn acc b ->
+    acc || dname == b ++ "_init" || dname == b ++ "_update" || dname == b ++ "_view" || dname == b ++ "_merge"
+  ) false bases
+
 def pp_os_compile_program ident src =
   match pp_os_compile_defs_raw ident src with
   | <"err" | r> -> <"err" | r>
   | <"ok" | trimmed, defs> ->
-      let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") defs in
+      let all_dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") defs in
+      let tea_bases = pp_os_tea_bases_of all_dnames in
+      let target_defs =
+        if tea_bases == [] then defs
+        else list_filter (fn kv -> match kv with | <k, _> -> pp_os_is_tea_entrypoint tea_bases k | _ -> false) defs
+      in
+      let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") target_defs in
       let rec save_defs xs saved drops =
         match xs with
         | [] -> <"ok" | list_rev saved, drops>
         | <dname, fn_val> :: rest ->
-            let _ = pp_os_store_save (pp_os_live_src_root ident.name dname) (<"live_src" | dname, trimmed>) in
+            let is_tea_aux = pp_os_ends_with "_init" dname || pp_os_ends_with "_update" dname || pp_os_ends_with "_merge" dname in
+            let src_keep = if is_tea_aux then "" else trimmed in
+            let _ = if src_keep != "" then pp_os_store_save (pp_os_live_src_root ident.name dname) (<"live_src" | dname, src_keep>) else <"ok" | ""> in
             let _ = pp_os_maybe_apply_live_override ident dname fn_val in
-            let rec_obj = <"live_def" | dname, trimmed, fn_val> in
+            let rec_obj = <"live_def" | dname, src_keep, fn_val> in
             (match pp_os_store_save (pp_os_live_def_root ident.name dname) rec_obj with
              | <"ok" | dh> ->
                  let drops2 =
@@ -1377,7 +1401,7 @@ def pp_os_compile_program ident src =
              | <"err" | tag> -> <"err" | tag>)
         | _ :: rest -> save_defs rest saved drops
       in
-      (match save_defs defs [] [] with
+      (match save_defs target_defs [] [] with
        | <"err" | tag> -> <"err" | tag>
        | <"ok" | saved, drops> ->
            let merge_idx = fn idx ->

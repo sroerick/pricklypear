@@ -947,7 +947,6 @@ def build_personal_executable(
                 aname = str(app.get("name") or "").strip()
                 if aname and re.match(r"^[A-Za-z0-9._-]+$", aname):
                     live_roots.append(f"live/{user}/def/{aname}")
-                    live_roots.append(f"live/{user}/src/{aname}")
                     if aname.endswith("_view") and len(aname) > 5:
                         live_roots.append(f"data/u/{user}/app/{aname[:-5]}")
         qs = urllib.parse.urlencode({"roots": ",".join(sorted(set(live_roots)))})
