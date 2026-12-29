@@ -145,7 +145,7 @@ import "pkg/pp_docs" [
   pp_docs_search
 ]
 
-def pp_os_version = "0.10.0"
+def pp_os_version = "0.10.1"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -1039,7 +1039,9 @@ def pp_os_style =
   "<style>"
   ++ pp_os_theme_css
   ++ "*,*::before,*::after{box-sizing:border-box}"
-  ++ "body{font-family:var(--pp-font-mono);background:var(--pp-bg);color:var(--pp-text);margin:0;padding:1.25rem;line-height:1.5}"
+  ++ "html{overscroll-behavior-x:none}"
+  ++ "html.pp-embed .pp-os-bar{display:none!important}"
+  ++ "body{font-family:var(--pp-font-mono);background:var(--pp-bg);color:var(--pp-text);margin:0;padding:1.25rem;line-height:1.5;overscroll-behavior-x:none}"
   ++ "a{color:var(--pp-accent);text-decoration:none}a:hover{text-decoration:underline}"
   ++ ".pp-os-bar{display:flex;gap:.65rem;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--pp-border);padding-bottom:.75rem;margin-bottom:1.25rem;font-size:.9rem}"
   ++ ".pp-os-bar .brand{font-weight:700;color:var(--pp-ok);font-size:1.05rem;margin-right:.35rem}"
@@ -1161,6 +1163,7 @@ def pp_os_feedback_widget_tag ident active_path feedback_on =
 
 def pp_os_page_at_ext active_path title ident feedback_on body_html =
   "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+  ++ "<script>if(window.self!==window.top)document.documentElement.classList.add('pp-embed');</script>"
   ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
   ++ "<link rel=\"icon\" href=\"/favicon.ico\" type=\"image/svg+xml\">"
   ++ "<title>" ++ pp_os_html_esc title ++ " — Pricklypear OS</title>"
@@ -1180,7 +1183,8 @@ def pp_os_decorate_html_ext ident active_path feedback_on body =
   if bytes_contains body "pp-os-bar" then body
   else if bytes_contains body "</head>" && bytes_contains body "<body>" then
     let head_inject =
-      "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+      "<script>if(window.self!==window.top)document.documentElement.classList.add('pp-embed');</script>"
+      ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
       ++ "<link rel=\"icon\" href=\"/favicon.ico\" type=\"image/svg+xml\">"
       ++ pp_os_style ++ "<script src=\"/static/theme.js\" defer></script>" ++ pp_os_htmx_scripts ++ "</head>"
     in
@@ -1378,7 +1382,7 @@ def pp_os_inject_csrf csrf body =
   else
     let esc_c = pp_os_html_esc csrf in
     let with_meta =
-      if bytes_contains body "</head>" && not (bytes_contains body "name=\"pp-csrf\"") then
+      if bytes_contains body "</head>" && not (bytes_contains body "<meta name=\"pp-csrf\"") then
         bytes_replace "</head>" ("<meta name=\"pp-csrf\" content=\"" ++ esc_c ++ "\"></head>") body
       else body
     in
@@ -1739,7 +1743,7 @@ def pp_os_render_browser_pane req ident =
   let live_entries = if ident.id == "" then [] else pp_os_live_list ident.name in
   let docs_list = pp_docs_topics in
   let pkgs_list = pp_docs_packages in
-  -- Determine active pane-1 category ("docs", "live", or package name)
+  -- Determine active pane-1 category ("docs", "live", or package name) and drill-down depth (1/2/3)
   let active_cat =
     if q_raw != "" then "__search__"
     else if doc_q != "" then "docs"
@@ -1751,8 +1755,13 @@ def pp_os_render_browser_pane req ident =
        | _ -> "core/std")
     else "docs"
   in
+  let depth =
+    if def_q != "" || live_q != "" || (doc_q != "" && doc_q != "__list__") then "3"
+    else if q_raw != "" || pkg_q != "" || doc_q == "__list__" then "2"
+    else "1"
+  in
   let active_doc =
-    if active_cat == "docs" && doc_q == "" then "index" else doc_q
+    if active_cat == "docs" && (doc_q == "" || doc_q == "__list__") then "index" else doc_q
   in
   let mk_cat_link href label cnt is_act =
     let cls = if is_act then "br-item is-active" else "br-item" in
@@ -1768,8 +1777,8 @@ def pp_os_render_browser_pane req ident =
     ) pkgs_list)
   in
   let pane1_html =
-    "<div class=\"br-col\"><div class=\"br-col-h\">Packages &amp; Guides</div><div class=\"br-list\">"
-    ++ mk_cat_link "/browser?doc=index" "📖 Docs &amp; Guides" (list_len docs_list) (active_cat == "docs")
+    "<div class=\"br-col br-col-1\"><div class=\"br-col-h\"><span>Packages &amp; Guides</span></div><div id=\"br-list-1\" class=\"br-list\">"
+    ++ mk_cat_link "/browser?doc=__list__" "📖 Docs &amp; Guides" (list_len docs_list) (active_cat == "docs")
     ++ mk_cat_link "/browser?pkg=__live__" "⚡ My Live Apps" (list_len live_entries) (active_cat == "live" || active_cat == "__live__")
     ++ "<div class=\"br-sep\">Booted Packages</div>"
     ++ pkg_links
@@ -1804,7 +1813,7 @@ def pp_os_render_browser_pane req ident =
       bytes_join "" (list_map (fn dm ->
         match dm with
         | <"doc_meta" | slug, title, _summ> ->
-            let cls = if slug == active_doc then "br-item is-active" else "br-item" in
+            let cls = if slug == active_doc && doc_q != "__list__" then "br-item is-active" else "br-item" in
             "<a class=\"" ++ cls ++ "\" href=\"/browser?doc=" ++ pp_os_html_esc slug ++ "\" hx-get=\"/browser?doc=" ++ pp_os_html_esc slug ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
             ++ "<span>" ++ pp_os_html_esc title ++ "</span><span class=\"br-sub\">docs_read(\"" ++ pp_os_html_esc slug ++ "\")</span></a>"
         | _ -> ""
@@ -1839,11 +1848,29 @@ def pp_os_render_browser_pane req ident =
     else if active_cat == "live" || active_cat == "__live__" then "My Live Defs"
     else pp_os_html_esc active_cat
   in
+  let pane2_back =
+    "<a class=\"br-back\" href=\"/browser\" hx-get=\"/browser\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">← Packages</a>"
+  in
   let pane2_html =
-    "<div class=\"br-col\"><div class=\"br-col-h\">" ++ pane2_title ++ "</div><div class=\"br-list\">"
+    "<div class=\"br-col br-col-2\"><div class=\"br-col-h\">" ++ pane2_back ++ "<span>" ++ pane2_title ++ "</span></div><div id=\"br-list-2\" class=\"br-list\">"
     ++ pane2_inner ++ "</div></div>"
   in
   -- Pane 3: Inspector / Source / Docs
+  let pane3_back_href =
+    if active_cat == "docs" then "/browser?doc=__list__"
+    else if active_cat == "live" || active_cat == "__live__" then "/browser?pkg=__live__"
+    else if active_cat == "__search__" then "/browser?q=" ++ pp_os_html_esc q_raw
+    else "/browser?pkg=" ++ pp_os_html_esc active_cat
+  in
+  let pane3_back_lbl =
+    if active_cat == "docs" then "Guides"
+    else if active_cat == "live" || active_cat == "__live__" then "My Live Apps"
+    else if active_cat == "__search__" then "Results"
+    else active_cat
+  in
+  let pane3_back =
+    "<a class=\"br-back\" href=\"" ++ pane3_back_href ++ "\" hx-get=\"" ++ pane3_back_href ++ "\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">← " ++ pp_os_html_esc pane3_back_lbl ++ "</a>"
+  in
   let pane3_inner =
     if live_q != "" && ident.id != "" then
       (match pp_os_live_def_source ident.name live_q with
@@ -1907,20 +1934,26 @@ def pp_os_render_browser_pane req ident =
       ++ "<p class=\"muted\">Select any function in the middle column to inspect its exact Tuna source code and live Merkle hash.</p>"
   in
   let pane3_html =
-    "<div class=\"br-col br-detail\"><div class=\"br-col-h\">Inspector &amp; Source</div><div class=\"br-detail-in\">"
+    "<div class=\"br-col br-col-3 br-detail\"><div class=\"br-col-h\">" ++ pane3_back ++ "<span>Inspector &amp; Source</span></div><div class=\"br-detail-in\">"
     ++ pane3_inner ++ "</div></div>"
   in
   "<style>"
-  ++ "#pp-browser{display:flex;flex-direction:column;gap:.65rem;height:calc(100vh - 5.2rem);min-height:420px}"
-  ++ ".br-top{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;padding:.45rem .7rem}"
-  ++ ".br-top h1{margin:0;font-size:1rem;white-space:nowrap;margin-right:.35rem}"
-  ++ ".br-search{display:flex;gap:.35rem;flex:1 1 240px;margin:0;padding:0;background:none;border:none}"
-  ++ ".br-search input{margin:0;flex:1 1 auto;padding:.32rem .55rem;font-size:.84rem}"
-  ++ ".br-search button{padding:.32rem .72rem;font-size:.82rem}"
-  ++ ".br-grid{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:220px 265px 1fr;gap:.6rem}"
+  ++ "html,body{height:100%;margin:0;padding:0;overflow:hidden;overscroll-behavior-x:none}"
+  ++ "body{display:flex;flex-direction:column}"
+  ++ ".pp-os-bar{flex:0 0 auto;margin:0!important;border-radius:0!important;border-left:0;border-right:0;border-top:0}"
+  ++ ".pp-main{flex:1 1 auto;min-height:0;max-width:none!important;width:100%;margin:0!important;padding:0!important;display:flex;flex-direction:column;overflow:hidden}"
+  ++ "#pp-browser{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:.5rem;padding:.55rem;overflow:hidden;background:var(--pp-bg)}"
+  ++ ".br-top{flex:0 0 auto;display:flex;align-items:center;gap:.45rem;flex-wrap:wrap;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;padding:.38rem .6rem}"
+  ++ ".br-top h1{margin:0;font-size:.92rem;white-space:nowrap;margin-right:.2rem}"
+  ++ ".br-search{display:flex;gap:.3rem;flex:1 1 160px;margin:0;padding:0;background:none;border:none}"
+  ++ ".br-search input{margin:0;flex:1 1 auto;min-width:0;padding:.28rem .5rem;font-size:.82rem}"
+  ++ ".br-search button{padding:.28rem .62rem;font-size:.8rem;white-space:nowrap}"
+  ++ ".br-grid{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:210px 255px 1fr;gap:.5rem;overflow:hidden}"
   ++ ".br-col{display:flex;flex-direction:column;min-height:0;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;overflow:hidden}"
-  ++ ".br-col-h{flex:0 0 auto;padding:.42rem .65rem;font-size:.74rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--pp-muted);border-bottom:1px solid var(--pp-border);background:var(--pp-bg)}"
-  ++ ".br-list{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.3rem;display:flex;flex-direction:column;gap:.16rem}"
+  ++ ".br-col-h{flex:0 0 auto;display:flex;align-items:center;gap:.45rem;padding:.38rem .6rem;font-size:.72rem;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:var(--pp-muted);border-bottom:1px solid var(--pp-border);background:var(--pp-bg)}"
+  ++ ".br-back{display:none;color:var(--pp-accent);font-size:.76rem;font-weight:600;text-transform:none;letter-spacing:0;text-decoration:none;white-space:nowrap;padding:.1rem .35rem;border-radius:4px;border:1px solid var(--pp-border);background:var(--pp-surface)}"
+  ++ ".br-back:hover{background:var(--pp-surface-2);text-decoration:none}"
+  ++ ".br-list{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:.3rem;display:flex;flex-direction:column;gap:.16rem}"
   ++ ".br-sep{font-size:.68rem;text-transform:uppercase;letter-spacing:.04em;color:var(--pp-muted);padding:.45rem .45rem .2rem}"
   ++ ".br-item{display:flex;flex-direction:column;gap:.08rem;padding:.34rem .5rem;border-radius:6px;color:var(--pp-text);font-size:.81rem;text-decoration:none;border:1px solid transparent}"
   ++ ".br-item:hover{background:var(--pp-surface-2);text-decoration:none}"
@@ -1928,23 +1961,30 @@ def pp_os_render_browser_pane req ident =
   ++ ".br-item>span:first-child{display:flex;justify-content:space-between;align-items:center;gap:.35rem}"
   ++ ".br-cnt{font-size:.7rem;color:var(--pp-muted);margin-left:auto}"
   ++ ".br-sub{font-size:.71rem;color:var(--pp-muted);font-family:var(--pp-font-mono);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
-  ++ ".br-detail-in{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.75rem .9rem}"
+  ++ ".br-detail-in{flex:1 1 auto;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:.75rem .85rem}"
   ++ ".br-meta{display:flex;flex-wrap:wrap;gap:.35rem;margin-bottom:.5rem}"
   ++ ".br-sig{margin:.35rem 0 .65rem;padding:.38rem .55rem;background:var(--pp-bg);border:1px solid var(--pp-border);border-radius:6px;font-size:.82rem}"
-  ++ ".br-src,.br-doc{margin:.4rem 0 0;padding:.75rem;font-size:.81rem;line-height:1.5;white-space:pre-wrap;word-break:break-word}"
+  ++ ".br-src,.br-doc{margin:.4rem 0 0;padding:.7rem;font-size:.8rem;line-height:1.5;white-space:pre-wrap;word-break:break-word}"
   ++ ".br-empty{padding:1rem;color:var(--pp-muted);font-size:.85rem}"
-  ++ "@media (max-width:860px){#pp-browser{height:auto}.br-grid{grid-template-columns:1fr}.br-col{max-height:360px}}"
+  ++ "@media (max-width:760px){.br-grid{grid-template-columns:1fr}.br-col{display:none}#pp-browser[data-depth=\"1\"] .br-col-1,#pp-browser[data-depth=\"2\"] .br-col-2,#pp-browser[data-depth=\"3\"] .br-col-3{display:flex;flex:1 1 auto;min-height:0}.br-back{display:inline-flex;align-items:center}.br-top .pp-btn-ghost{display:none}}"
   ++ "</style>"
-  ++ "<div id=\"pp-browser\">"
+  ++ "<div id=\"pp-browser\" data-depth=\"" ++ depth ++ "\">"
   ++ "<div class=\"br-top\">"
-  ++ "<h1>System Browser</h1>"
+  ++ "<h1>Browser</h1>"
   ++ "<form class=\"br-search\" method=\"get\" action=\"/browser\" hx-get=\"/browser\" hx-target=\"#pp-browser\" hx-swap=\"outerHTML\" hx-push-url=\"true\">"
-  ++ "<input name=\"q\" value=\"" ++ pp_os_html_esc q_raw ++ "\" placeholder=\"Search functions, packages, docs, live apps…\" autocomplete=\"off\">"
+  ++ "<input name=\"q\" value=\"" ++ pp_os_html_esc q_raw ++ "\" placeholder=\"Search functions, packages, docs…\" autocomplete=\"off\">"
   ++ "<button type=\"submit\">Search</button>"
   ++ "</form>"
   ++ "<a class=\"pp-btn-ghost\" href=\"/api/browser\" target=\"_blank\">JSON API</a>"
   ++ "</div>"
   ++ "<div class=\"br-grid\">" ++ pane1_html ++ pane2_html ++ pane3_html ++ "</div>"
+  ++ "<script>(function(){"
+  ++ "if(!window.__ppBrScrollHooked){window.__ppBrScrollHooked=true;window.__ppBrScroll={l1:0,l2:0};"
+  ++ "function saveS(){var l1=document.getElementById('br-list-1'),l2=document.getElementById('br-list-2');if(l1)window.__ppBrScroll.l1=l1.scrollTop;if(l2)window.__ppBrScroll.l2=l2.scrollTop;}"
+  ++ "function restS(){var l1=document.getElementById('br-list-1'),l2=document.getElementById('br-list-2');if(l1&&window.__ppBrScroll.l1)l1.scrollTop=window.__ppBrScroll.l1;if(l2&&window.__ppBrScroll.l2)l2.scrollTop=window.__ppBrScroll.l2;}"
+  ++ "document.addEventListener('htmx:before:swap',saveS);"
+  ++ "document.addEventListener('htmx:after:swap',function(){restS();requestAnimationFrame(restS);});"
+  ++ "}})();</script>"
   ++ "</div>"
 
 def pp_os_handle_browser req ident =
@@ -2711,15 +2751,20 @@ def pp_os_render_erde_pane ident notice_html =
     else "<div class=\"erde-tools-list\">" ++ bytes_join "" (list_map mk_tr_html th.trace) ++ "</div>"
   in
   let st_lbl =
-    if th.status == "pending" || th.status == "running" then "thinking…"
+    if th.status == "pending" then "connecting…"
+    else if th.status == "running" then "running…"
     else if th.status == "error" then "error"
     else "ready"
   in
   let live_card_html =
     if is_busy then
+      let init_phase =
+        if th.status == "pending" || th.status_text == "" || th.status_text == "Queued for assistant..." then "connecting…"
+        else th.status_text
+      in
       "<div id=\"erde-live\" class=\"erde-msg is-agent is-streaming\">"
       ++ "<div class=\"erde-role\"><span class=\"erde-av is-live\"></span>Erde <span id=\"erde-live-phase\" class=\"erde-phase\">"
-      ++ pp_os_html_esc (if th.status_text != "" then th.status_text else "thinking…")
+      ++ pp_os_html_esc init_phase
       ++ "</span></div>"
       ++ "<div id=\"erde-live-body\" class=\"erde-live-body\"></div>"
       ++ "</div>"
@@ -2871,7 +2916,7 @@ def pp_os_render_erde_pane ident notice_html =
   ++ "function bindScroll(){var sc=document.getElementById('erde-scroll');if(sc&&!sc.dataset.ppScBound){sc.dataset.ppScBound='1';window.__ppErdePinned=true;sc.addEventListener('scroll',function(){window.__ppErdePinned=(sc.scrollHeight-sc.scrollTop-sc.clientHeight)<80;},{passive:true});}}"
   ++ "function scrollBottom(force){var sc=document.getElementById('erde-scroll');if(sc&&(force||window.__ppErdePinned!==false))sc.scrollTop=sc.scrollHeight;var ths=document.querySelectorAll('#erde-live-body .erde-think-txt');var th=ths.length?ths[ths.length-1]:null;if(th&&th.scrollHeight>th.clientHeight&&(th.scrollHeight-th.scrollTop-th.clientHeight)<90)th.scrollTop=th.scrollHeight;}"
   ++ "function ensureStream(){var c=document.getElementById('erde-stream-conn');if(c&&window.htmx&&(!c._htmx||!c._htmx.multipart)){try{window.htmx.ajax('GET',c.getAttribute('hx-multipart:connect')||'/erde/stream',{source:c});}catch(_){}}}"
-  ++ "function pinApp(u,slug,btn){var parts=u.split('/');var owner=parts[2]||'';var name=slug.replace(/[-_]+/g,' ').replace(/\\b\\w/g,function(c){return c.toUpperCase();});btn.disabled=true;btn.textContent='Pinning…';var hdrs={'Content-Type':'application/json'};var cm=document.querySelector('meta[name=\"pp-csrf\"]');if(cm&&cm.content)hdrs['X-CSRF-Token']=cm.content;fetch('/api/apps/install',{method:'POST',credentials:'include',headers:hdrs,body:JSON.stringify({branch:owner+'/personal',slug:slug,name:name,url:u,subtitle:'Live app',desktop:'Workspace',kind:'live'})}).then(function(r){return r.json().catch(function(){return null;}).then(function(d){return {ok:r.ok&&d&&d.ok,err:(d&&d.error)||r.status};});}).then(function(res){if(res.ok){btn.textContent='✓ In Menu';btn.classList.add('is-pinned');window.__ppErdeAction({action:'open_pane',url:u,slug:slug,name:name,subtitle:'Live app',desktop:'Workspace',install:true});}else{btn.disabled=false;btn.textContent='+ Pin to Menu (err)';}}).catch(function(){btn.disabled=false;btn.textContent='+ Pin to Menu';});}"
+  ++ "function pinApp(u,slug,btn){var parts=u.split('/');var owner=parts[2]||'';var name=slug.replace(/[-_]+/g,' ').replace(/\\b\\w/g,function(c){return c.toUpperCase();});btn.disabled=true;btn.textContent='Pinning…';var hdrs={'Content-Type':'application/json'};var cm=document.querySelector('meta[name=\"pp-csrf\"]');var ci=document.querySelector('input[name=\"csrf\"]');var tok=(cm&&cm.content)||(ci&&ci.value)||'';if(tok)hdrs['X-CSRF-Token']=tok;fetch('/api/apps/install',{method:'POST',credentials:'include',headers:hdrs,body:JSON.stringify({branch:owner+'/personal',slug:slug,name:name,url:u,subtitle:'Live app',desktop:'Workspace',kind:'live'})}).then(function(r){return r.json().catch(function(){return null;}).then(function(d){return {ok:r.ok&&d&&d.ok,err:(d&&d.error)||r.status};});}).then(function(res){if(res.ok){btn.textContent='✓ In Menu';btn.classList.add('is-pinned');window.__ppErdeAction({action:'open_pane',url:u,slug:slug,name:name,subtitle:'Live app',desktop:'Workspace',install:true});}else{btn.disabled=false;btn.textContent='+ Pin to Menu';btn.title='Pin failed: '+String(res.err||'error');}}).catch(function(){btn.disabled=false;btn.textContent='+ Pin to Menu';});}"
   ++ "function enhanceMsgs(){document.querySelectorAll('#erde-msgs .erde-msg.is-agent').forEach(function(card){if(card.id==='erde-live'||card.dataset.ppEnh==='1')return;var ts=card.querySelectorAll('.erde-txt');if(!ts.length)return;card.dataset.ppEnh='1';var allRaw='';ts.forEach(function(t){var raw=t.textContent||'';allRaw+='\\n'+raw;t.innerHTML=fmtMd(raw);});var m=allRaw.match(/\\/(?:live\\/[a-z0-9._-]+\\/[a-z0-9_-]+|notes\\/[a-z0-9_-]+)/gi);if(!m||!m.length)return;var seen={},row=document.createElement('div');row.className='erde-open-row';m.forEach(function(u){if(seen[u])return;seen[u]=1;var slug=u.split('/').pop();var b=document.createElement('button');b.type='button';b.className='erde-open-btn';b.textContent='Open '+u+' in pane ↗';b.onclick=function(){window.__ppErdeAction({action:'open_pane',url:u,slug:slug,name:slug,install:u.indexOf('/live/')===0});};row.appendChild(b);if(u.indexOf('/live/')===0){var p=document.createElement('button');p.type='button';p.className='erde-open-btn';p.textContent='+ Pin to Menu';p.onclick=function(){pinApp(u,slug,p);};row.appendChild(p);}});card.appendChild(row);});}"
   ++ "function wireComposer(){var ta=document.getElementById('erde-prompt');if(ta&&!ta.dataset.ppBound){ta.dataset.ppBound='1';var grow=function(){ta.style.height='auto';ta.style.height=Math.min(160,Math.max(24,ta.scrollHeight))+'px';};ta.addEventListener('input',grow);ta.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(ta.value.trim())ta.form.requestSubmit();}});grow();}var sb=document.getElementById('erde-settings-btn'),dr=document.getElementById('erde-settings-drawer');if(sb&&dr&&!sb.dataset.ppBound){sb.dataset.ppBound='1';sb.onclick=function(){var show=dr.hasAttribute('hidden');if(show)dr.removeAttribute('hidden');else dr.setAttribute('hidden','');sb.classList.toggle('is-open',show);};}document.querySelectorAll('.erde-chip').forEach(function(c){if(c.dataset.ppBound)return;c.dataset.ppBound='1';c.onclick=function(){var ta2=document.getElementById('erde-prompt');if(ta2){ta2.value=c.getAttribute('data-prompt')||'';ta2.form.requestSubmit();}};});}"
   ++ "bindScroll();enhanceMsgs();wireComposer();scrollBottom(true);setTimeout(ensureStream,60);"
@@ -3977,6 +4022,11 @@ def pp_os_branch_fork_op ident owner name parent_owner parent_name =
 
 def pp_os_app_install_op ident bo bn doc =
   let _ = pp_os_ensure_system_main_seeded <> in
+  let _ =
+    if ident.id != "" && bo == ident.name && bn == "personal" && not (pp_os_branch_exists bo bn) then
+      let _ = pp_os_ensure_branch bo bn ident.name (<"some" | <"ref" | "system", "main">>) in <>
+    else <>
+  in
   if ident.id == "" then <"err" | "unauthorized">
   else if not (pp_os_branch_ref_valid bo bn) then <"err" | "invalid_branch_name">
   else if not (pp_os_branch_can_write ident bo) then
@@ -5498,6 +5548,9 @@ def pp_os_filmstrip_showcase_js =
     "      b.onclick = function(){ openOrFocus(app.slug); };";
     "      railAppsEl.appendChild(b);";
     "    });";
+    "    var cDesk = document.getElementById('fs-cnt-desktops'); if (cDesk) cDesk.textContent = String(desktops.length);";
+    "    var cOpen = document.getElementById('fs-cnt-open'); if (cOpen) cOpen.textContent = String(d.panes.length);";
+    "    var cApps = document.getElementById('fs-cnt-apps'); if (cApps) cApps.textContent = String(catalog.length);";
     "  }";
     "  function renderTopTabs(){";
     "    var spEl = document.getElementById('fs-top-desk');";
@@ -5622,7 +5675,24 @@ def pp_os_filmstrip_showcase_js =
     "  var railFbPop = document.getElementById('fs-rail-feedback'); if (railFbPop) railFbPop.onclick = function(){ if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback(); };";
     "  var railPal = document.getElementById('fs-rail-pal'); if (railPal) railPal.onclick = openPalette;";
     "  var openPal = document.getElementById('fs-open-pal'); if (openPal) openPal.onclick = openPalette;";
-    "  var addDeskBtn = document.getElementById('fs-add-desk'); if (addDeskBtn) addDeskBtn.onclick = addDesktop;";
+    "  var addDeskBtn = document.getElementById('fs-add-desk'); if (addDeskBtn) addDeskBtn.onclick = function(e){ e.stopPropagation(); addDesktop(); };";
+    "  (function wireRailCollapse(){";
+    "    var KEY = 'pp_fs_rail_sec_v1'; var st = {};";
+    "    try { st = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch(_) { st = {}; }";
+    "    document.querySelectorAll('.fs-rail-sec[data-sec]').forEach(function(sec){";
+    "      var k = sec.getAttribute('data-sec');";
+    "      if (st[k]) sec.classList.add('is-sec-collapsed');";
+    "      var btn = sec.querySelector('.fs-rail-toggle');";
+    "      if (!btn) return;";
+    "      btn.setAttribute('aria-expanded', sec.classList.contains('is-sec-collapsed') ? 'false' : 'true');";
+    "      btn.onclick = function(){";
+    "        var col = sec.classList.toggle('is-sec-collapsed');";
+    "        btn.setAttribute('aria-expanded', col ? 'false' : 'true');";
+    "        st[k] = col ? 1 : 0;";
+    "        try { localStorage.setItem(KEY, JSON.stringify(st)); } catch(_) {}";
+    "      };";
+    "    });";
+    "  })();";
     "  var brSel = document.getElementById('fs-branch-select');";
     "  if (brSel) brSel.onchange = async function(){";
     "    var nextBr = brSel.value;";
@@ -5728,6 +5798,7 @@ def pp_os_filmstrip_showcase_js =
 
 def pp_os_filmstrip_showcase_css =
   "<style>"
+  ++ "html,body{overscroll-behavior-x:none;overscroll-behavior:none}"
   ++ "body{padding:0;height:100vh;display:flex;flex-direction:column;overflow:hidden;background:var(--pp-bg-deep);color:var(--pp-text)}"
   ++ ".fs-topbar{height:40px;flex:0 0 40px;display:flex;align-items:center;gap:.5rem;padding:0 .65rem;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);font-size:.82rem}"
   ++ ".fs-brand{font-weight:700;color:var(--pp-ok);white-space:nowrap;text-decoration:none}"
@@ -5750,7 +5821,15 @@ def pp_os_filmstrip_showcase_css =
   ++ "#fs-os-rail.is-collapsed{width:48px;flex:0 0 48px;padding:.45rem .35rem}"
   ++ "#fs-os-rail.is-collapsed .fs-rlbl,#fs-os-rail.is-collapsed .fs-rcnt,#fs-os-rail.is-collapsed .fs-rail-hdr span,#fs-os-rail.is-collapsed .fs-rail-x,#fs-os-rail.is-collapsed .fs-wchip,#fs-os-rail.is-collapsed .fs-rail-empty{display:none}"
   ++ ".fs-rail-sec{display:flex;flex-direction:column;gap:.25rem}"
-  ++ ".fs-rail-hdr{display:flex;justify-content:space-between;align-items:center;font-size:.68rem;text-transform:uppercase;letter-spacing:.06em;color:var(--pp-muted);padding:0 .25rem}"
+  ++ ".fs-rail-sec.is-sec-collapsed .fs-rail-body{display:none}"
+  ++ ".fs-rail-hdr{display:flex;justify-content:space-between;align-items:center;gap:.25rem;font-size:.68rem;text-transform:uppercase;letter-spacing:.06em;color:var(--pp-muted);padding:0 .15rem}"
+  ++ ".fs-rail-toggle{flex:1 1 auto;display:flex;align-items:center;gap:.3rem;background:none;border:0;color:var(--pp-muted);font-size:.68rem;font-weight:700;text-transform:uppercase;letter-spacing:.06em;padding:.18rem .15rem;cursor:pointer;text-align:left;font-family:inherit;border-radius:4px}"
+  ++ ".fs-rail-toggle:hover{color:var(--pp-text);background:var(--pp-surface-2)}"
+  ++ ".fs-rail-chev{display:inline-block;width:10px;text-align:center;transition:transform .12s ease;font-size:.7rem}"
+  ++ ".fs-rail-sec.is-sec-collapsed .fs-rail-chev{transform:rotate(-90deg)}"
+  ++ ".fs-rail-scnt{margin-left:auto;font-size:.66rem;opacity:.75;background:var(--pp-bg);border:1px solid var(--pp-border);border-radius:999px;padding:0 .35rem}"
+  ++ "#fs-os-rail.is-collapsed .fs-rail-toggle,#fs-os-rail.is-collapsed .fs-rail-scnt{display:none}"
+  ++ "#fs-os-rail.is-collapsed .fs-rail-sec.is-sec-collapsed .fs-rail-body{display:block}"
   ++ ".fs-rail-add{background:none;border:1px solid var(--pp-border);color:var(--pp-muted);border-radius:4px;padding:0 .35rem;font-size:.75rem;cursor:pointer;line-height:1.3}"
   ++ ".fs-rail-add:hover{color:#fff;border-color:var(--pp-accent)}"
   ++ ".fs-rail-item{display:flex;align-items:center;gap:.45rem;width:100%;text-align:left;background:transparent;color:#c9d1d9;border:1px solid transparent;border-radius:6px;padding:.3rem .45rem;font-size:.78rem;cursor:pointer;font-family:inherit;font-weight:500}"
@@ -5769,7 +5848,7 @@ def pp_os_filmstrip_showcase_css =
   ++ ".fs-rail-x:hover{color:var(--pp-err)}"
   ++ ".fs-rail-empty{font-size:.74rem;color:var(--pp-muted);padding:.2rem .4rem;font-style:italic}"
   ++ ".fs-rail-foot{margin-top:auto;padding-top:.5rem;border-top:1px solid var(--pp-border);display:flex;flex-direction:column;gap:.25rem}"
-  ++ "#fs-stage{flex:1 1 auto;min-width:0;display:flex;gap:8px;padding:8px;overflow-x:auto;overflow-y:hidden;scroll-behavior:smooth;scroll-snap-type:x proximity}"
+  ++ "#fs-stage{flex:1 1 auto;min-width:0;display:flex;gap:8px;padding:8px;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:none;overscroll-behavior:none;scroll-behavior:smooth;scroll-snap-type:x proximity}"
   ++ "#fs-empty-desk{flex:1 1 auto;display:none;flex-direction:column;align-items:center;justify-content:center;color:var(--pp-muted);gap:.6rem;border:1px dashed var(--pp-border);border-radius:10px}"
   ++ ".fs-pane{flex:1 0 auto;height:100%;display:flex;flex-direction:column;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;overflow:hidden;scroll-snap-align:start;transition:width .16s ease,flex-basis .16s ease}"
   ++ ".fs-pane[data-width=full]{flex:0 0 100%;width:100%;min-width:100%}"
@@ -5936,9 +6015,9 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ "</div></header>"
   ++ "<div class=\"fs-shell\">"
   ++ "<nav id=\"fs-os-rail\" aria-label=\"Pricklypear OS Rail\">"
-  ++ "<div class=\"fs-rail-sec\"><div class=\"fs-rail-hdr\"><span>Virtual Desktops</span><button type=\"button\" id=\"fs-add-desk\" class=\"fs-rail-add\" title=\"New Virtual Desktop\">+</button></div><div id=\"fs-rail-desktops\"></div></div>"
-  ++ "<div class=\"fs-rail-sec\"><div class=\"fs-rail-hdr\"><span>Open Panes</span></div><div id=\"fs-rail-open\"></div></div>"
-  ++ "<div class=\"fs-rail-sec\"><div class=\"fs-rail-hdr\"><span>Apps</span></div><div id=\"fs-rail-apps\"></div></div>"
+  ++ "<div class=\"fs-rail-sec\" data-sec=\"desktops\"><div class=\"fs-rail-hdr\"><button type=\"button\" class=\"fs-rail-toggle\" aria-expanded=\"true\"><span class=\"fs-rail-chev\">▾</span><span>Virtual Desktops</span><span id=\"fs-cnt-desktops\" class=\"fs-rail-scnt\">0</span></button><button type=\"button\" id=\"fs-add-desk\" class=\"fs-rail-add\" title=\"New Virtual Desktop\">+</button></div><div id=\"fs-rail-desktops\" class=\"fs-rail-body\"></div></div>"
+  ++ "<div class=\"fs-rail-sec\" data-sec=\"open\"><div class=\"fs-rail-hdr\"><button type=\"button\" class=\"fs-rail-toggle\" aria-expanded=\"true\"><span class=\"fs-rail-chev\">▾</span><span>Open Panes</span><span id=\"fs-cnt-open\" class=\"fs-rail-scnt\">0</span></button></div><div id=\"fs-rail-open\" class=\"fs-rail-body\"></div></div>"
+  ++ "<div class=\"fs-rail-sec\" data-sec=\"apps\"><div class=\"fs-rail-hdr\"><button type=\"button\" class=\"fs-rail-toggle\" aria-expanded=\"true\"><span class=\"fs-rail-chev\">▾</span><span>Apps</span><span id=\"fs-cnt-apps\" class=\"fs-rail-scnt\">0</span></button></div><div id=\"fs-rail-apps\" class=\"fs-rail-body\"></div></div>"
   ++ "<div class=\"fs-rail-foot\">"
   ++ "<button type=\"button\" id=\"fs-rail-erde\" class=\"fs-rail-item\"><span class=\"fs-rnum\">E</span><span class=\"fs-rlbl\">Erde Agent Pane</span></button>"
   ++ rail_fb_btn

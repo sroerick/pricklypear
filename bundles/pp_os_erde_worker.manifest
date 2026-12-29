@@ -1,7 +1,7 @@
 (package
   (name "pkg/pp_os_erde_worker")
-  (version "0.10.0")
-  (root_hash "9d042745eea8a8cf95699166d94a278cd9f8d5ffa2c81f7c3a777481935e529d")
+  (version "0.10.1")
+  (root_hash "756a2f41340de65702835f2e36464ad9150fca1a1a3de5226643aa9376e14733")
   (spec_hash "08dac3740375ce2104b43d9602986ecee8cf9366c99d06280a55698980d960cb")
   (tpack_bytes 1686061)
   (deps ("core/json" "33765ce4260e63dd3896ff2c715bbe02f118ffea166d8c96243448dcd9e4a0da") ("core/std" "499af014beff1c76a0cb20ef6480ab5f05f9e7002c191bda9b5fb488b1845e3b") ("pkg/pp_bugs" "cae1bfc106f2100c12c138aa02627c9be403068a783c3b9e77b99bdc4ec7ca12") ("pkg/pp_docs" "7bf22d8736381d7a2ae9d222e2d83a10322bfdf0377654e5d43e7d0f434f8828") ("pkg/tcvm_erde_runner" "ae7df13d3290a5b038bc633fafe13f43e72e220aae71a12f6f4441b841be7e8a") ("pkg/tcvm_erde_thread" "6b8742abb634d937b1f1ebeb88ee8c33a5559f00c5ef3393709c86088ab44d56") ("pkg/tcvm_pp_notes" "7ab3266877d95a2a80be839dbb906e09ddac239f58d6d27e1ce5daddaa531c53"))

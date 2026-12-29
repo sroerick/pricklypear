@@ -56,7 +56,7 @@ VAULT_KEY_PATH = os.environ.get("PP_VAULT_KEY", "/etc/pricklypear/vault.key")
 LLM_ENV_PATH = os.environ.get("PP_LLM_ENV", "/etc/pricklypear/llm.env")
 WORKER_BIND = os.environ.get("PP_WORKER_BIND", "127.0.0.1")
 WORKER_PORT = int(os.environ.get("PP_WORKER_PORT", "18087"))
-WORKER_INTERVAL = max(1.0, float(os.environ.get("PP_WORKER_INTERVAL", "5")))
+WORKER_INTERVAL = max(0.25, float(os.environ.get("PP_WORKER_INTERVAL", "0.5")))
 STREAM_BOUNDARY = "pp-erde-stream"
 
 ALLOWED_LLM_HOSTS = frozenset({
@@ -405,6 +405,131 @@ def _read_tpack_header_and_sha(path: str) -> tuple[str, str]:
     return data[12:44].hex(), hashlib.sha256(data).hexdigest()
 
 
+_INTEGRITY_CACHE_LOCK = threading.Lock()
+_INTEGRITY_CACHE: dict[str, tuple[tuple, dict[str, str]]] = {}
+
+
+def _cas_root_filename(rname: str) -> str:
+    return rname.replace("/", "_2f") + ".root"
+
+
+def _cas_read_root_hash(store_dir: str, rname: str) -> str | None:
+    p = os.path.join(store_dir, "roots", _cas_root_filename(rname))
+    try:
+        raw = _read_regular_nofollow(p, max_bytes=256).decode("ascii", errors="strict").strip()
+    except Exception:
+        return None
+    return raw if HEX64_RE.fullmatch(raw) else None
+
+
+def _cas_read_root_tpk3(store_dir: str, rname: str) -> tuple[str, int, list[tuple]] | None:
+    rh = _cas_read_root_hash(store_dir, rname)
+    if not rh:
+        return None
+    cp = os.path.join(store_dir, "chunks", rh[:2], f"{rh}.tpack")
+    try:
+        data = _read_regular_nofollow(cp, max_bytes=4 * 1024 * 1024)
+        rid, hdr, nodes = _parse_tpk3(data, verify_merkle=True)
+    except Exception:
+        return None
+    if hdr.hex() != rh:
+        return None
+    return rh, rid, nodes
+
+
+def _tpk3_decode_str_list(nodes: list[tuple], nid: int, max_items: int = 128) -> list[str] | None:
+    out: list[str] = []
+    cur = nid
+    for _ in range(max_items):
+        nd = nodes[cur]
+        if nd[0] == "l":
+            return out
+        if nd[0] != "f":
+            return None
+        b = _tpk3_decode_bytes(nodes, nd[1])
+        if b is None:
+            return None
+        out.append(b.decode("utf-8", errors="strict"))
+        cur = nd[2]
+    return out
+
+
+def _cas_read_pending(store_dir: str, user: str) -> list[str] | None:
+    res = _cas_read_root_tpk3(store_dir, f"erde/u/{user}/pending")
+    if res is None:
+        return []
+    _, rid, nodes = res
+    return _tpk3_decode_str_list(nodes, rid)
+
+
+def _cas_read_active_tid(store_dir: str, user: str) -> str:
+    res = _cas_read_root_tpk3(store_dir, f"erde/u/{user}/sessions")
+    if res is None:
+        return user
+    _, rid, nodes = res
+    top = nodes[rid]
+    if top[0] != "f" or _tpk3_decode_bytes(nodes, top[1]) != b"erde_sessions":
+        return user
+    body = nodes[top[2]]
+    if body[0] != "f":
+        return user
+    b = _tpk3_decode_bytes(nodes, body[1])
+    if not b:
+        return user
+    tid = b.decode("utf-8", errors="ignore").strip()
+    return tid if tid and SESS_RE.fullmatch(tid) else user
+
+
+def _cas_read_sealed_envelope(store_dir: str, user: str, slot: str) -> dict | None:
+    """Fast 0.2ms Merkle-verified pure-Python reader for vault/u/<user>/slot/<slot>."""
+    res = _cas_read_root_tpk3(store_dir, f"vault/u/{user}/slot/{slot}")
+    if res is None:
+        return {"ok": False, "error": "not_found"}
+    _, rid, nodes = res
+    top = nodes[rid]
+    if top[0] != "f":
+        return None
+    tag_b = _tpk3_decode_bytes(nodes, top[1])
+    if tag_b == b"revoked":
+        return {"ok": False, "error": "revoked"}
+    if tag_b != b"sealed_key":
+        return None
+    fields = _tpk3_decode_str_list(nodes, top[2], max_items=16)
+    if not fields or len(fields) < 9:
+        return None
+    ver, f_slot, prov, _masked, _fp, host_pub, eph_pub, nonce, ct = fields[:9]
+    return {
+        "ok": True,
+        "version": ver,
+        "slot": f_slot,
+        "provider": prov,
+        "host_pub_hex": host_pub,
+        "eph_pub_hex": eph_pub,
+        "nonce_hex": nonce,
+        "ct_hex": ct,
+        "aad": f"pp-key:v1:{user}:{slot}",
+    }
+
+
+def _trusted_tpacks_stat_sig(primary_dirs: list[str], extra_dirs: list[str]) -> tuple:
+    sig: list[tuple] = []
+    for d in list(primary_dirs) + list(extra_dirs):
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for fn in entries:
+            if not fn.endswith(".tpack"):
+                continue
+            p = os.path.join(d, fn)
+            try:
+                st = os.lstat(p)
+                sig.append((p, st.st_ino, st.st_size, st.st_mtime_ns))
+            except OSError:
+                continue
+    return tuple(sig)
+
+
 def verify_worker_image_integrity(store_dir: str) -> dict[str, str]:
     """Fail-closed verification that CAS `system/main` matches read-only trusted worker bundles.
 
@@ -413,6 +538,13 @@ def verify_worker_image_integrity(store_dir: str) -> dict[str, str]:
     worker-chain packages to hijack `--authority worker`.
     """
     primary_dirs, extra_dirs = _discover_trusted_tpack_dirs()
+    fast_root_h = _cas_read_root_hash(store_dir, "system/main")
+    fast_sig = (fast_root_h, _trusted_tpacks_stat_sig(primary_dirs, extra_dirs)) if fast_root_h else None
+    if fast_sig is not None:
+        with _INTEGRITY_CACHE_LOCK:
+            cached = _INTEGRITY_CACHE.get(store_dir)
+            if cached is not None and cached[0] == fast_sig:
+                return dict(cached[1])
 
     # 1. Index expected root hashes & file SHA-256 digests from immutable read-only .tpack files
     expected_by_pkg: dict[str, tuple[str, str, str]] = {}  # pkg_name -> (root_hash, file_sha256, path)
@@ -588,6 +720,9 @@ def verify_worker_image_integrity(store_dir: str) -> dict[str, str]:
                         f"untrusted package {pname!r} attempts to shadow protected worker def {dname!r}"
                     )
 
+    if fast_sig is not None:
+        with _INTEGRITY_CACHE_LOCK:
+            _INTEGRITY_CACHE[store_dir] = (fast_sig, dict(image_pkgs))
     return image_pkgs
 
 
@@ -766,8 +901,10 @@ def drain_user(user: str, key_env: str, base_url: str | None = None) -> str:
             fail_pending(user, "insecure_vault_key_perms")
             return f"err:{user}:insecure_vault_key_perms"
 
-        raw = tcvm_call("data", "pp_os_vault_get_sealed", f"{user}:{slot}")
-        doc = json.loads(raw)
+        doc = _cas_read_sealed_envelope(STORE, user, slot)
+        if doc is None:
+            raw = tcvm_call("data", "pp_os_vault_get_sealed", f"{user}:{slot}")
+            doc = json.loads(raw)
         if not doc.get("ok"):
             err_tag = f"sealed_key_{doc.get('error', 'missing')}"
             log_err(err_tag, user=user, slot=slot)
@@ -891,8 +1028,10 @@ def _resolve_secret(user: str, eff_key_env: str) -> tuple[str | None, str | None
         except PermissionError as exc:
             log_err("insecure_vault_key_perms", user=user, error=str(exc))
             return None, "insecure_vault_key_perms"
-        raw = tcvm_call("data", "pp_os_vault_get_sealed", f"{user}:{slot}")
-        doc = json.loads(raw)
+        doc = _cas_read_sealed_envelope(STORE, user, slot)
+        if doc is None:
+            raw = tcvm_call("data", "pp_os_vault_get_sealed", f"{user}:{slot}")
+            doc = json.loads(raw)
         if not doc.get("ok"):
             err_tag = f"sealed_key_{doc.get('error', 'missing')}"
             log_err(err_tag, user=user, slot=slot)
@@ -1235,7 +1374,7 @@ class LiveTurnState:
         self.done = False
         self.stopped = False
         self.error = ""
-        self.phase = "thinking…"
+        self.phase = "connecting…"
         self.thinking = ""
         self.reply = ""
         self.tools: list[dict[str, str]] = []
@@ -1249,7 +1388,7 @@ class LiveTurnState:
             self.done = False
             self.stopped = False
             self.error = ""
-            self.phase = "thinking…"
+            self.phase = "starting…"
             self.thinking = ""
             self.reply = ""
             self.tools = []
@@ -1317,7 +1456,7 @@ class LiveTurnState:
                 if 0 <= item_idx < len(items):
                     items[item_idx]["status"] = "ok" if ok else "err"
                     items[item_idx]["summary"] = summary
-            self.phase = "thinking…"
+            self.phase = "waiting for model…"
             self.version += 1
             self.cond.notify_all()
 
@@ -1437,17 +1576,21 @@ class ErdeStreamHub:
             except Exception:
                 pass
 
-    def _check_control_and_followups(self, user: str, tid: str, seen_msg_count: int) -> tuple[bool, list[str], int]:
-        """Returns (stopped, new_user_prompts, updated_msg_count)."""
+    def _check_control_and_followups(self, user: str, tid: str, seen_msg_count: int, last_root_h: str | None) -> tuple[bool, list[str], int, str | None]:
+        """Returns (stopped, new_user_prompts, updated_msg_count, updated_root_h)."""
         if self._stop.is_set():
-            return True, [], seen_msg_count
+            return True, [], seen_msg_count, last_root_h
+        cur_root_h = _cas_read_root_hash(STORE, f"erde/u/{user}/thread/{tid}")
+        if cur_root_h is not None and last_root_h is not None and cur_root_h == last_root_h:
+            return False, [], seen_msg_count, last_root_h
         try:
             raw = tcvm_call("data", "pp_os_erde_worker_ack_followups_json", json.dumps({"user": user, "thread_id": tid}))
             doc = json.loads(raw)
+            new_h = _cas_read_root_hash(STORE, f"erde/u/{user}/thread/{tid}") or cur_root_h
             if not doc.get("ok"):
-                return False, [], seen_msg_count
+                return False, [], seen_msg_count, new_h
             if str(doc.get("status") or "") == "idle":
-                return True, [], seen_msg_count
+                return True, [], seen_msg_count, new_h
             msgs = doc.get("messages") or []
             if len(msgs) > seen_msg_count:
                 extras = [
@@ -1455,10 +1598,10 @@ class ErdeStreamHub:
                     for m in msgs[seen_msg_count:]
                     if str(m.get("role") or "") == "user" and str(m.get("content") or "").strip()
                 ]
-                return False, extras, len(msgs)
-            return False, [], seen_msg_count
+                return False, extras, len(msgs), new_h
+            return False, [], seen_msg_count, new_h
         except Exception:
-            return False, [], seen_msg_count
+            return False, [], seen_msg_count, cur_root_h
 
     def get_state(self, user: str, tid: str = "") -> LiveTurnState:
         key = f"{user}:{tid or user}"
@@ -1470,17 +1613,18 @@ class ErdeStreamHub:
             return st
 
     def ensure_user_running(self, user: str, req_tid: str = "") -> tuple[LiveTurnState, str]:
-        try:
-            arg = f"{user}:{req_tid}" if req_tid else user
-            raw = tcvm_call("data", "pp_os_erde_worker_status_json", arg)
-            doc = json.loads(raw)
-            eff_tid = req_tid or str(doc.get("active_session") or doc.get("id") or user)
-            pend_list = doc.get("pending") or []
-            pend = int(doc.get("pending_count", 0))
-        except Exception:
-            eff_tid = req_tid or user
-            pend_list = []
-            pend = 0
+        eff_tid = req_tid or _cas_read_active_tid(STORE, user)
+        pend_list = _cas_read_pending(STORE, user)
+        if pend_list is None:
+            try:
+                arg = f"{user}:{req_tid}" if req_tid else user
+                raw = tcvm_call("data", "pp_os_erde_worker_status_json", arg)
+                doc = json.loads(raw)
+                eff_tid = req_tid or str(doc.get("active_session") or doc.get("id") or user)
+                pend_list = doc.get("pending") or []
+            except Exception:
+                pend_list = []
+        pend = len(pend_list)
         st = self.get_state(user, eff_tid)
         with self._lock:
             th = self._active_threads.get(user)
@@ -1552,6 +1696,7 @@ class ErdeStreamHub:
             tid = str(claim.get("thread_id") or tid)
             with self._lock:
                 self._active_tids[user] = tid
+            thread_root_h = _cas_read_root_hash(STORE, f"erde/u/{user}/thread/{tid}")
             prompt = str(claim.get("prompt") or "")
             history = claim.get("history") or []
             seen_msg_count = int(claim.get("msg_count") or (len(history) + 1))
@@ -1598,7 +1743,7 @@ class ErdeStreamHub:
                 st.finish_err(msg)
                 return
 
-            st.set_phase("thinking…")
+            st.set_phase(f"connecting to {model}…")
             final_text = ""
             was_stopped = False
 
@@ -1615,18 +1760,19 @@ class ErdeStreamHub:
 
                 for step in range(14):
                     if step > 0:
-                        stopped, extras, seen_msg_count = self._check_control_and_followups(user, tid, seen_msg_count)
+                        stopped, extras, seen_msg_count, thread_root_h = self._check_control_and_followups(user, tid, seen_msg_count, thread_root_h)
                         if stopped:
                             was_stopped = True
                             break
                         for ex in extras:
                             oai_msgs.append({"role": "user", "content": ex})
+                        st.set_phase(f"waiting for {model}…")
                     step_text, tool_calls = _stream_openai_step(
                         base_url, model, secret, max_tokens, oai_msgs, tools,
                         st.append_thinking, st.append_reply,
                     )
                     if not tool_calls:
-                        stopped, extras, seen_msg_count = self._check_control_and_followups(user, tid, seen_msg_count)
+                        stopped, extras, seen_msg_count, thread_root_h = self._check_control_and_followups(user, tid, seen_msg_count, thread_root_h)
                         if stopped:
                             was_stopped = True
                             break
@@ -1685,18 +1831,19 @@ class ErdeStreamHub:
 
                 for step in range(14):
                     if step > 0:
-                        stopped, extras, seen_msg_count = self._check_control_and_followups(user, tid, seen_msg_count)
+                        stopped, extras, seen_msg_count, thread_root_h = self._check_control_and_followups(user, tid, seen_msg_count, thread_root_h)
                         if stopped:
                             was_stopped = True
                             break
                         for ex in extras:
                             ant_msgs.append({"role": "user", "content": ex})
+                        st.set_phase(f"waiting for {model}…")
                     step_text, tool_calls = _stream_anthropic_step(
                         base_url, model, secret, max_tokens, policy, ant_msgs, tools,
                         st.append_thinking, st.append_reply,
                     )
                     if not tool_calls:
-                        stopped, extras, seen_msg_count = self._check_control_and_followups(user, tid, seen_msg_count)
+                        stopped, extras, seen_msg_count, thread_root_h = self._check_control_and_followups(user, tid, seen_msg_count, thread_root_h)
                         if stopped:
                             was_stopped = True
                             break
@@ -1789,8 +1936,6 @@ class ErdeStreamHub:
             res = json.loads(raw)
             if res.get("ok"):
                 out = str(res.get("output") or "")
-                summary = out[:140]
-                self._commit_trace(user, tid, "tool", f"Tool: {tname}", summary)
                 ui_act = None
                 if tname == "app_install":
                     slug = str(inp_obj.get("slug") or "").strip().lower()
@@ -1810,11 +1955,9 @@ class ErdeStreamHub:
                         ui_act = {"action": "open_pane", "install": False, "slug": slug, "name": name, "url": url}
                 return True, out, ui_act
             err = str(res.get("error") or "tool_failed")
-            self._commit_trace(user, tid, "tool", f"Tool: {tname}", f"err: {err[:120]}")
             return False, err, None
         except Exception as exc:
             err = str(exc)[:160]
-            self._commit_trace(user, tid, "tool", f"Tool: {tname}", f"err: {err[:120]}")
             return False, err, None
 
     def _commit_trace(self, user: str, tid: str, kind: str, label: str, detail: str) -> None:
