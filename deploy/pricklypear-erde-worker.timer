@@ -1,10 +1,10 @@
 [Unit]
-Description=Poll Pricklypear OS Erde CAS Queue every 15s
+Description=Poll Pricklypear OS Erde CAS Queue every 5s
 
 [Timer]
-OnBootSec=15s
-OnUnitActiveSec=15s
-AccuracySec=2s
+OnBootSec=5s
+OnUnitActiveSec=5s
+AccuracySec=1s
 Unit=pricklypear-erde-worker.service
 
 [Install]

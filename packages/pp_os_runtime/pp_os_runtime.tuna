@@ -51,9 +51,19 @@ import "pkg/tcvm_pricklypear" [
   tcvm_pricklypear_username_valid
 ]
 import "pkg/tcvm_pp_notes" [
+  tcvm_pp_notes_docs_list,
   tcvm_pp_notes_doc_get,
   tcvm_pp_notes_doc_create,
-  tcvm_pp_notes_doc_add_node
+  tcvm_pp_notes_doc_add_node,
+  tcvm_pp_notes_doc_remove_node,
+  tcvm_pp_notes_doc_apply,
+  tcvm_pp_notes_doc_root_of,
+  tcvm_pp_notes_node_id,
+  tcvm_pp_notes_node_title,
+  tcvm_pp_notes_node_body,
+  tcvm_pp_notes_node_state,
+  tcvm_pp_notes_node_tags,
+  tcvm_pp_notes_node_kids
 ]
 
 import "pkg/tcvm_erde_thread" [
@@ -125,7 +135,7 @@ import "pkg/pp_htmx" [
   pp_hx_optimistic_css
 ]
 
-def pp_os_version = "0.8.2"
+def pp_os_version = "0.8.3"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -305,6 +315,7 @@ def pp_os_mothership_rl_root = "data/bugs/intake_rl"
 def pp_os_mothership_default_url = "https://pricklypear.rocks"
 def pp_os_signups_cfg_root = "os/config/signups"
 def pp_os_signups_rl_root = "os/signups/rl"
+def pp_os_local_tok_root = "os/local_bootstrap_token"
 
 def pp_os_signups_cfg _ =
   match pp_os_store_load pp_os_signups_cfg_root with
@@ -1962,11 +1973,18 @@ def pp_os_erde_llm_cfg_json cfg =
       ]
   | _ -> jobj []
 
+def pp_os_erde_default_max_tokens = 32768
+
+def pp_os_erde_effective_llm_cfg ns =
+  match prim("store.get_root", ns ++ "/llm_cfg") with
+  | <true, _> -> erde_thread_get_llm_cfg ns
+  | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_erde_default_max_tokens>
+
 def pp_os_erde_thread_json ident =
   let ns = pp_os_erde_ns ident in
   let th = erde_thread_load ns ident.name in
   let pend = erde_thread_list_pending ns in
-  let cfg = erde_thread_get_llm_cfg ns in
+  let cfg = pp_os_erde_effective_llm_cfg ns in
   let pol = erde_thread_get_policy ns pp_os_erde_default_policy in
   let mk_msg = fn m ->
     match m with
@@ -2020,12 +2038,18 @@ def pp_os_render_erde_pane ident notice_html =
   let ns = pp_os_erde_ns ident in
   let th = erde_thread_load ns ident.name in
   let pend = erde_thread_list_pending ns in
-  let cfg = erde_thread_get_llm_cfg ns in
+  let cfg = pp_os_erde_effective_llm_cfg ns in
   let pol = erde_thread_get_policy ns "" in
   let <wire, base_url, model, key_name, max_tok> =
     match cfg with
     | <"llm_cfg" | w, bu, m, kn, mt> -> <w, bu, m, kn, mt>
-    | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 4096>
+    | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_erde_default_max_tokens>
+  in
+  let is_busy = th.status == "pending" || th.status == "running" in
+  let has_user_keys =
+    match pp_os_store_load ("vault/u/" ++ ident.name ++ "/index") with
+    | <"some" | _, ks> -> list_len ks > 0
+    | _ -> false
   in
   let mk_msg_html = fn m ->
     match m with
@@ -2045,6 +2069,19 @@ def pp_os_render_erde_pane ident notice_html =
       ++ "</div>"
     else bytes_join "" (list_map mk_msg_html th.messages)
   in
+  let status_banner =
+    if th.status == "error" then
+      "<div class=\"erde-banner is-err\"><strong>Worker error:</strong> "
+      ++ pp_os_html_esc (if th.status_text == "" then "Could not reach model." else th.status_text)
+      ++ " · <a href=\"/profile\">Configure API Key →</a></div>"
+    else if is_busy then
+      "<div class=\"erde-banner is-busy\"><span class=\"erde-dot\"></span> "
+      ++ pp_os_html_esc (if th.status_text != "" then th.status_text else "Erde is thinking…")
+      ++ " (auto-updating)</div>"
+    else if not has_user_keys && key_name == "SYNTHETIC_API_KEY" then
+      "<div class=\"erde-banner is-tip\">Tip: add your OpenAI, Anthropic, or Synthetic API key in <a href=\"/profile\">Profile &amp; Keys →</a> to run Erde.</div>"
+    else ""
+  in
   let mk_tr_html = fn t ->
     match t with
     | <"trace" | kind, label, detail> ->
@@ -2056,12 +2093,28 @@ def pp_os_render_erde_pane ident notice_html =
     if th.trace == [] then "<p class=\"muted\" style=\"font-size:.82rem\">No tool calls yet.</p>"
     else "<ul style=\"font-size:.82rem;margin:.3rem 0\">" ++ bytes_join "" (list_map mk_tr_html th.trace) ++ "</ul>"
   in
-  let st_lbl = if th.status == "pending" then "thinking…" else "ready" in
+  let st_lbl =
+    if th.status == "pending" || th.status == "running" then "thinking…"
+    else if th.status == "error" then "error"
+    else "ready"
+  in
+  let poll_attr = if is_busy then " data-erde-poll=\"1\"" else "" in
+  let poll_script =
+    if is_busy then
+      "<script>(function(){if(window.__ppErdePoll)clearTimeout(window.__ppErdePoll);window.__ppErdePoll=setTimeout(function(){fetch('/api/erde/thread',{credentials:'include'}).then(function(r){return r.ok?r.json():null;}).then(function(d){if(!d||!d.ok)return;if(d.status!=='pending'&&d.status!=='running'){location.reload();}else{var el=document.getElementById('erde-pane');if(el&&el.getAttribute('data-erde-poll')==='1'){window.__ppErdePoll=setTimeout(function(){location.reload();},2500);}}}).catch(function(){});},2000);})();</script>"
+    else ""
+  in
   "<style>"
   ++ "#erde-pane{display:flex;flex-direction:column;gap:.75rem;max-width:760px;margin:0 auto}"
   ++ ".erde-head{display:flex;align-items:center;justify-content:space-between;gap:.5rem;flex-wrap:wrap}"
   ++ ".erde-head h1{margin:0;font-size:1.15rem;display:flex;align-items:center;gap:.45rem}"
   ++ ".erde-head-acts{display:flex;align-items:center;gap:.4rem}"
+  ++ ".erde-banner{border-radius:8px;padding:.55rem .75rem;font-size:.8rem;display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}"
+  ++ ".erde-banner.is-err{background:rgba(248,81,73,.12);border:1px solid var(--pp-err);color:var(--pp-text)}"
+  ++ ".erde-banner.is-busy{background:rgba(56,139,253,.12);border:1px solid var(--pp-accent);color:var(--pp-text)}"
+  ++ ".erde-banner.is-tip{background:var(--pp-surface);border:1px solid var(--pp-border);color:var(--pp-muted)}"
+  ++ ".erde-dot{width:8px;height:8px;border-radius:50%;background:var(--pp-accent);display:inline-block;animation:pp-pulse 1.1s infinite ease-in-out}"
+  ++ "@keyframes pp-pulse{0%,100%{opacity:.35}50%{opacity:1}}"
   ++ "#erde-msgs{display:flex;flex-direction:column;gap:.55rem;min-height:140px}"
   ++ ".erde-empty{background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:10px;padding:.95rem 1.05rem;line-height:1.5}"
   ++ ".erde-empty p{margin:.25rem 0}"
@@ -2076,19 +2129,19 @@ def pp_os_render_erde_pane ident notice_html =
   ++ ".erde-settings{border:1px solid var(--pp-border);border-radius:8px;padding:.45rem .7rem;background:var(--pp-surface)}"
   ++ ".erde-settings summary{cursor:pointer;font-size:.8rem;color:var(--pp-muted);user-select:none}"
   ++ "</style>"
-  ++ "<div id=\"erde-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\">"
+  ++ "<div id=\"erde-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\"" ++ poll_attr ++ ">"
   ++ "<div class=\"erde-head\">"
   ++ "<h1>Erde <span class=\"badge\">" ++ pp_os_html_esc st_lbl ++ "</span></h1>"
   ++ "<div class=\"erde-head-acts\">"
   ++ "<form method=\"post\" action=\"/erde/clear\" hx-post=\"/erde/clear\" hx-target=\"#erde-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#erde-msgs\" class=\"pp-inline-form\">"
   ++ "<button type=\"submit\" class=\"pp-btn-ghost\" style=\"font-size:.76rem;padding:.22rem .55rem\">Clear</button></form>"
   ++ "</div></div>"
-  ++ notice_html
+  ++ notice_html ++ status_banner
   ++ "<div id=\"erde-msgs\">" ++ msgs_html ++ "</div>"
   ++ "<div class=\"erde-composer\">"
   ++ "<form id=\"erde-form\" method=\"post\" action=\"/erde/post\" hx-post=\"/erde/post\" hx-target=\"#erde-pane\" hx-optimistic=\"append:#erde-msgs\">"
   ++ "<textarea id=\"erde-prompt\" name=\"prompt\" rows=\"3\" placeholder=\"Ask Erde anything… (Ctrl+Enter to send)\" onkeydown=\"if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){event.preventDefault();this.form.requestSubmit();}\"></textarea>"
-  ++ "<div class=\"erde-comp-foot\"><span class=\"muted\" style=\"font-size:.74rem\">" ++ pp_os_html_esc model ++ "</span><button type=\"submit\">Send</button></div>"
+  ++ "<div class=\"erde-comp-foot\"><span class=\"muted\" style=\"font-size:.74rem\">" ++ pp_os_html_esc model ++ " · " ++ int_to_bytes max_tok ++ " tok</span><button type=\"submit\">Send</button></div>"
   ++ "</form></div>"
   ++ "<details class=\"erde-settings\"><summary>Settings &amp; Tool Trace (" ++ pp_os_html_esc model ++ " · " ++ int_to_bytes (list_len th.trace) ++ " traces)</summary>"
   ++ "<div style=\"margin-top:.65rem;display:flex;flex-direction:column;gap:.75rem\">"
@@ -2105,6 +2158,7 @@ def pp_os_render_erde_pane ident notice_html =
   ++ "<button type=\"submit\" style=\"margin-top:.35rem\">Save Settings</button></form>"
   ++ "<div><strong style=\"font-size:.78rem\">Latest Tool Trace</strong>" ++ tr_html ++ "</div>"
   ++ "</div></details>"
+  ++ poll_script
   ++ "</div>"
 
 def pp_os_render_erde_page ident notice_html =
@@ -2244,17 +2298,17 @@ def pp_os_handle_erde_config req ident is_json =
       if is_json then
         (match json_parse req.body with
          | <"ok" | doc> ->
-             let mt = match jget_int "max_tokens" doc with | <"some" | n> when n > 0 -> n | _ -> 4096 in
+             let mt = match jget_int "max_tokens" doc with | <"some" | n> when n > 0 -> n | _ -> pp_os_erde_default_max_tokens in
              <bytes_trim (pp_os_str_or "wire" doc "openai"),
               bytes_trim (pp_os_str_or "base_url" doc "https://api.synthetic.new/openai"),
               bytes_trim (pp_os_str_or "model" doc "syn:large:text"),
               bytes_trim (pp_os_str_or "key_env" doc "SYNTHETIC_API_KEY"),
               mt,
               pp_os_str_or "policy" doc "">
-         | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 4096, "">)
+         | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_erde_default_max_tokens, "">)
       else
         let form = pp_os_parse_form req.body in
-        let mt = match bytes_to_int (pp_os_form_get form "max_tokens") with | <"some" | n> when n > 0 -> n | _ -> 4096 in
+        let mt = match bytes_to_int (pp_os_form_get form "max_tokens") with | <"some" | n> when n > 0 -> n | _ -> pp_os_erde_default_max_tokens in
         let g = fn k d -> let v = bytes_trim (pp_os_form_get form k) in if v == "" then d else v in
         <g "wire" "openai", g "base_url" "https://api.synthetic.new/openai",
          g "model" "syn:large:text", g "key_env" "SYNTHETIC_API_KEY", mt,
@@ -2454,14 +2508,17 @@ def pp_os_render_profile_page ident notice_html =
           let origin = if dom != "" then "https://" ++ dom else "https://pricklypear.rocks" in
           let u = pp_os_html_esc ident.name in
           "<div class=\"card\" style=\"margin-top:1.25rem;border-color:#238636\">"
-          ++ "<h2>Take Your Computer With You (Offline + Sovereign Fork)</h2>"
-          ++ "<p class=\"muted\">Pull your entire Pricklypear workspace (notes, Drive files, live apps, and OS image) to your laptop to run offline, or graduate into your own sovereign self-hosted server with fresh vault keys and zero other tenants:</p>"
+          ++ "<h2>Take Your Computer With You (Download &amp; Run Locally)</h2>"
+          ++ "<p class=\"muted\">Download a single self-contained Linux x86-64 executable containing Pricklypear OS plus <strong>only your</strong> notes, Drive files, and live apps (never cloud secrets or other users). Run it and your browser opens straight into your local Studio — no password prompt, fresh local vault keys:</p>"
+          ++ "<form method=\"post\" action=\"/api/export/download\" style=\"margin:.75rem 0 1rem\">"
+          ++ "<button type=\"submit\" style=\"background:#238636;border-color:#2ea043;color:#fff\">Download My Pricklypear (Linux x86-64) ↓</button></form>"
+          ++ "<p class=\"muted\">Or sync continuously via CLI (<code>pp-drive</code> + <code>pp-sync graduate</code>):</p>"
           ++ "<pre><code># 1. Sync &amp; run your full OS offline (Dropbox + local computer)\n"
           ++ "pp-drive init " ++ pp_os_html_esc origin ++ " ~/Pricklypear --user " ++ u ++ "\n"
           ++ "pp-drive serve ~/Pricklypear 18080\n\n"
           ++ "# 2. One-click graduate to your own sovereign server (you = admin)\n"
           ++ "pp-sync graduate ~/Pricklypear/.ppstore --out ./my-pricklypear --user " ++ u ++ "</code></pre>"
-          ++ "<p class=\"muted\">Or launch a fresh self-hosted instance anywhere with Docker: <code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code></p></div>")
+          ++ "<p class=\"muted\">Fresh self-host anywhere via Docker: <code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code></p></div>")
     in
     pp_os_page_at "/profile" "Profile & Keys" ident body
 
@@ -5062,9 +5119,10 @@ def pp_os_render_welcome_page ident =
     ++ "<button type=\"submit\">Enter Studio</button></form></div>"
     ++ signup_card
     ++ "</div>"
-    ++ "<div class=\"card\" style=\"margin-top:1rem\"><h2>Self-Host on Your Own Machine (1 Command)</h2>"
-    ++ "<pre><code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code></pre>"
-    ++ "<p class=\"muted\">Runs via Docker on Linux, macOS (Rosetta), and Windows (WSL2). Agents: read <a href=\"/llms.txt\"><code>/llms.txt</code></a> · Built on <a href=\"https://tuna.town\">Tuna</a>.</p></div></div>"
+    ++ "<div class=\"card\" style=\"margin-top:1rem\"><h2>Download &amp; Run Locally (Zero Setup)</h2>"
+    ++ "<p><a class=\"badge\" style=\"padding:.45rem .85rem;background:#238636;color:#fff;border-color:#2ea043\" href=\"/download/pricklypear-linux-x86_64\">Download Pricklypear (Linux x86-64) ↓</a></p>"
+    ++ "<pre><code>chmod +x pricklypear-linux-x86_64 &amp;&amp; ./pricklypear-linux-x86_64</code></pre>"
+    ++ "<p class=\"muted\">Spins up a local server on <code>127.0.0.1</code> and opens your browser straight into the Studio. On macOS / Windows (Docker): <code>curl -fsSL https://pricklypear.rocks/install.sh | sh</code> · Agents: <a href=\"/llms.txt\"><code>/llms.txt</code></a> · Built on <a href=\"https://tuna.town\">Tuna</a>.</p></div></div>"
   in
   pp_os_page_at "/welcome" "Welcome" ident body
 
@@ -6542,6 +6600,354 @@ def pp_os_dispatch_native_habitat req ident meta_csrf =
          | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false req.htmx.is_hx)
     | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_internal" false req.htmx.is_hx
 
+-- ============================================================================
+-- 6f. OmniOutliner-Inspired CAS Notes UI (`/notes`, `/notes/<doc_id>`, `/static/notes.js`)
+-- ============================================================================
+
+def pp_os_ico_chev = "<svg width=\"12\" height=\"12\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 6l4 4 4-4\"/></svg>"
+def pp_os_ico_plus = "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M8 3v10M3 8h10\"/></svg>"
+def pp_os_ico_edit = "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M11.5 2.5l2 2L5 13H3v-2l8.5-8.5z\"/></svg>"
+def pp_os_ico_check = "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><rect x=\"2.5\" y=\"2.5\" width=\"11\" height=\"11\" rx=\"2.5\"/><path d=\"M5.2 8.2l2 2 3.8-4.2\"/></svg>"
+def pp_os_ico_box = "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><rect x=\"2.5\" y=\"2.5\" width=\"11\" height=\"11\" rx=\"2.5\"/></svg>"
+def pp_os_ico_trash = "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.7\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.6 8.5h4.8l.6-8.5\"/></svg>"
+def pp_os_ico_back = "<svg width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M10 3L5 8l5 5\"/></svg>"
+def pp_os_ico_doc = "<svg width=\"14\" height=\"14\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M4 2.5h5.5L13 6v7.5H4z\"/><path d=\"M9.5 2.5V6H13\"/></svg>"
+def pp_os_ico_save = "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 8.5l3.2 3.2L13 4.8\"/></svg>"
+def pp_os_ico_x = "<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M4 4l8 8M12 4l-8 8\"/></svg>"
+
+def pp_os_notes_css =
+  "<style>"
+  ++ "#notes-pane{max-width:780px;margin:0 auto;font-size:.9rem}"
+  ++ ".ol-head{display:flex;align-items:center;gap:.5rem;margin-bottom:.85rem;padding-bottom:.55rem;border-bottom:1px solid var(--pp-border)}"
+  ++ ".ol-head h1{margin:0;font-size:1.22rem;font-weight:700;flex:1 1 auto;color:var(--pp-text-strong)}"
+  ++ ".ol-ibtn{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border-radius:6px;background:transparent;color:var(--pp-muted);border:1px solid transparent;cursor:pointer;text-decoration:none;flex:0 0 26px}"
+  ++ ".ol-ibtn:hover{background:var(--pp-surface-2);color:var(--pp-text-strong);border-color:var(--pp-border);text-decoration:none}"
+  ++ ".ol-ibtn.is-danger:hover{color:var(--pp-err);border-color:rgba(248,81,73,.4)}"
+  ++ ".ol-ibtn.is-ok{color:var(--pp-ok)}"
+  ++ ".ol-tree,.ol-kids{list-style:none;margin:0;padding:0}"
+  ++ ".ol-kids{margin-left:12px;padding-left:14px;border-left:1px solid var(--pp-border)}"
+  ++ ".ol-node{margin:2px 0}"
+  ++ ".ol-node.is-folded>.ol-kids{display:none}"
+  ++ ".ol-node.is-folded>.ol-row .ol-chev svg{transform:rotate(-90deg)}"
+  ++ ".ol-row{display:flex;align-items:flex-start;gap:6px;padding:4px 6px;border-radius:7px;transition:background .1s ease}"
+  ++ ".ol-row:hover,.ol-row:focus-within{background:var(--pp-surface)}"
+  ++ ".ol-gutter{display:inline-flex;align-items:center;gap:2px;flex:0 0 auto;min-height:22px;padding-top:1px}"
+  ++ ".ol-chev{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:0;background:transparent;color:var(--pp-muted);cursor:pointer;border-radius:4px}"
+  ++ ".ol-chev:hover{background:var(--pp-surface-2);color:var(--pp-text-strong)}"
+  ++ ".ol-chev svg{transition:transform .14s ease}"
+  ++ ".ol-dot{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;color:var(--pp-muted);font-size:15px;line-height:1;user-select:none}"
+  ++ ".ol-chk{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:0;background:transparent;color:var(--pp-muted);cursor:pointer;border-radius:4px}"
+  ++ ".ol-chk:hover{color:var(--pp-accent)}"
+  ++ ".ol-chk.is-done{color:var(--pp-ok)}"
+  ++ ".ol-main{flex:1 1 auto;min-width:0;padding-top:1px}"
+  ++ ".ol-line{display:flex;align-items:baseline;gap:6px;flex-wrap:wrap}"
+  ++ ".ol-title{font-weight:600;color:var(--pp-text-strong);line-height:1.4}"
+  ++ ".ol-node[data-state=done]>.ol-row .ol-title{text-decoration:line-through;color:var(--pp-muted);font-weight:500}"
+  ++ ".ol-tag{font-size:.7rem;color:var(--pp-accent);background:rgba(56,139,253,.12);padding:0 6px;border-radius:999px;line-height:1.5}"
+  ++ ".ol-fold-cnt{display:none;font-size:.7rem;color:var(--pp-muted);background:var(--pp-surface-2);padding:0 6px;border-radius:999px}"
+  ++ ".ol-node.is-folded>.ol-row .ol-fold-cnt{display:inline-block}"
+  ++ ".ol-body{margin-top:2px;font-size:.85rem;color:var(--pp-muted);line-height:1.55;white-space:pre-wrap;word-break:break-word}"
+  ++ ".ol-acts{display:inline-flex;align-items:center;gap:2px;opacity:0;transition:opacity .12s ease;flex:0 0 auto}"
+  ++ ".ol-row:hover .ol-acts,.ol-row:focus-within .ol-acts{opacity:1}"
+  ++ ".ol-inline-form{margin:4px 0 6px 26px;padding:8px 10px;background:var(--pp-surface);border:1px solid var(--pp-accent);border-radius:8px;display:flex;flex-direction:column;gap:6px}"
+  ++ ".ol-inline-form input,.ol-inline-form textarea{margin:0;font-size:.84rem;background:var(--pp-bg);padding:5px 8px}"
+  ++ ".ol-inline-bar{display:flex;align-items:center;justify-content:flex-end;gap:4px}"
+  ++ ".ol-doc-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}"
+  ++ ".ol-doc-item a{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--pp-border);background:var(--pp-surface);color:var(--pp-text-strong);text-decoration:none}"
+  ++ ".ol-doc-item a:hover{border-color:var(--pp-accent);background:var(--pp-surface-2)}"
+  ++ ".ol-doc-slug{margin-left:auto;font-size:.74rem;color:var(--pp-muted)}"
+  ++ ".ol-new-doc{display:flex;gap:6px;align-items:center;margin-bottom:.9rem}"
+  ++ ".ol-new-doc input{margin:0;flex:1 1 auto}"
+  ++ "</style>"
+
+def pp_os_notes_js =
+  bytes_join "\n" [
+    "(function(){";
+    "  if (window.__ppNotesInit) return;";
+    "  window.__ppNotesInit = true;";
+    "  function csrfToken(){ var m = document.querySelector('meta[name=\"pp-csrf\"]'); return (m && m.content) || ''; }";
+    "  function closeInlineForms(){ document.querySelectorAll('.ol-inline-form').forEach(function(f){ f.remove(); }); }";
+    "  async function postAction(docUrl, params){";
+    "    var hdrs = {'Content-Type':'application/x-www-form-urlencoded', 'HX-Request':'true'};";
+    "    var c = csrfToken(); if (c) { hdrs['X-CSRF-Token'] = c; params.csrf = c; }";
+    "    var body = new URLSearchParams(params).toString();";
+    "    var r = await fetch(docUrl, { method:'POST', credentials:'include', headers: hdrs, body: body });";
+    "    if (!r.ok) return;";
+    "    var html = await r.text();";
+    "    var pane = document.getElementById('notes-pane');";
+    "    if (pane && html.indexOf('id=\"notes-pane\"') >= 0) { pane.outerHTML = html; } else { location.reload(); }";
+    "  }";
+    "  function makeInlineForm(docUrl, mode, cfg, anchorEl){";
+    "    closeInlineForms();";
+    "    var f = document.createElement('form'); f.className = 'ol-inline-form';";
+    "    var ti = document.createElement('input'); ti.type = 'text'; ti.name = 'title'; ti.placeholder = (mode === 'add' ? 'New item title…' : 'Title'); ti.value = cfg.title || ''; ti.required = true;";
+    "    var bd = document.createElement('textarea'); bd.name = 'body'; bd.rows = 2; bd.placeholder = 'Notes (optional · Ctrl+Enter to save)'; bd.value = cfg.body || '';";
+    "    var tg = document.createElement('input'); tg.type = 'text'; tg.name = 'tags'; tg.placeholder = 'tags (comma-separated, optional)'; tg.value = cfg.tags || '';";
+    "    var bar = document.createElement('div'); bar.className = 'ol-inline-bar';";
+    "    var cancelBtn = document.createElement('button'); cancelBtn.type = 'button'; cancelBtn.className = 'ol-ibtn'; cancelBtn.title = 'Cancel (Esc)'; cancelBtn.innerHTML = '<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\"><path d=\"M4 4l8 8M12 4l-8 8\"/></svg>';";
+    "    cancelBtn.onclick = closeInlineForms;";
+    "    var saveBtn = document.createElement('button'); saveBtn.type = 'submit'; saveBtn.className = 'ol-ibtn is-ok'; saveBtn.title = 'Save (Ctrl+Enter)'; saveBtn.innerHTML = '<svg width=\"13\" height=\"13\" viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M3 8.5l3.2 3.2L13 4.8\"/></svg>';";
+    "    bar.appendChild(cancelBtn); bar.appendChild(saveBtn);";
+    "    f.appendChild(ti); f.appendChild(bd); f.appendChild(tg); f.appendChild(bar);";
+    "    f.onsubmit = function(e){";
+    "      e.preventDefault();";
+    "      var p = mode === 'add' ? { action:'add', parent: cfg.parent || 'root', title: ti.value, body: bd.value, tags: tg.value, state: 'none' } : { action:'save', node: cfg.node, title: ti.value, body: bd.value, tags: tg.value };";
+    "      postAction(docUrl, p);";
+    "    };";
+    "    f.addEventListener('keydown', function(e){";
+    "      if (e.key === 'Escape') { e.preventDefault(); closeInlineForms(); }";
+    "      else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); f.requestSubmit(); }";
+    "    });";
+    "    anchorEl.insertAdjacentElement('afterend', f);";
+    "    ti.focus();";
+    "  }";
+    "  document.addEventListener('click', function(e){";
+    "    var pane = document.getElementById('notes-pane'); if (!pane) return;";
+    "    var docUrl = pane.getAttribute('data-doc-url') || location.pathname;";
+    "    var chev = e.target.closest('[data-ol-fold]');";
+    "    if (chev) { e.preventDefault(); var li = chev.closest('.ol-node'); if (li) li.classList.toggle('is-folded'); return; }";
+    "    var addBtn = e.target.closest('[data-ol-add]');";
+    "    if (addBtn) { e.preventDefault(); var pid = addBtn.getAttribute('data-ol-add') || 'root'; var anc = addBtn.closest('.ol-row') || addBtn.closest('.ol-head'); if (anc) makeInlineForm(docUrl, 'add', {parent: pid}, anc); return; }";
+    "    var edBtn = e.target.closest('[data-ol-edit]');";
+    "    if (edBtn) { e.preventDefault(); var li2 = edBtn.closest('.ol-node'); var row = edBtn.closest('.ol-row'); if (li2 && row) makeInlineForm(docUrl, 'edit', {node: li2.getAttribute('data-node-id'), title: li2.getAttribute('data-title') || '', body: li2.getAttribute('data-body') || '', tags: li2.getAttribute('data-tags') || ''}, row); return; }";
+    "    var stBtn = e.target.closest('[data-ol-state]');";
+    "    if (stBtn) { e.preventDefault(); var li3 = stBtn.closest('.ol-node'); if (li3) { var cur = li3.getAttribute('data-state') || 'none'; var nxt = cur === 'none' ? 'todo' : (cur === 'todo' ? 'done' : 'none'); postAction(docUrl, {action:'state', node: li3.getAttribute('data-node-id'), state: nxt}); } return; }";
+    "    var rmBtn = e.target.closest('[data-ol-rm]');";
+    "    if (rmBtn) { e.preventDefault(); var li4 = rmBtn.closest('.ol-node'); if (li4) postAction(docUrl, {action:'remove', node: li4.getAttribute('data-node-id')}); return; }";
+    "  });";
+    "})();"
+  ]
+
+def pp_os_notes_slug_ok s =
+  let n = bytes_len s in
+  if n == 0 || n > 64 then false
+  else
+    let rec ok i =
+      if i >= n then true
+      else
+        let c = bytes_at s i in
+        if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 then ok (i + 1)
+        else false
+    in
+    ok 0
+
+def pp_os_notes_slugify raw =
+  let low = ascii_lower (bytes_trim raw) in
+  let n = min_int (bytes_len low) 48 in
+  let rec go i prev_dash acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let c = bytes_at low i in
+      if (c >= 97 && c <= 122) || (c >= 48 && c <= 57) then
+        go (i + 1) false (bytes_slice low i 1 :: acc)
+      else if not prev_dash && acc != [] then
+        go (i + 1) true ("-" :: acc)
+      else go (i + 1) prev_dash acc
+  in
+  let s = go 0 false [] in
+  let sl = bytes_len s in
+  if sl > 0 && bytes_at s (sl - 1) == 45 then bytes_slice s 0 (sl - 1) else s
+
+def rec pp_os_notes_pick_doc_go docs n =
+  let cand = "note-" ++ int_to_bytes n in
+  if list_mem cand docs then pp_os_notes_pick_doc_go docs (n + 1) else cand
+
+def pp_os_notes_body_text body =
+  match body with
+  | <"inline" | b> -> b
+  | _ -> ""
+
+def pp_os_notes_render_tags tags =
+  bytes_join "" (list_map (fn t -> "<span class=\"ol-tag\">#" ++ pp_os_html_esc t ++ "</span>") tags)
+
+def rec pp_os_notes_render_node node =
+  let nid = tcvm_pp_notes_node_id node in
+  let title = tcvm_pp_notes_node_title node in
+  let body = pp_os_notes_body_text (tcvm_pp_notes_node_body node) in
+  let state = tcvm_pp_notes_node_state node in
+  let tags = tcvm_pp_notes_node_tags node in
+  let kids = tcvm_pp_notes_node_kids node in
+  let has_kids = list_len kids > 0 in
+  let gutter_lead =
+    if has_kids then
+      "<button type=\"button\" class=\"ol-chev\" data-ol-fold=\"1\" title=\"Fold / unfold\">" ++ pp_os_ico_chev ++ "</button>"
+    else
+      "<span class=\"ol-dot\">·</span>"
+  in
+  let state_ico =
+    if state == "done" then
+      "<button type=\"button\" class=\"ol-chk is-done\" data-ol-state=\"1\" title=\"Mark none\">" ++ pp_os_ico_check ++ "</button>"
+    else if state == "todo" || state == "doing" then
+      "<button type=\"button\" class=\"ol-chk\" data-ol-state=\"1\" title=\"Mark done\">" ++ pp_os_ico_box ++ "</button>"
+    else ""
+  in
+  let body_html =
+    if bytes_trim body == "" then ""
+    else "<div class=\"ol-body\">" ++ pp_os_html_esc body ++ "</div>"
+  in
+  let fold_cnt =
+    if has_kids then "<span class=\"ol-fold-cnt\">" ++ int_to_bytes (list_len kids) ++ "</span>"
+    else ""
+  in
+  let kids_html =
+    if has_kids then
+      "<ul class=\"ol-kids\">" ++ bytes_join "" (list_map pp_os_notes_render_node kids) ++ "</ul>"
+    else ""
+  in
+  "<li class=\"ol-node\" data-node-id=\"" ++ pp_os_html_esc nid
+  ++ "\" data-state=\"" ++ pp_os_html_esc state
+  ++ "\" data-title=\"" ++ pp_os_html_esc title
+  ++ "\" data-body=\"" ++ pp_os_html_esc body
+  ++ "\" data-tags=\"" ++ pp_os_html_esc (bytes_join "," tags) ++ "\">"
+  ++ "<div class=\"ol-row\">"
+  ++ "<span class=\"ol-gutter\">" ++ gutter_lead ++ state_ico ++ "</span>"
+  ++ "<div class=\"ol-main\">"
+  ++ "<div class=\"ol-line\"><span class=\"ol-title\">" ++ pp_os_html_esc title ++ "</span>" ++ pp_os_notes_render_tags tags ++ fold_cnt ++ "</div>"
+  ++ body_html
+  ++ "</div>"
+  ++ "<div class=\"ol-acts\">"
+  ++ "<button type=\"button\" class=\"ol-ibtn\" data-ol-add=\"" ++ pp_os_html_esc nid ++ "\" title=\"Add child item\">" ++ pp_os_ico_plus ++ "</button>"
+  ++ "<button type=\"button\" class=\"ol-ibtn\" data-ol-edit=\"1\" title=\"Edit item\">" ++ pp_os_ico_edit ++ "</button>"
+  ++ "<button type=\"button\" class=\"ol-ibtn\" data-ol-state=\"1\" title=\"Toggle checkbox\">" ++ pp_os_ico_check ++ "</button>"
+  ++ "<button type=\"button\" class=\"ol-ibtn is-danger\" data-ol-rm=\"1\" title=\"Delete item\">" ++ pp_os_ico_trash ++ "</button>"
+  ++ "</div></div>"
+  ++ kids_html
+  ++ "</li>"
+
+def pp_os_notes_render_doc_pane doc_id doc =
+  let root = tcvm_pp_notes_doc_root_of doc in
+  let title = tcvm_pp_notes_node_title root in
+  let kids = tcvm_pp_notes_node_kids root in
+  let tree_html =
+    if kids == [] then
+      "<p class=\"muted\" style=\"padding:.5rem 0;font-size:.86rem\">Empty note. Click <strong>+</strong> above to add the first item.</p>"
+    else
+      "<ul class=\"ol-tree\">" ++ bytes_join "" (list_map pp_os_notes_render_node kids) ++ "</ul>"
+  in
+  pp_os_notes_css
+  ++ "<section id=\"notes-pane\" data-doc-id=\"" ++ pp_os_html_esc doc_id ++ "\" data-doc-url=\"/notes/" ++ pp_os_html_esc doc_id ++ "\">"
+  ++ "<div class=\"ol-head\">"
+  ++ "<a class=\"ol-ibtn\" href=\"/notes\" title=\"All notes\">" ++ pp_os_ico_back ++ "</a>"
+  ++ "<h1>" ++ pp_os_html_esc title ++ "</h1>"
+  ++ "<button type=\"button\" class=\"ol-ibtn\" data-ol-add=\"root\" title=\"Add item\">" ++ pp_os_ico_plus ++ "</button>"
+  ++ "</div>"
+  ++ tree_html
+  ++ "</section>"
+
+def pp_os_notes_render_list_pane user docs =
+  let mk_doc = fn did ->
+    let t = match tcvm_pp_notes_doc_get user did with
+      | <"ok" | doc> -> tcvm_pp_notes_node_title (tcvm_pp_notes_doc_root_of doc)
+      | _ -> did
+    in
+    "<li class=\"ol-doc-item\"><a href=\"/notes/" ++ pp_os_html_esc did ++ "\">"
+    ++ pp_os_ico_doc ++ "<span>" ++ pp_os_html_esc t ++ "</span><code class=\"ol-doc-slug\">" ++ pp_os_html_esc did ++ "</code></a></li>"
+  in
+  let list_html =
+    if docs == [] then "<p class=\"muted\">No notes yet.</p>"
+    else "<ul class=\"ol-doc-list\">" ++ bytes_join "" (list_map mk_doc docs) ++ "</ul>"
+  in
+  pp_os_notes_css
+  ++ "<section id=\"notes-pane\" data-doc-url=\"/notes/new\">"
+  ++ "<div class=\"ol-head\"><h1>Notes</h1></div>"
+  ++ "<form class=\"ol-new-doc\" method=\"post\" action=\"/notes/new\">"
+  ++ "<input type=\"text\" name=\"title\" placeholder=\"New note title…\" required>"
+  ++ "<button type=\"submit\" class=\"ol-ibtn\" title=\"Create note\" style=\"width:34px;height:34px;border:1px solid var(--pp-border);background:var(--pp-surface)\">" ++ pp_os_ico_plus ++ "</button>"
+  ++ "</form>"
+  ++ list_html
+  ++ "</section>"
+
+def pp_os_notes_csv_tags s =
+  list_filter (fn t -> t != "") (list_map bytes_trim (bytes_split "," s))
+
+def pp_os_notes_apply_post ident doc_id form =
+  let act = ascii_lower (bytes_trim (pp_os_form_get form "action")) in
+  let node = bytes_trim (pp_os_form_get form "node") in
+  match act with
+  | "add" ->
+      let parent_raw = bytes_trim (pp_os_form_get form "parent") in
+      let parent = if parent_raw == "" then "root" else parent_raw in
+      let title_raw = bytes_trim (pp_os_form_get form "title") in
+      let title = if title_raw == "" then "(untitled)" else title_raw in
+      let body = pp_os_form_get form "body" in
+      let state_raw = bytes_trim (pp_os_form_get form "state") in
+      let state = if state_raw == "" then "none" else state_raw in
+      let tags = pp_os_notes_csv_tags (pp_os_form_get form "tags") in
+      let raw_nid = bytes_trim (pp_os_form_get form "node_id") in
+      let nid =
+        if raw_nid != "" then raw_nid
+        else "n-" ++ bytes_slice (bytes_sha256 (doc_id ++ ":" ++ parent ++ ":" ++ title ++ ":" ++ int_to_bytes (prim("host.now_ns", <>)))) 0 8
+      in
+      let _ = tcvm_pp_notes_doc_add_node ident.name doc_id parent nid title body state tags in
+      <"ok" | true>
+  | "save" ->
+      let _ = tcvm_pp_notes_doc_apply ident.name doc_id <"rename" | node, pp_os_form_get form "title"> in
+      let _ = tcvm_pp_notes_doc_apply ident.name doc_id <"set_body_text" | node, pp_os_form_get form "body"> in
+      let _ = tcvm_pp_notes_doc_apply ident.name doc_id <"set_tags" | node, pp_os_notes_csv_tags (pp_os_form_get form "tags")> in
+      <"ok" | true>
+  | "state" | "set_state" ->
+      let st = bytes_trim (pp_os_form_get form "state") in
+      let _ = tcvm_pp_notes_doc_apply ident.name doc_id <"set_state" | node, (if st == "" then "none" else st)> in
+      <"ok" | true>
+  | "remove" ->
+      let _ = tcvm_pp_notes_doc_remove_node ident.name doc_id node in
+      <"ok" | true>
+  | _ -> <"err" | "bad_action">
+
+def pp_os_handle_notes req ident =
+  if ident.id == "" then tcvm_pricklypear_resp_redirect "/login"
+  else
+    let path = req.path in
+    let meth = req.method in
+    if path == "/notes" || path == "/notes/" then
+      let _ = pp_os_ensure_welcome_note ident.name in
+      if meth == "POST" then
+        let form = pp_os_parse_form req.body in
+        let title_raw = bytes_trim (pp_os_form_get form "title") in
+        let doc_raw = bytes_trim (pp_os_form_get form "doc") in
+        let docs = match tcvm_pp_notes_docs_list ident.name with | <"ok" | xs> -> xs | _ -> [] in
+        let cand = if doc_raw != "" then pp_os_notes_slugify doc_raw else pp_os_notes_slugify title_raw in
+        let did = if pp_os_notes_slug_ok cand && not (list_mem cand docs) then cand else pp_os_notes_pick_doc_go docs 1 in
+        let title = if title_raw == "" then did else title_raw in
+        let _ = tcvm_pp_notes_doc_create ident.name did title in
+        tcvm_pricklypear_resp_redirect ("/notes/" ++ did)
+      else
+        let docs = match tcvm_pp_notes_docs_list ident.name with | <"ok" | xs> -> xs | _ -> [] in
+        let pane = pp_os_notes_render_list_pane ident.name docs in
+        if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 pane
+        else tcvm_pricklypear_resp_html 200 (pp_os_page_at "/notes" "Notes" ident (pane ++ "<script src=\"/static/notes.js\" defer></script>"))
+    else if path == "/notes/new" && meth == "POST" then
+      let form = pp_os_parse_form req.body in
+      let title_raw = bytes_trim (pp_os_form_get form "title") in
+      let doc_raw = bytes_trim (pp_os_form_get form "doc") in
+      let docs = match tcvm_pp_notes_docs_list ident.name with | <"ok" | xs> -> xs | _ -> [] in
+      let cand = if doc_raw != "" then pp_os_notes_slugify doc_raw else pp_os_notes_slugify title_raw in
+      let did = if pp_os_notes_slug_ok cand && not (list_mem cand docs) then cand else pp_os_notes_pick_doc_go docs 1 in
+      let title = if title_raw == "" then did else title_raw in
+      let _ = tcvm_pp_notes_doc_create ident.name did title in
+      tcvm_pricklypear_resp_redirect ("/notes/" ++ did)
+    else
+      let did = bytes_trim (bytes_slice_from path 7) in
+      if not (pp_os_notes_slug_ok did) then
+        tcvm_pricklypear_error_to_http "tcvm_pricklypear_bad_request" false req.htmx.is_hx
+      else
+        let _ = if did == "welcome" then pp_os_ensure_welcome_note ident.name else <> in
+        if meth == "POST" then
+          let form = pp_os_parse_form req.body in
+          let _ = pp_os_notes_apply_post ident did form in
+          (match tcvm_pp_notes_doc_get ident.name did with
+           | <"ok" | doc> ->
+               if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_notes_render_doc_pane did doc)
+               else tcvm_pricklypear_resp_redirect ("/notes/" ++ did)
+           | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false req.htmx.is_hx)
+        else
+          (match tcvm_pp_notes_doc_get ident.name did with
+           | <"ok" | doc> ->
+               let pane = pp_os_notes_render_doc_pane did doc in
+               if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 pane
+               else tcvm_pricklypear_resp_html 200 (pp_os_page_at ("/notes/" ++ did) (tcvm_pp_notes_node_title (tcvm_pp_notes_doc_root_of doc)) ident (pane ++ "<script src=\"/static/notes.js\" defer></script>"))
+           | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false req.htmx.is_hx)
+
 def pp_os_try_static req =
   let meth = req.method in
   let path = req.path in
@@ -6568,10 +6974,124 @@ def pp_os_try_static req =
         <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_packages_js>
     | path == "/static/drive.js" ->
         <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_drive_js>
+    | path == "/static/notes.js" ->
+        <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_notes_js>
     | _ -> <"none" |>
 
 def pp_os_is_mutating_method m =
   m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH"
+
+def pp_os_ct_eq a b =
+  let la = bytes_len a in
+  let lb = bytes_len b in
+  if la != lb then false
+  else
+    let rec go i diff =
+      if i >= la then diff == 0
+      else
+        let ca = bytes_at a i in
+        let cb = bytes_at b i in
+        go (i + 1) (if ca == cb then diff else diff + 1)
+    in
+    go 0 0
+
+def pp_os_is_loopback_host raw_host =
+  let h = ascii_lower (bytes_trim raw_host) in
+  h == "127.0.0.1"
+  || bytes_starts_with "127.0.0.1:" h
+  || h == "localhost"
+  || bytes_starts_with "localhost:" h
+  || h == "[::1]"
+  || bytes_starts_with "[::1]:" h
+
+def pp_os_has_proxy_headers hdrs =
+  match kv_get "x-forwarded-for" hdrs with
+  | <"some" | v> when bytes_trim v != "" -> true
+  | _ ->
+      (match kv_get "x-forwarded-host" hdrs with
+       | <"some" | v> when bytes_trim v != "" -> true
+       | _ ->
+           (match kv_get "x-forwarded-proto" hdrs with
+            | <"some" | v> when bytes_trim v != "" -> true
+            | _ ->
+                (match kv_get "x-real-ip" hdrs with
+                 | <"some" | v> when bytes_trim v != "" -> true
+                 | _ ->
+                     (match kv_get "forwarded" hdrs with
+                      | <"some" | v> when bytes_trim v != "" -> true
+                      | _ -> false))))
+
+def pp_os_issue_local_session ident =
+  let raw_sid = tcvm_crypto_aead_hex_encode (prim("host.random_bytes", 32)) in
+  if bytes_len raw_sid != 64 then <"err" | "rng_failed">
+  else
+    let now_s = prim("host.now_ns", <>) / 1000000000 in
+    let sh = bytes_sha256 raw_sid in
+    let sess = {
+      sid_hash = sh;
+      id = ident.id;
+      name = ident.name;
+      is_admin = ident.is_admin;
+      csrf_hash = bytes_sha256 ("csrf:" ++ sh);
+      expires_at = now_s + 604800
+    } in
+    let rec put_sess n =
+      if n <= 0 then <"err" | "cas_conflict">
+      else
+        let prev = prim("store.get_root", "os/sessions") in
+        let existing = match prev with
+          | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+          | _ -> []
+        in
+        let nh = prim("store.put", list_rev (sess :: list_rev existing)) in
+        if prim("store.cas_root", "os/sessions", prev, nh) then <"ok" | raw_sid>
+        else put_sess (n - 1)
+    in
+    put_sess 6
+
+def pp_os_handle_auth_local req =
+  let host_h = match kv_get "host" req.headers with | <"some" | v> -> v | _ -> "" in
+  if pp_os_configured_domain <> != "" || pp_os_has_proxy_headers req.headers || not (pp_os_is_loopback_host host_h) then
+    tcvm_pricklypear_resp_html 403 "<!doctype html><meta charset=\"utf-8\"><h1>Forbidden</h1><p>Local bootstrap login is disabled outside direct loopback.</p>"
+  else
+    let raw_tok = bytes_trim (pp_os_query_get req.query "token") in
+    if bytes_len raw_tok < 32 then
+      tcvm_pricklypear_resp_html 403 "<!doctype html><meta charset=\"utf-8\"><h1>Invalid Token</h1><p>Missing or malformed local bootstrap token.</p>"
+    else
+      let prev = prim("store.get_root", pp_os_local_tok_root) in
+      match prev with
+      | <true, h> ->
+          (match prim("store.get", h) with
+           | <true, <"local_tok" | u, stored_hash, exp_ns>> ->
+               let now_ns = prim("host.now_ns", <>) in
+               let cand_hash = bytes_sha256 raw_tok in
+               if now_ns > exp_ns || not (pp_os_ct_eq stored_hash cand_hash) then
+                 tcvm_pricklypear_resp_html 403 "<!doctype html><meta charset=\"utf-8\"><h1>Token Expired or Invalid</h1><p>Restart your local Pricklypear launcher to open a fresh session, or <a href=\"/login\">sign in</a>.</p>"
+               else
+                 let burned = prim("store.put", <"used" |>) in
+                 if not (prim("store.cas_root", pp_os_local_tok_root, prev, burned)) then
+                   tcvm_pricklypear_resp_html 403 "<!doctype html><meta charset=\"utf-8\"><h1>Token Already Used</h1><p>This one-time login link was already redeemed.</p>"
+                 else
+                   let ids = match prim("store.get_root", "os/identities") with
+                     | <true, ih> -> (match prim("store.get", ih) with | <true, xs> -> xs | _ -> [])
+                     | _ -> []
+                   in
+                   let rec find_u xs =
+                     match xs with
+                     | [] -> <"none" |>
+                     | hd :: tl -> if hd.name == u then <"some" | hd> else find_u tl
+                   in
+                   (match find_u ids with
+                    | <"none" |> -> tcvm_pricklypear_resp_redirect "/login"
+                    | <"some" | ident> ->
+                        (match pp_os_issue_local_session ident with
+                         | <"ok" | raw_sid> ->
+                             tcvm_pricklypear_resp_header "Set-Cookie"
+                               ("pp_sid=" ++ raw_sid ++ "; HttpOnly; SameSite=Lax; Path=/")
+                               (tcvm_pricklypear_resp_redirect "/")
+                         | _ -> tcvm_pricklypear_resp_redirect "/login"))
+           | _ -> tcvm_pricklypear_resp_html 403 "<!doctype html><meta charset=\"utf-8\"><h1>Token Already Used</h1><p>This one-time login link was already redeemed or does not exist.</p>")
+      | _ -> tcvm_pricklypear_resp_html 403 "<!doctype html><meta charset=\"utf-8\"><h1>No Active Token</h1><p>No active local bootstrap token.</p>"
 
 def pp_os_dispatch_authed req raw_req ident meta_csrf =
   let meth = req.method in
@@ -6579,6 +7099,8 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
   cond
   | path == "/welcome" && (meth == "GET" || meth == "HEAD") ->
       tcvm_pricklypear_resp_html 200 (pp_os_render_welcome_page ident)
+  | path == "/auth/local" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_auth_local req
   | path == "/signup" && (meth == "GET" || meth == "HEAD") ->
       pp_os_render_signup_page ident ""
   | path == "/signup" && meth == "POST" ->
@@ -6761,6 +7283,8 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_live_route req ident
   | bytes_starts_with "/apps/" path ->
       pp_os_handle_dynamic_app req ident
+  | path == "/notes" || bytes_starts_with "/notes/" path ->
+      pp_os_handle_notes req ident
   | pp_os_is_native_habitat_path path ->
       pp_os_dispatch_native_habitat req ident meta_csrf
   | _ ->
@@ -7122,6 +7646,53 @@ export def pp_os_list_users_cli _ =
     <"signups_max_users", jint mu>;
     <"users", jarr (list_map mk ids)>
   ])
+
+export def pp_os_mint_local_token user_arg =
+  let u = bytes_trim user_arg in
+  let ids = match prim("store.get_root", "os/identities") with
+    | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+    | _ -> []
+  in
+  let rec has_u xs =
+    match xs with
+    | [] -> false
+    | hd :: tl -> if hd.name == u then true else has_u tl
+  in
+  if u == "" || not (has_u ids) then
+    json_encode (jobj [<"ok", jbool false>; <"error", jstr "user_not_found">])
+  else
+    let raw_tok = tcvm_crypto_aead_hex_encode (prim("host.random_bytes", 32)) in
+    if bytes_len raw_tok != 64 then
+      json_encode (jobj [<"ok", jbool false>; <"error", jstr "rng_failed">])
+    else
+      let now_ns = prim("host.now_ns", <>) in
+      let exp_ns = now_ns + 60000000000 in
+      let tok_h = bytes_sha256 raw_tok in
+      match pp_os_store_save pp_os_local_tok_root (<"local_tok" | u, tok_h, exp_ns>) with
+      | <"ok" | _> ->
+          json_encode (jobj [<"ok", jbool true>; <"user", jstr u>; <"token", jstr raw_tok>; <"ttl_s", jint 60>])
+      | <"err" | e> ->
+          json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_os_vault_keygen_cli _ =
+  let raw32 = prim("host.random_bytes", 32) in
+  if bytes_len raw32 != 32 then
+    json_encode (jobj [<"ok", jbool false>; <"error", jstr "rng_failed">])
+  else
+    match tcvm_crypto_aead_x25519_public raw32 with
+    | <"ok" | pub_raw> ->
+        if bytes_len pub_raw != 32 || tcvm_crypto_aead_is_low_order_u pub_raw then
+          json_encode (jobj [<"ok", jbool false>; <"error", jstr "keygen_failed">])
+        else
+          let priv_hex = tcvm_crypto_aead_hex_encode raw32 in
+          let pub_hex = tcvm_crypto_aead_hex_encode pub_raw in
+          (match pp_os_store_save pp_os_vault_pubkey_root pub_hex with
+           | <"ok" | _> ->
+               json_encode (jobj [<"ok", jbool true>; <"priv_hex", jstr priv_hex>; <"pub_hex", jstr pub_hex>])
+           | <"err" | e> ->
+               json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+    | _ ->
+        json_encode (jobj [<"ok", jbool false>; <"error", jstr "x25519_pub_failed">])
 
 export def pp_os_vault_set_pubkey pub_hex =
   let clean = ascii_lower (bytes_trim pub_hex) in

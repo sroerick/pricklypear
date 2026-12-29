@@ -680,7 +680,12 @@ export def pp_os_erde_worker_get_llm_cfg user =
     json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
   else
     let ns = "erde/u/" ++ who in
-    match erde_thread_get_llm_cfg ns with
+    let raw_cfg =
+      match prim("store.get_root", ns ++ "/llm_cfg") with
+      | <true, _> -> erde_thread_get_llm_cfg ns
+      | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 32768>
+    in
+    match raw_cfg with
     | <"llm_cfg" | wire, base_url, model, key_name, max_tok> ->
         json_encode (jobj [
           <"ok", jbool true>;
@@ -726,7 +731,12 @@ export def pp_os_erde_worker_tick user =
            let _ = erde_thread_fail ns tid "no pending user message found" in
            "err:" ++ tid
        | <"some" | hist, prompt> ->
-           (match ew_runtime_llm_cfg (erde_thread_get_llm_cfg ns) with
+           let eff_raw_cfg =
+             match prim("store.get_root", ns ++ "/llm_cfg") with
+             | <true, _> -> erde_thread_get_llm_cfg ns
+             | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 32768>
+           in
+           (match ew_runtime_llm_cfg eff_raw_cfg with
             | <"err" | reason> ->
                 let _ = erde_thread_fail ns tid ("invalid LLM config: " ++ reason) in
                 "err:" ++ tid
@@ -737,7 +747,7 @@ export def pp_os_erde_worker_tick user =
                 let on_llm = fn _cfg -> erde_thread_set_status ns tid "running" "Calling model..." in
                 let on_tool = fn tname summary -> erde_thread_append_trace ns tid "tool" ("Tool: " ++ tname) summary in
                 let exec_fn = fn tname tinp -> pp_os_erde_exec_tool who tname tinp in
-                (match erde_run_turn_live actor 10 32000 llm_cfg policy pp_os_erde_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
+                (match erde_run_turn_live actor 10 128000 llm_cfg policy pp_os_erde_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
                  | <"ok" | reply> ->
                      let clean = if bytes_len reply == 0 then "(empty reply)" else reply in
                      let _ = erde_thread_complete ns tid clean in

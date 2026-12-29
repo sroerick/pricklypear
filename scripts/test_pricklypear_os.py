@@ -156,7 +156,7 @@ def main() -> int:
 
         st, _, _, body = req(port, "GET", "/erde", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /erde agent console -> 200")
-        assert_true('id="erde-pane"' in body and "erde/u/admin" in body and "Hi, I'm Erde." in body, "/erde renders clean chat UI + user namespace", body[:300])
+        assert_true('id="erde-pane"' in body and "erde/u/admin" in body and "Hi, I'm Erde." in body and "32768" in body, "/erde renders clean chat UI + 32768 default max_tokens", body[:300])
 
         st, _, _, body = req(port, "POST", "/api/erde/config", json.dumps({
             "wire": "openai",
@@ -372,10 +372,23 @@ def main() -> int:
         assert_true('"/notes/welcome"' in body, "Minimal Filmstrip opens Welcome Note alongside Erde")
         assert_true('"/notes"' in body and '"/erde"' in body and '"/office"' not in body, "Untouched minimal install has core apps only (no hardcoded showcase apps)")
 
-        # Auto-seeded Welcome Note exists on first login
+        # Auto-seeded Welcome Note exists on first login with clean OmniOutliner UI (zero exposed edit/add form clutter)
         st, _, _, body = req(port2, "GET", "/notes/welcome", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /notes/welcome auto-seeded -> 200")
         assert_true("Welcome to Pricklypear" in body and "agent harness" in body, "Welcome note explains self-editing harness")
+        assert_true('class="ol-tree"' in body and 'data-ol-add=' in body and 'data-ol-edit=' in body and '/static/notes.js' in body, "Notes uses OmniOutliner icon controls")
+        assert_true('class="note-add"' not in body and 'class="note-edit"' not in body, "Notes removes exposed edit/add form clutter")
+        st, _, _, body = req(port2, "GET", "/static/notes.js")
+        assert_eq(st, 200, "GET /static/notes.js -> 200")
+        assert_true("__ppNotesInit" in body, "notes.js payload valid")
+        # Inline add child + state toggle via POST /notes/welcome works cleanly
+        st, _, _, frag = req(
+            port2, "POST", "/notes/welcome",
+            urllib.parse.urlencode({"action": "add", "parent": "w-tips", "title": "Nested child item", "body": "Clean outline", "state": "none"}),
+            {**auth_hdr, "Content-Type": "application/x-www-form-urlencoded", "HX-Request": "true"},
+        )
+        assert_eq(st, 200, "HX POST /notes/welcome add child -> 200")
+        assert_true("Nested child item" in frag and 'class="ol-kids"' in frag, "Added child renders nested inside .ol-kids")
 
         # Pi + Roam Studio remains available at GET /studio
         st, _, _, body = req(
