@@ -182,6 +182,41 @@ def test_worker_speedups_and_guards() -> None:
         )
         assert rok and not r429 and len(rev_rpcs) == 1
         assert "Collapsed rail click handler" in rev_rpcs[0]["note"]
+
+        # 5. propose_design tool posts concrete options and pauses ticket at needs_approval
+        design_rpcs: list[tuple[str, dict]] = []
+
+        class FakeDesignClient(FakeClient):
+            def rpc(self, method: str, params: dict | None = None):
+                params = params or {}
+                design_rpcs.append((method, params))
+                return super().rpc(method, params)
+
+        design_turns = iter([
+            ("", [{
+                "id": "d1",
+                "name": "propose_design",
+                "args": {
+                    "summary": "Minimize vs width-cycle button behavior",
+                    "options": [
+                        {"label": "Option A", "description": "Single button with deferred collapse"},
+                        {"label": "Option B", "description": "Separate Minimize button + hover-deferred size cycle"},
+                    ],
+                    "recommendation": "Option B preserves prevWidth restore cleanly.",
+                },
+            }]),
+        ])
+        wmod.call_llm = lambda cfg, sys_p, msgs, tools, max_tokens=8192: next(design_turns)
+        dok, d429, dsum = wmod.run_fixer_lane(
+            FakeDesignClient(),
+            {"bug_id": "FB-9999", "model": "mock-designer", "thread_id": "FB-9999"},
+            "", "", max_steps=6, max_step_retries=2,
+        )
+        assert dok and not d429 and "design proposal:" in dsum
+        comment_calls = [p for m, p in design_rpcs if m == "bugs.comment"]
+        status_calls = [p for m, p in design_rpcs if m == "bugs.status"]
+        assert len(comment_calls) == 1 and "Option B" in comment_calls[0]["note"]
+        assert len(status_calls) == 1 and status_calls[0]["status"] == "needs_approval"
     finally:
         wmod.call_llm = orig_call_llm
         wmod.resolve_llm_config = orig_resolve
@@ -381,7 +416,43 @@ def run_all_tests() -> None:
             assert new_meta["git_sha"] != base_sha
             print("PASS 7: checkpoint bundled 2 fixes -> deployed & refreshed CAS base_sha")
 
-            # 8. Local dev-box Chromium CDP staging & screenshot -> CAS blob upload
+            # 8. Fast raw REPL source clone (/api/live/src/<def>) + zero-restart admin static live override
+            orig_fs_js = urllib.request.urlopen(f"{base_url}/static/filmstrip.js", timeout=10).read().decode("utf-8")
+            repl_override_src = 'export def pp_os_filmstrip_showcase_js = "/* live-repl-override-ok */\\nconsole.log(1);"'
+            creq = urllib.request.Request(
+                f"{base_url}/api/compile",
+                data=json.dumps({"src": repl_override_src}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {admin_tok}"},
+                method="POST",
+            )
+            cres = json.loads(urllib.request.urlopen(creq, timeout=20).read().decode("utf-8"))
+            assert cres["ok"] is True
+
+            # Raw source endpoint returns exact unescaped Tuna source in <1s
+            sreq = urllib.request.Request(f"{base_url}/api/live/src/admin/pp_os_filmstrip_showcase_js", headers={"Authorization": f"Bearer {admin_tok}"})
+            with urllib.request.urlopen(sreq, timeout=10) as sr:
+                raw_src = sr.read().decode("utf-8")
+                assert raw_src == repl_override_src, f"raw src mismatch: {raw_src!r}"
+                assert len(sr.headers.get("X-PP-CAS-Hash", "")) == 64
+
+            # /static/filmstrip.js immediately serves the admin REPL override with X-PP-Live-Override: 1
+            with urllib.request.urlopen(f"{base_url}/static/filmstrip.js", timeout=10) as fr:
+                overridden_js = fr.read().decode("utf-8")
+                assert "live-repl-override-ok" in overridden_js
+                assert fr.headers.get("X-PP-Live-Override") == "1"
+
+            ovs = client.rpc("live.overrides", {})
+            assert "filmstrip.js" in ovs["active"], ovs
+
+            # Clearing override immediately restores original booted .tpack JS
+            clr = client.rpc("live.clear_override", {"asset": "filmstrip.js"})
+            assert clr["cleared"] == "filmstrip.js"
+            with urllib.request.urlopen(f"{base_url}/static/filmstrip.js", timeout=10) as fr2:
+                restored_js = fr2.read().decode("utf-8")
+                assert restored_js == orig_fs_js and fr2.headers.get("X-PP-Live-Override") is None
+            print("PASS 8: live REPL raw source clone (/api/live/src/*) + zero-restart admin static override & clear verified")
+
+            # 9. Local dev-box Chromium CDP staging & screenshot -> CAS blob upload
             if CDP_REVIEW_MJS.is_file() and Path(CHROMIUM_BIN).exists():
                 snap = stage_and_snap(None, route="/feedback", viewport="desktop")
                 assert snap["ok"], f"stage_and_snap failed: {snap}"

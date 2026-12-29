@@ -298,7 +298,11 @@ RULES:
    Note: if the ticket contains `[element: ... | frame: /]`, snap `"/"` (the outer Filmstrip shell) too!
 4. ALWAYS verify with `stage_and_snap` on the bug's route + viewport after patching (ensure zero console/network errors).
 5. Once verified, call `submit_fix(summary=...)` to publish the immutable CAS candidate for mandatory review.
-6. If a ticket is blank, gibberish, or completely unactionable (e.g. just "hnmmm" or empty notes with no description),
+6. If a ticket involves genuinely ambiguous UX/interaction-design choices with multiple reasonable directions (and no
+   human decision is yet recorded in prior history/comments), inspect the code and snap the current screen, then call
+   `propose_design(summary=..., options=[...], recommendation=...)` to present 2-3 concrete options and pause for human
+   sign-off instead of guessing in code.
+7. If a ticket is blank, gibberish, or completely unactionable (e.g. just "hnmmm" or empty notes with no description),
    call `flag_needs_info(reason=...)` immediately instead of guessing or making random edits.
 """
 
@@ -394,6 +398,31 @@ FIXER_TOOLS = [
                 "summary": {"type": "string", "description": "Concise 1-2 sentence summary of the root cause and fix"},
             },
             "required": ["summary"],
+        },
+    },
+    {
+        "name": "propose_design",
+        "description": "Propose 2-3 concrete UX/design options and pause the ticket at needs_approval for human choice before coding.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "Short statement of the design tension / question"},
+                "options": {
+                    "type": "array",
+                    "description": "2-3 concrete options",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string"},
+                            "description": {"type": "string"},
+                            "tradeoff": {"type": "string"},
+                        },
+                        "required": ["label", "description"],
+                    },
+                },
+                "recommendation": {"type": "string", "description": "Which option you recommend and why"},
+            },
+            "required": ["summary", "options", "recommendation"],
         },
     },
     {
@@ -731,6 +760,36 @@ def run_fixer_lane(
                                 submitted = True
                                 final_summary = summary
                                 result_str = f"OK submitted CAS candidate for {bug_id} (status -> in_review)"
+                    elif name == "propose_design":
+                        summary = str(args.get("summary") or "").strip()
+                        options = args.get("options") or []
+                        rec = str(args.get("recommendation") or "").strip()
+                        if not summary or not isinstance(options, list) or len(options) < 2:
+                            result_str = "error: propose_design requires summary and at least 2 concrete options"
+                        else:
+                            lines = [f"Design proposal: {summary}", ""]
+                            for idx, opt in enumerate(options[:4], start=1):
+                                if isinstance(opt, dict):
+                                    lbl = str(opt.get("label") or f"Option {idx}").strip()
+                                    desc = str(opt.get("description") or "").strip()
+                                    tr = str(opt.get("tradeoff") or "").strip()
+                                    lines.append(f"- **{lbl}**: {desc}" + (f" _(tradeoff: {tr})_" if tr else ""))
+                                else:
+                                    lines.append(f"- Option {idx}: {opt}")
+                            if rec:
+                                lines.append("")
+                                lines.append(f"Recommendation: {rec}")
+                            lines.append("")
+                            lines.append("Reply with your preferred option and set status to `triaged` or `open` to implement.")
+                            proposal_txt = "\n".join(lines)
+                            c_params: dict[str, Any] = {"id": bug_id, "note": proposal_txt}
+                            if before_png_hash:
+                                c_params["attachments"] = [{"name": f"{bug_id}-current.png", "mime": "image/png", "hash": before_png_hash, "bytes": 0}]
+                            client.rpc("bugs.comment", c_params)
+                            client.rpc("bugs.status", {"id": bug_id, "status": "needs_approval", "note": f"Design proposal posted ({len(options)} options); awaiting human pick"})
+                            submitted = True
+                            final_summary = f"design proposal: {summary}"
+                            result_str = f"OK posted design proposal ({len(options)} options) and paused {bug_id} at needs_approval"
                     elif name == "flag_needs_info":
                         reason = str(args.get("reason") or "Ticket lacks actionable details").strip()
                         client.rpc("bugs.status", {"id": bug_id, "status": "needs_approval", "note": f"Factory fixer flagged needs_info: {reason}"})

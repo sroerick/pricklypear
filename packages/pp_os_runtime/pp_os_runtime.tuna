@@ -839,6 +839,66 @@ def pp_os_eval_live ident branch_str src fuel persist =
 
 def pp_os_live_index_root user = "live/" ++ user ++ "/index"
 def pp_os_live_def_root user name = "live/" ++ user ++ "/def/" ++ name
+def pp_os_live_src_root user name = "live/" ++ user ++ "/src/" ++ name
+def pp_os_live_override_root asset = "os/live_override/" ++ asset
+
+def pp_os_override_asset_for_def dname =
+  match dname with
+  | "pp_os_filmstrip_showcase_js" -> "filmstrip.js"
+  | "pp_os_notes_js" -> "notes.js"
+  | "pp_os_studio_js" -> "studio.js"
+  | "pp_os_drive_js" -> "drive.js"
+  | "pp_os_packages_js" -> "packages.js"
+  | "pp_os_feedback_widget_js" -> "feedback.js"
+  | "pp_os_theme_js" -> "theme.js"
+  | "pp_os_theme_css" -> "theme.css"
+  | _ -> ""
+
+def pp_os_known_override_assets =
+  ["filmstrip.js"; "notes.js"; "studio.js"; "drive.js"; "packages.js"; "feedback.js"; "theme.js"; "theme.css"]
+
+def pp_os_live_override_get asset =
+  match pp_os_store_load (pp_os_live_override_root asset) with
+  | <"some" | _h, <"pp_live_asset" | _, body>> when pp_os_probe_bytes body && bytes_len body > 0 ->
+      <"some" | body>
+  | _ -> <"none" |>
+
+def pp_os_live_override_clear asset =
+  let a = bytes_trim asset in
+  if a == "*" || a == "all" then
+    let rec clr xs =
+      match xs with
+      | [] -> <"ok" | "all">
+      | nm :: rest ->
+          let _ = pp_os_store_save (pp_os_live_override_root nm) (<"cleared" |>) in
+          clr rest
+    in
+    clr pp_os_known_override_assets
+  else if list_mem a pp_os_known_override_assets then
+    match pp_os_store_save (pp_os_live_override_root a) (<"cleared" |>) with
+    | <"ok" | _> -> <"ok" | a>
+    | err -> err
+  else <"err" | "unknown_override_asset">
+
+def pp_os_maybe_apply_live_override ident dname fn_val =
+  if not ident.is_admin then ""
+  else
+    let asset = pp_os_override_asset_for_def dname in
+    if asset == "" then ""
+    else
+      let resolved =
+        if pp_os_probe_bytes fn_val then <"ok" | fn_val>
+        else
+          match pp_os_step_with_caps ident pp_os_default_fuel fn_val <> with
+          | <"ok" | val, _> when pp_os_probe_bytes val -> <"ok" | val>
+          | _ -> <"err" | "not_bytes">
+      in
+      match resolved with
+      | <"ok" | body> when bytes_len body > 0 && bytes_len body <= 262144 ->
+          (match pp_os_store_save (pp_os_live_override_root asset) (<"pp_live_asset" | asset, body>) with
+           | <"ok" | _> -> asset
+           | _ -> "")
+      | _ -> ""
 
 def pp_os_live_list user =
   match pp_os_store_load (pp_os_live_index_root user) with
@@ -846,10 +906,24 @@ def pp_os_live_list user =
   | _ -> []
 
 def pp_os_tombstone_live_def user name =
+  let _ =
+    let sr = pp_os_live_src_root user name in
+    match prim("store.get_root", sr) with
+    | <true, _> -> pp_os_store_save sr (<"deleted" |>)
+    | _ -> <"ok" | "">
+  in
   let r = pp_os_live_def_root user name in
   match prim("store.get_root", r) with
   | <true, _> -> pp_os_store_save r (<"deleted" |>)
   | _ -> <"ok" | "">
+
+def pp_os_live_read_src user name =
+  match pp_os_store_load (pp_os_live_src_root user name) with
+  | <"some" | h, <"live_src" | _, src>> -> <"ok" | h, src>
+  | _ ->
+      (match pp_os_store_load (pp_os_live_def_root user name) with
+       | <"some" | h, <"live_def" | _, src, _>> -> <"ok" | h, src>
+       | _ -> <"err" | "not_found">)
 
 def pp_os_compile_program ident src =
   let trimmed = bytes_trim src in
@@ -864,6 +938,8 @@ def pp_os_compile_program ident src =
           match xs with
           | [] -> <"ok" | list_rev saved, drops>
           | <dname, fn_val> :: rest ->
+              let _ = pp_os_store_save (pp_os_live_src_root ident.name dname) (<"live_src" | dname, trimmed>) in
+              let _ = pp_os_maybe_apply_live_override ident dname fn_val in
               let rec_obj = <"live_def" | dname, trimmed, fn_val> in
               (match pp_os_store_save (pp_os_live_def_root ident.name dname) rec_obj with
                | <"ok" | dh> ->
@@ -7441,8 +7517,21 @@ def pp_os_rpc_dispatch id_val method params ident =
         if owner != ident.name && not ident.is_admin then pp_os_rpc_err id_val (-32003) "forbidden"
         else
           let entries = pp_os_live_list owner in
-          let mk = fn kv -> match kv with | <d, h> -> jobj [<"def", jstr d>; <"hash", jstr h>; <"url", jstr ("/live/" ++ owner ++ "/" ++ d)>] | _ -> jobj [] in
+          let mk = fn kv -> match kv with | <d, h> -> jobj [<"def", jstr d>; <"hash", jstr h>; <"url", jstr ("/live/" ++ owner ++ "/" ++ d)>; <"src_url", jstr ("/api/live/src/" ++ owner ++ "/" ++ d)>] | _ -> jobj [] in
           pp_os_rpc_ok id_val (jobj [<"user", jstr owner>; <"defs", jarr (list_map mk entries)>])
+  | "live.overrides" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else
+        let active = list_filter (fn a -> match pp_os_live_override_get a with | <"some" | _> -> true | _ -> false) pp_os_known_override_assets in
+        pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"active", jarr (list_map jstr active)>; <"supported", jarr (list_map jstr pp_os_known_override_assets)>])
+  | "live.clear_override" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else if not ident.is_admin then pp_os_rpc_err id_val (-32003) "forbidden"
+      else
+        let asset = pp_os_str_or "asset" params "*" in
+        (match pp_os_live_override_clear asset with
+         | <"ok" | cleared> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"cleared", jstr cleared>])
+         | <"err" | e> -> pp_os_rpc_err id_val (-32602) e)
   | "erde.thread" ->
       if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
       else pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
@@ -8123,6 +8212,43 @@ def pp_os_handle_notes req ident =
                else tcvm_pricklypear_resp_html 200 (pp_os_page_at ("/notes/" ++ did) (tcvm_pp_notes_node_title (tcvm_pp_notes_doc_root_of doc)) ident (pane ++ "<script src=\"/static/notes.js\" defer></script>"))
            | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false req.htmx.is_hx)
 
+def pp_os_static_serve asset ctype max_age fallback =
+  match pp_os_live_override_get asset with
+  | <"some" | body> ->
+      tcvm_pricklypear_resp_new 200 [
+        <"Content-Type", ctype>;
+        <"Cache-Control", "no-cache">;
+        <"X-PP-Live-Override", "1">
+      ] body
+  | _ ->
+      tcvm_pricklypear_resp_new 200 [
+        <"Content-Type", ctype>;
+        <"Cache-Control", "public, max-age=" ++ max_age>
+      ] fallback
+
+def pp_os_handle_api_live_src req ident path =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let rest = bytes_slice_from path 14 in
+    let <owner, dname> =
+      match bytes_split_once "/" rest with
+      | <"some" | u, dn> -> <bytes_trim u, bytes_trim dn>
+      | _ -> <ident.name, bytes_trim rest>
+    in
+    if owner == "" || dname == "" || bytes_contains dname "/" || bytes_contains dname ".." then
+      tcvm_pricklypear_resp_text 400 "invalid_def_name"
+    else if owner != ident.name && not ident.is_admin then
+      tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" true false
+    else
+      match pp_os_live_read_src owner dname with
+      | <"ok" | h, src> ->
+          tcvm_pricklypear_resp_new 200 [
+            <"Content-Type", "text/plain; charset=utf-8">;
+            <"Cache-Control", "no-store">;
+            <"X-PP-CAS-Hash", h>
+          ] src
+      | _ -> tcvm_pricklypear_resp_text 404 "not_found"
+
 def pp_os_try_static req =
   let meth = req.method in
   let path = req.path in
@@ -8132,9 +8258,9 @@ def pp_os_try_static req =
     | path == "/favicon.ico" ->
         <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "image/svg+xml">; <"Cache-Control", "public, max-age=86400">] pp_os_favicon_svg>
     | path == "/static/theme.css" ->
-        <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "text/css; charset=utf-8">; <"Cache-Control", "public, max-age=300">] (pp_os_theme_css ++ "\n" ++ pp_hx_optimistic_css)>
+        <"some" | pp_os_static_serve "theme.css" "text/css; charset=utf-8" "300" (pp_os_theme_css ++ "\n" ++ pp_hx_optimistic_css)>
     | path == "/static/theme.js" ->
-        <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_theme_js>
+        <"some" | pp_os_static_serve "theme.js" "application/javascript; charset=utf-8" "300" pp_os_theme_js>
     | path == "/static/htmx.min.js" ->
         <"some" | pp_os_with_cors req (tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=3600">] pp_htmx_js)>
     | path == "/static/hx-multipart.js" ->
@@ -8142,17 +8268,17 @@ def pp_os_try_static req =
     | path == "/static/hx-optimistic.js" ->
         <"some" | pp_os_with_cors req (tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_hx_optimistic_js)>
     | path == "/static/feedback.js" ->
-        <"some" | pp_os_with_cors req (tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_feedback_widget_js)>
+        <"some" | pp_os_with_cors req (pp_os_static_serve "feedback.js" "application/javascript; charset=utf-8" "300" pp_os_feedback_widget_js)>
     | path == "/static/filmstrip.js" ->
-        <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_filmstrip_showcase_js>
+        <"some" | pp_os_static_serve "filmstrip.js" "application/javascript; charset=utf-8" "300" pp_os_filmstrip_showcase_js>
     | path == "/static/studio.js" ->
-        <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_studio_js>
+        <"some" | pp_os_static_serve "studio.js" "application/javascript; charset=utf-8" "300" pp_os_studio_js>
     | path == "/static/packages.js" ->
-        <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_packages_js>
+        <"some" | pp_os_static_serve "packages.js" "application/javascript; charset=utf-8" "300" pp_os_packages_js>
     | path == "/static/drive.js" ->
-        <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_drive_js>
+        <"some" | pp_os_static_serve "drive.js" "application/javascript; charset=utf-8" "300" pp_os_drive_js>
     | path == "/static/notes.js" ->
-        <"some" | tcvm_pricklypear_resp_new 200 [<"Content-Type", "application/javascript; charset=utf-8">; <"Cache-Control", "public, max-age=300">] pp_os_notes_js>
+        <"some" | pp_os_static_serve "notes.js" "application/javascript; charset=utf-8" "300" pp_os_notes_js>
     | _ -> <"none" |>
 
 def pp_os_is_mutating_method m =
@@ -8376,6 +8502,8 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_api_repl req ident
   | path == "/api/compile" && meth == "POST" ->
       pp_os_handle_api_compile req ident
+  | bytes_starts_with "/api/live/src/" path && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_live_src req ident path
   | path == "/api/call" && meth == "POST" ->
       pp_os_handle_api_call req ident
   | path == "/profile" && (meth == "GET" || meth == "HEAD") ->
