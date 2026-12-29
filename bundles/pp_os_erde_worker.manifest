@@ -1,8 +1,8 @@
 (package
   (name "pkg/pp_os_erde_worker")
-  (version "0.8.3")
-  (root_hash "51c263e2fd3440343ee144c61ef02648b164388f5275febe738e389d39cdc0bb")
-  (spec_hash "137173be7d13dd8c4b979f52211d9a88a88924aed887dabf55c44141e905ecf7")
-  (tpack_bytes 697446)
+  (version "0.8.4")
+  (root_hash "760aa6dca78d6f0a6fff37ae0282ada20974740a7f785b70785de80f4ef5705b")
+  (spec_hash "394bf1c7053c63992d51dd4e9abe70a8b8b69a5fc61a4794805a3738b6afc985")
+  (tpack_bytes 697452)
   (deps ("core/json" "33765ce4260e63dd3896ff2c715bbe02f118ffea166d8c96243448dcd9e4a0da") ("core/std" "499af014beff1c76a0cb20ef6480ab5f05f9e7002c191bda9b5fb488b1845e3b") ("pkg/tcvm_erde_runner" "ae7df13d3290a5b038bc633fafe13f43e72e220aae71a12f6f4441b841be7e8a") ("pkg/tcvm_erde_thread" "6b8742abb634d937b1f1ebeb88ee8c33a5559f00c5ef3393709c86088ab44d56") ("pkg/tcvm_pp_notes" "7ab3266877d95a2a80be839dbb906e09ddac239f58d6d27e1ce5daddaa531c53"))
-  (defs ("pp_os_erde_exec_tool" "dc1581a328a80ff7693cd5fa93f4e74861b16a0eb2c9d63c5c20fd741d4016f5") ("pp_os_erde_exec_tool_json" "312739aac418c3b944e0a63c05f2e3c30db982625487f079e13ff40da95fe4d1") ("pp_os_erde_tool_names" "3821d90b267cee4317251dcc79cbd41233892bfea26e787d4543aaab8892c5c1") ("pp_os_erde_tools" "d2f12bff45373d60ef4f6edffe4186595a7fff9d8660976503a87b0ab119a6fa") ("pp_os_erde_worker_fail_pending" "4893df6d42a38701e100f3f5fddb1071eda6b99c1031f95fac6fd43f4f7becdb") ("pp_os_erde_worker_get_llm_cfg" "e42714318bc282db50cfef228fc906c650257bc71749121cf6310ff900a0871a") ("pp_os_erde_worker_tick" "e63f2ee01265f1b895bd4bc508f8283cf095285ce191bca899c82ee0efe73328")))
+  (defs ("pp_os_erde_exec_tool" "dc1581a328a80ff7693cd5fa93f4e74861b16a0eb2c9d63c5c20fd741d4016f5") ("pp_os_erde_exec_tool_json" "312739aac418c3b944e0a63c05f2e3c30db982625487f079e13ff40da95fe4d1") ("pp_os_erde_tool_names" "3821d90b267cee4317251dcc79cbd41233892bfea26e787d4543aaab8892c5c1") ("pp_os_erde_tools" "d2f12bff45373d60ef4f6edffe4186595a7fff9d8660976503a87b0ab119a6fa") ("pp_os_erde_worker_fail_pending" "4893df6d42a38701e100f3f5fddb1071eda6b99c1031f95fac6fd43f4f7becdb") ("pp_os_erde_worker_get_llm_cfg" "e42714318bc282db50cfef228fc906c650257bc71749121cf6310ff900a0871a") ("pp_os_erde_worker_tick" "f0ddef58c446844be84e29fc9f0931a6a43ccc2b753fc4153a6dcd660bf9103e")))

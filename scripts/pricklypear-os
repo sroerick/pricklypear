@@ -128,7 +128,7 @@ cmd_build() {
     --dep "$TPACK_REPOS/tcvm-pp-notes/bundles/tcvm_pp_notes.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
     --dep "$ERDE_BUNDLES/tcvm_erde_runner.tpack" \
-    pkg/pp_os_erde_worker 0.8.3 \
+    pkg/pp_os_erde_worker 0.8.4 \
     "$ROOT/packages/pp_os_erde_worker/pp_os_erde_worker.tuna" \
     "$ROOT/bundles/pp_os_erde_worker.tpack" \
     > "$ROOT/bundles/pp_os_erde_worker.manifest"

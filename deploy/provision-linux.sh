@@ -80,6 +80,7 @@ REQUIRED_FILES=(
   bin/pp-erde-worker-run
   bin/pp-blobd
   bin/seed-showcase.py
+  dist/pricklypear-linux-x86_64
   deploy/Caddyfile
   deploy/bt-demo-swarm.py
   deploy/pricklypear-os.service
@@ -112,6 +113,7 @@ done
 chown -R root:root "$STAGE_DIR"
 chmod -R go-w "$STAGE_DIR"
 chmod 0755 "$STAGE_DIR" "$STAGE_DIR/suite" "$STAGE_DIR/suite/bin" "$STAGE_DIR/bin" \
+           "$STAGE_DIR/dist" "$STAGE_DIR/dist/pricklypear-linux-x86_64" \
            "$STAGE_DIR/tpacks" "$STAGE_DIR/catalog" "$STAGE_DIR/deploy" \
            "$STAGE_DIR/deploy/bt-demo-swarm.py"
 
@@ -233,11 +235,11 @@ runuser -u pricklypear-suite -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/v
 systemctl daemon-reload
 systemctl enable pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt caddy >/dev/null
 systemctl restart pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt
-for _ in $(seq 1 60); do
+for _ in $(seq 1 120); do
   if curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1; then
     break
   fi
-  sleep 0.2
+  sleep 0.25
 done
 runuser -u pricklypear-suite -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/lib/pricklypear/suite \
   ADMIN_TOKEN="$ADMIN_TOKEN" /usr/local/bin/pp-seed-showcase post

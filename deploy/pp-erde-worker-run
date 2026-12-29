@@ -15,7 +15,7 @@ For each user with a pending Erde CAS thread:
     envelope from CAS, unseals it in memory using `vault.key` (verifying
     `version == "v1"`, non-zero X25519 shared secret, and
     `AAD = "pp-key:v1:<user>:<slot>"`), and passes it strictly via child env
-    `TCVM_VAULT_USER_KEY=<secret>` into `tcvm call --authority worker`.
+    `TCVM_VAULT_USER_API_KEY=<secret>` into `tcvm call --authority worker`.
   - Otherwise injects ONLY the single authorized `TCVM_VAULT_<key_env>` entry
     from `llm.env` / process env (never dumping all host keys into the child).
   - Inside `tcvm`, Law-2 `$VAULT` isolation ensures Tuna code and LLM prompts
@@ -761,7 +761,7 @@ def drain_user(user: str, key_env: str, base_url: str | None = None) -> str:
             log_err("unseal_failed", user=user, slot=slot, error=str(exc))
             fail_pending(user, "unseal_failed")
             return f"err:{user}:unseal_failed"
-        vault_env["TCVM_VAULT_USER_KEY"] = secret
+        vault_env["TCVM_VAULT_USER_API_KEY"] = secret
     else:
         target_var = "TCVM_VAULT_" + eff_key_env
         host_env = load_host_vault_env(LLM_ENV_PATH)
