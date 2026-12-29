@@ -5926,6 +5926,7 @@ def pp_os_filmstrip_showcase_css =
   ++ ".fs-dot{font-size:.76rem}.dot-ok{color:var(--pp-ok)}.dot-warn{color:var(--pp-warn)}.dot-bug{color:var(--pp-err)}.dot-idea{color:var(--pp-accent)}.dot-none{color:var(--pp-muted)}"
   ++ ".fs-cnt{background:rgba(0,0,0,.35);border-radius:999px;padding:0 .35rem;font-size:.68rem}"
   ++ ".fs-top-right{display:flex;gap:.35rem;align-items:center;flex:0 0 auto}"
+  ++ ".fs-top-right a.pp-btn-ghost{text-decoration:none}"
   ++ ".fs-top-right button.is-active{background:var(--pp-accent-bg);border-color:var(--pp-accent);color:#fff}"
   ++ ".fs-branch-select{width:auto;margin:0;padding:.18rem .45rem;font-size:.76rem;background:var(--pp-bg);color:var(--pp-ok);border:1px solid var(--pp-border);border-radius:6px}"
   ++ ".fs-shell{flex:1 1 auto;min-height:0;display:flex;overflow:hidden}"
@@ -6122,7 +6123,8 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ pp_os_theme_select_html
   ++ "<button type=\"button\" id=\"fs-toggle-erde\" class=\"pp-btn-ghost\" title=\"Toggle Erde Agent Pane (Alt+E)\">Erde</button>"
   ++ review_btn
-  ++ "<span class=\"badge\">" ++ pp_os_html_esc who ++ "</span>"
+  ++ (if ident.is_admin then "<a class=\"pp-btn-ghost\" href=\"/users\" title=\"Manage users and invitations\">Users</a>" else "")
+  ++ "<a class=\"badge pp-btn-ghost\" href=\"/profile\" title=\"Manage your profile and sealed API keys\">" ++ pp_os_html_esc who ++ " · API Keys</a>"
   ++ "<form method=\"post\" action=\"/logout\" class=\"pp-inline-form\"><button type=\"submit\" class=\"pp-btn-ghost\">Sign out</button></form>"
   ++ "</div></header>"
   ++ "<div class=\"fs-shell\">"
