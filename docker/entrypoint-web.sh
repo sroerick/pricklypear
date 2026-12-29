@@ -29,6 +29,8 @@ fi
 boot_image() {
   local tpacks=(
     "$BASE_DIR/tpacks/core_std.tpack"
+    "$BASE_DIR/tpacks/core_bytes.tpack"
+    "$BASE_DIR/tpacks/core_crypto.tpack"
     "$BASE_DIR/tpacks/core_llm.tpack"
     "$BASE_DIR/tpacks/compiler.tpack"
     "$BASE_DIR/tpacks/compiler-package.tpack"

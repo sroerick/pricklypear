@@ -312,6 +312,140 @@ def seed_bt() -> None:
     marker.write_text("seeded\n", encoding="utf-8")
 
 
+SHOWCASE_APPS = [
+    # Legacy external URL mounts (temporary migration bridge on system/showcase only — never on system/main)
+    {
+        "slug": "office",
+        "name": "Office",
+        "subtitle": "Docs & Motion-Graphics Decks Studio",
+        "url": "/office",
+        "desktop": "Showcase",
+        "order": 10,
+        "kind": "external",
+        "checklist": [
+            "Open Welcome to Tuna Docs and switch between Edit Mode and Publish Mode (Academic / Editorial)",
+            "Export a PDF or Published HTML and check typography",
+            "Open Markdown + Motion Decks and click Present Fullscreen (test arrow keys + 60fps motion)",
+            "Create or edit a document and reload to verify CAS persistence",
+        ],
+    },
+    {
+        "slug": "forge",
+        "name": "Forge",
+        "subtitle": "Tuna Git Forge & Pull Requests",
+        "url": "/forge",
+        "desktop": "Showcase",
+        "order": 20,
+        "kind": "external",
+        "checklist": [
+            "Open the seeded tuna-town repository and browse files under src/main.tuna",
+            "Click a commit in Recent Commits and inspect the colorized unified diff",
+            "Open Pull Requests, create or inspect a PR, and test 1-click merge",
+            "Check navigation tab pills, readability, and narrow/mobile feel",
+        ],
+    },
+    {
+        "slug": "mail",
+        "name": "Mail",
+        "subtitle": "Tuna Clay Webmail & JMAP",
+        "url": "/mail",
+        "desktop": "Showcase",
+        "order": 30,
+        "kind": "external",
+        "checklist": [
+            "Browse the seeded INBOX messages and inspect HTML email rendering",
+            "Compose and send a test message or reply and check Sent / Inbox",
+            "Test folder switching and search ergonomics",
+            "Note what feels missing or clunky compared to Fastmail / Gmail",
+        ],
+    },
+    {
+        "slug": "finance",
+        "name": "Finance",
+        "subtitle": "YNAB-Style Double-Entry Budgeting",
+        "url": "/finance",
+        "desktop": "Showcase",
+        "order": 40,
+        "kind": "builtin",
+        "checklist": [
+            "Inspect KPI cards (Ready to Assign, On-Budget Cash, Net Worth)",
+            "Record an expense or split transaction and verify envelope update",
+            "Move funds between two envelopes (zero-sum) or add a goal",
+            "Evaluate form ergonomics — does everyday entry feel fast?",
+        ],
+    },
+    {
+        "slug": "music",
+        "name": "Music",
+        "subtitle": "Tuna Music Web Player & OpenSubsonic",
+        "url": "/music",
+        "desktop": "Showcase",
+        "order": 50,
+        "kind": "external",
+        "checklist": [
+            "Open a seeded album (Prickly Sessions / Night Shift) and play a track",
+            "Scrub the audio timeline (HTTP 206 Range streaming) and open the Queue drawer",
+            "Switch between Albums, Artists, All Tracks, and Playlists tabs + test Search",
+            "Check visual polish, cover art, and dark-studio feel",
+        ],
+    },
+    {
+        "slug": "bt",
+        "name": "BitTorrent",
+        "subtitle": "Tuna BT Web UI, Piece Map & Stack Tools",
+        "url": "/bt",
+        "desktop": "Showcase",
+        "order": 60,
+        "kind": "external",
+        "checklist": [
+            "Inspect a preloaded .torrent in the queue — check Overview, Piece Map, and Files tabs",
+            "Run the SHA-1 Verifier on a seeded torrent and inspect the Activity Feed",
+            "Open BT Stack Tools: paste a magnet: URI or test the Swarm Simulator & Bencode Decoder",
+            "Evaluate the dark-studio layout, queue controls (Pause/Resume/Seed), and ergonomics",
+        ],
+    },
+    # Incubating Habitat apps registered on system/showcase (system/main stays minimal)
+    {"slug": "flashcards", "name": "Flashcards", "subtitle": "Spaced Repetition", "url": "/flashcards", "desktop": "Habitat", "order": 10, "kind": "builtin", "checklist": ["Add a card and test review flow"]},
+    {"slug": "workout", "name": "Workout", "subtitle": "Training Log", "url": "/workout", "desktop": "Habitat", "order": 20, "kind": "builtin", "checklist": ["Log a set and verify history"]},
+    {"slug": "songs", "name": "Songs", "subtitle": "Songbook", "url": "/songs", "desktop": "Habitat", "order": 30, "kind": "builtin", "checklist": ["Inspect song metadata and dropdowns"]},
+    {"slug": "tables", "name": "Tables & BI", "subtitle": "Post-Spreadsheet Explorer", "url": "/tables", "desktop": "Habitat", "order": 40, "kind": "builtin", "checklist": []},
+    {"slug": "dabar", "name": "Dabar", "subtitle": "Knowledge Shards", "url": "/dabar", "desktop": "Habitat", "order": 50, "kind": "builtin", "checklist": []},
+    {"slug": "structed", "name": "Structed", "subtitle": "Structured Outliner", "url": "/structed", "desktop": "Habitat", "order": 60, "kind": "builtin", "checklist": []},
+    {"slug": "orch", "name": "Orch", "subtitle": "Orchestrator", "url": "/orch", "desktop": "Habitat", "order": 70, "kind": "builtin", "checklist": []},
+    {"slug": "feedback", "name": "Feedback Queue", "subtitle": "All Human Notes in CAS", "url": "/feedback", "desktop": "System", "order": 5, "kind": "builtin", "checklist": ["Review and triage submitted notes across apps"]},
+]
+
+
+def seed_showcase_branch(admin_token: str) -> None:
+    if not admin_token:
+        print("[seed] ADMIN_TOKEN unset; skipping system/showcase branch registration")
+        return
+    base = os.environ.get("PP_BASE_URL", "http://127.0.0.1:18080").rstrip("/")
+    headers = {
+        "Authorization": f"Bearer {admin_token}",
+        "Content-Type": "application/json",
+    }
+
+    def api_post(path: str, payload: dict) -> dict:
+        req = urllib.request.Request(
+            f"{base}{path}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+
+    print("[seed] ensuring native CAS branch system/showcase (child of system/main)...")
+    api_post("/api/branches/fork", {"branch": "system/showcase", "parent": "system/main"})
+    for app in SHOWCASE_APPS:
+        api_post("/api/apps/install", {**app, "branch": "system/showcase"})
+    api_post("/api/branches/ext", {"branch": "system/showcase", "extension": "review_drawer", "value": "on"})
+    api_post("/api/branches/ext", {"branch": "system/showcase", "extension": "feedback_widget", "value": "on"})
+    api_post("/api/branches/ext", {"branch": "system/showcase", "extension": "desktop_order", "value": "Showcase,Workspace,Habitat,System"})
+    print(f"[seed] registered {len(SHOWCASE_APPS)} apps and review extensions on branch system/showcase")
+
+
 def main() -> int:
     SUITE_DIR.mkdir(parents=True, exist_ok=True)
     mode = os.sys.argv[1] if len(os.sys.argv) > 1 else "pre"
@@ -323,6 +457,10 @@ def main() -> int:
         tok = os.environ.get("ADMIN_TOKEN", "")
         seed_mail()
         seed_live_finance(tok)
+        seed_showcase_branch(tok)
+    elif mode == "branch":
+        tok = os.environ.get("ADMIN_TOKEN", "")
+        seed_showcase_branch(tok)
     return 0
 
 

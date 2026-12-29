@@ -110,7 +110,8 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:18080/ | grep -q "Welcome to Pricklypear"
-          curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/ | grep -q "What do you want to create?"
+          curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/ | grep -q "fs-shell-data"
+          curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/studio | grep -q "What do you want to create?"
 
           docker run -d --name pp-worker --network pp-test-net \
             -v pp-test-data:/data \

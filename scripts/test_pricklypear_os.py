@@ -349,31 +349,33 @@ def main() -> int:
         assert_eq(st, 200, "Unauthenticated GET / -> 200 Welcome")
         assert_true("Welcome to Pricklypear" in body and "/invites/redeem" in body, "Welcome screen explains self-editing OS + invite redemption")
 
-        # Authenticated GET / renders Pi + Roam Studio (Notes canvas + Erde agent dialogue)
+        # Authenticated GET / renders unified branch-driven Filmstrip shell (minimal system/main + admin/personal)
         st, _, _, body = req(
             port2,
             "GET",
             "/",
             headers={"Authorization": "Bearer tok-admin-secret", "Host": "pricklypear.rocks"},
         )
-        assert_eq(st, 200, "GET / Pi + Roam Studio -> 200")
+        assert_eq(st, 200, "GET / Filmstrip -> 200")
+        assert_true("fs-shell-data" in body and "/static/filmstrip.js" in body, "GET / renders Filmstrip shell")
+        assert_true('<aside id="fs-review-panel"' not in body and '"review_drawer":false' in body, "Untouched minimal install has NO review drawer")
+        assert_true('"/notes"' in body and '"/erde"' in body and '"/office"' not in body, "Untouched minimal install has core apps only (no hardcoded showcase apps)")
+
+        # Pi + Roam Studio remains available at GET /studio
+        st, _, _, body = req(
+            port2,
+            "GET",
+            "/studio",
+            headers={"Authorization": "Bearer tok-admin-secret", "Host": "pricklypear.rocks"},
+        )
+        assert_eq(st, 200, "GET /studio Pi + Roam Studio -> 200")
         assert_true("pp-studio-cfg" in body and "/static/studio.js" in body, "Studio loads /static/studio.js and config")
         assert_true('src="/notes"' in body and "What do you want to create?" in body, "Studio mounts /notes canvas + Erde creation dialogue")
 
         st, _, _, body = req(port2, "GET", "/static/studio.js")
         assert_eq(st, 200, "GET /static/studio.js -> 200")
 
-        # Filmstrip Virtual Desktop Showcase remains available at GET /review
-        st, _, _, body = req(
-            port2,
-            "GET",
-            "/review",
-            headers={"Authorization": "Bearer tok-admin-secret"},
-        )
-        assert_eq(st, 200, "GET /review Showcase -> 200")
-        assert_true("fs-showcase-data" in body and "/static/filmstrip.js" in body, "/review renders Filmstrip Showcase")
-
-        # Static scripts & floating feedback widget injection on /finance + SAMEORIGIN iframe header
+        # Static scripts & branch-gated floating feedback widget on /finance + SAMEORIGIN iframe header
         st, _, _, body = req(port2, "GET", "/static/feedback.js")
         assert_eq(st, 200, "GET /static/feedback.js -> 200")
         assert_true("__ppFeedbackInit" in body, "feedback.js payload valid")
@@ -383,7 +385,112 @@ def main() -> int:
         st, hdrs_fin, _, body = req(port2, "GET", "/finance", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /finance -> 200")
         assert_eq(hdrs_fin.get("X-Frame-Options"), "SAMEORIGIN", "/finance allows SAMEORIGIN framing inside Filmstrip")
-        assert_true("/static/feedback.js" in body, "floating feedback widget auto-injected on /finance")
+        assert_true("/static/feedback.js" not in body, "floating feedback widget NOT injected on untouched system/main")
+
+        print("8b. Testing Native Branch-Scoped App Installation, Inheritance, Promotion & Extensions...")
+        # Fork system/showcase from system/main
+        st, _, _, body = req(
+            port2, "POST", "/api/branches/fork",
+            json.dumps({"branch": "system/showcase", "parent": "system/main"}),
+            auth_hdr,
+        )
+        assert_eq(st, 200, "POST /api/branches/fork system/showcase -> 200", body)
+
+        # Reject legacy external mounts on system/main
+        st, _, _, body = req(
+            port2, "POST", "/api/apps/install",
+            json.dumps({"branch": "system/main", "slug": "office", "url": "/office", "kind": "external"}),
+            auth_hdr,
+        )
+        assert_eq(st, 400, "external app rejected on system/main (400)", body)
+        assert_true("external_not_allowed_on_system_main" in body, "clear error code for external on system/main", body)
+
+        # Auto-discover .tpack manifest when installing pp_app_inspector onto system/showcase
+        st, _, _, body = req(
+            port2, "POST", "/api/apps/install",
+            json.dumps({"branch": "system/showcase", "slug": "inspector"}),
+            auth_hdr,
+        )
+        assert_eq(st, 200, "Install .tpack inspector onto system/showcase -> 200", body)
+        inst_app = json.loads(body)["app"]
+        assert_eq(inst_app["name"], "Image Inspector", "auto-discovered pp_app_inspector_manifest name")
+        assert_eq(inst_app["kind"], "tpack", "inspector installed as kind=tpack")
+        assert_eq(inst_app["url"], "/apps/inspector", "inspector mounted at /apps/inspector")
+
+        # Install temporary legacy showcase app + enable review/feedback extensions ONLY on system/showcase
+        st, _, _, body = req(
+            port2, "POST", "/api/apps/install",
+            json.dumps({"branch": "system/showcase", "slug": "office", "name": "Office", "url": "/office", "desktop": "Showcase", "order": 10, "kind": "external"}),
+            auth_hdr,
+        )
+        assert_eq(st, 200, "Install office onto system/showcase -> 200", body)
+        for ext_name, ext_val in [("review_drawer", "on"), ("feedback_widget", "on"), ("desktop_order", "Showcase,Workspace,System")]:
+            st, _, _, body = req(
+                port2, "POST", "/api/branches/ext",
+                json.dumps({"branch": "system/showcase", "extension": ext_name, "value": ext_val}),
+                auth_hdr,
+            )
+            assert_eq(st, 200, f"Set {ext_name}={ext_val} on system/showcase -> 200", body)
+
+        # Verify system/main is still completely untouched
+        st, _, _, body = req(port2, "GET", "/api/apps?branch=system/main", headers=auth_hdr)
+        assert_eq(st, 200, "GET /api/apps?branch=system/main -> 200")
+        main_slugs = [a["slug"] for a in json.loads(body)["apps"]]
+        assert_true("notes" in main_slugs and "erde" in main_slugs, "system/main keeps core apps", str(main_slugs))
+        assert_true("inspector" not in main_slugs and "office" not in main_slugs, "system/main untouched by showcase installs", str(main_slugs))
+
+        # Verify X-PP-Branch: system/showcase renders review drawer, office, inspector, and feedback widget
+        sh_hdr = {"Authorization": "Bearer tok-admin-secret", "X-PP-Branch": "system/showcase"}
+        st, _, _, body = req(port2, "GET", "/", headers=sh_hdr)
+        assert_eq(st, 200, "GET / with X-PP-Branch: system/showcase -> 200")
+        assert_true('<aside id="fs-review-panel"' in body and "fs-branch-pinned" in body, "X-PP-Branch: system/showcase enables review drawer & pinned badge")
+        assert_true("Image Inspector" in body and '"/office"' in body, "system/showcase Filmstrip shows showcase + .tpack apps")
+
+        st, _, _, body = req(port2, "GET", "/finance", headers=sh_hdr)
+        assert_eq(st, 200, "GET /finance on system/showcase -> 200")
+        assert_true("/static/feedback.js" in body, "floating feedback widget auto-injected when branch enables feedback_widget")
+
+        # GET /review resolves to system/showcase automatically when forked
+        st, _, _, body = req(port2, "GET", "/review", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "GET /review Showcase -> 200")
+        assert_true("fs-shell-data" in body and '<aside id="fs-review-panel"' in body, "/review renders Filmstrip on system/showcase")
+
+        # Branch switch cookie works
+        st, _, sc_sw, body = req(
+            port2, "POST", "/api/branches/switch",
+            json.dumps({"branch": "system/showcase"}),
+            auth_hdr,
+        )
+        assert_eq(st, 200, "POST /api/branches/switch -> 200", body)
+        sw_cookie = next((c.split(";", 1)[0] for c in sc_sw if c.startswith("pp_branch=")), "")
+        assert_eq(sw_cookie, "pp_branch=system/showcase", "pp_branch cookie set")
+        st, _, _, body = req(port2, "GET", "/", headers={"Authorization": "Bearer tok-admin-secret", "Cookie": sw_cookie})
+        assert_true('<aside id="fs-review-panel"' in body and '"/office"' in body, "pp_branch=system/showcase cookie activates showcase branch on /")
+
+        # Promote .tpack plugin (inspector) from system/showcase -> system/main succeeds; promoting external (office) fails
+        st, _, _, body = req(
+            port2, "POST", "/api/apps/promote",
+            json.dumps({"slug": "office", "src": "system/showcase", "dst": "system/main"}),
+            auth_hdr,
+        )
+        assert_eq(st, 400, "Promoting external app into system/main rejected (400)", body)
+
+        st, _, _, body = req(
+            port2, "POST", "/api/apps/promote",
+            json.dumps({"slug": "inspector", "src": "system/showcase", "dst": "system/main"}),
+            auth_hdr,
+        )
+        assert_eq(st, 200, "Promote .tpack inspector from system/showcase -> system/main -> 200", body)
+        st, _, _, body = req(port2, "GET", "/api/apps?branch=system/main", headers=auth_hdr)
+        main_slugs2 = [a["slug"] for a in json.loads(body)["apps"]]
+        assert_true("inspector" in main_slugs2, "Promoted inspector now globally installed on system/main", str(main_slugs2))
+
+        # Offline CLI app list works
+        cli_out = subprocess.check_output(
+            [os.path.join(ROOT, "scripts", "pricklypear-os"), "app", store, "list", "system/main"],
+            text=True,
+        ).strip()
+        assert_true('"inspector"' in cli_out, "CLI app list reads promoted inspector from system/main", cli_out)
 
         # CAS Feedback API + CORS + JSON-RPC bugs.submit / bugs.list / bugs.status
         st, hdrs_cors, _, body = req(
@@ -530,10 +637,51 @@ def main() -> int:
         assert_true(bool(alice_cookie), "alice received session cookie", str(sc_alice))
         alice_hdr = {"Cookie": alice_cookie, "Content-Type": "application/json"}
 
-        # Alice lands in her own Studio, is denied admin /users, and is isolated from admin CAS roots!
+        # Alice lands in her own Filmstrip (inheriting system/main, incl. promoted inspector!), is denied admin /users and system/* branch writes!
         st, _, _, body = req(port2, "GET", "/", headers={"Cookie": alice_cookie})
-        assert_eq(st, 200, "alice GET / Studio -> 200")
+        assert_eq(st, 200, "alice GET / Filmstrip -> 200")
+        assert_true("fs-shell-data" in body and "alice/personal" in body, "Filmstrip personalizes active branch alice/personal")
+        assert_true("Image Inspector" in body and '"/office"' not in body, "alice inherits promoted inspector from system/main, NOT showcase office")
+
+        st, _, _, body = req(port2, "GET", "/studio", headers={"Cookie": alice_cookie})
+        assert_eq(st, 200, "alice GET /studio -> 200")
         assert_true("/live/alice/" in body, "Studio personalizes /live/alice/ for alice")
+
+        # Non-admin alice cannot fork or install onto system/* branches
+        st, _, _, _ = req(
+            port2, "POST", "/api/branches/fork",
+            json.dumps({"branch": "system/rogue", "parent": "system/main"}),
+            alice_hdr,
+        )
+        assert_eq(st, 403, "Non-admin alice cannot fork system/* branch (403)")
+        st, _, _, _ = req(
+            port2, "POST", "/api/apps/install",
+            json.dumps({"branch": "system/main", "slug": "rogue", "url": "/live/alice/rogue", "kind": "live"}),
+            alice_hdr,
+        )
+        assert_eq(st, 403, "Non-admin alice cannot install onto system/main (403)")
+
+        # Alice CAN install her own live app onto alice/personal and tombstone an inherited app (pads) without affecting system/main
+        st, _, _, body = req(
+            port2, "POST", "/api/apps/install",
+            json.dumps({"branch": "alice/personal", "slug": "journal", "name": "Alice Journal", "url": "/live/alice/journal", "desktop": "Workspace", "order": 15, "kind": "live"}),
+            alice_hdr,
+        )
+        assert_eq(st, 200, "alice installs personal live app onto alice/personal -> 200", body)
+        st, _, _, body = req(
+            port2, "POST", "/api/apps/uninstall",
+            json.dumps({"branch": "alice/personal", "slug": "pads"}),
+            alice_hdr,
+        )
+        assert_eq(st, 200, "alice tombstones inherited pads on alice/personal -> 200", body)
+        assert_eq(json.loads(body)["mode"], "tombstoned", "hiding inherited app uses tombstone")
+
+        st, _, _, body = req(port2, "GET", "/api/apps", headers=alice_hdr)
+        alice_slugs = [a["slug"] for a in json.loads(body)["apps"]]
+        assert_true("journal" in alice_slugs and "pads" not in alice_slugs, "alice/personal sees journal and hides pads", str(alice_slugs))
+        st, _, _, body = req(port2, "GET", "/api/apps?branch=system/main", headers=auth_hdr)
+        main_slugs3 = [a["slug"] for a in json.loads(body)["apps"]]
+        assert_true("pads" in main_slugs3 and "journal" not in main_slugs3, "system/main still has pads and does not see alice's journal", str(main_slugs3))
 
         st, _, _, _ = req(port2, "GET", "/users", headers={"Cookie": alice_cookie})
         assert_eq(st, 403, "Non-admin alice GET /users -> 403")

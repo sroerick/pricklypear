@@ -8,6 +8,9 @@ import "core/std" [list_len, int_to_bytes, bytes_replace]
 def insp_esc s =
   s |> bytes_replace "&" "&amp;" |> bytes_replace "<" "&lt;" |> bytes_replace ">" "&gt;"
 
+export def pp_app_inspector_manifest _ =
+  "{\"slug\":\"inspector\",\"name\":\"Image Inspector\",\"subtitle\":\"Live VM & CAS Defs Inspector\",\"url\":\"/apps/inspector\",\"desktop\":\"System\",\"order\":40,\"kind\":\"tpack\",\"checklist\":[\"Inspect loaded VM defs and authenticated user context\"]}"
+
 export def pp_app_inspector req =
   let defs = prim("image.defs", <>) in
   let body =
