@@ -1233,6 +1233,7 @@ class LiveTurnState:
         self.thinking = ""
         self.reply = ""
         self.tools: list[dict[str, str]] = []
+        self.ui_actions: list[dict] = []
         self.finished_at = 0.0
 
     def reset_for_run(self) -> None:
@@ -1244,6 +1245,7 @@ class LiveTurnState:
             self.thinking = ""
             self.reply = ""
             self.tools = []
+            self.ui_actions = []
             self.finished_at = 0.0
             self.version += 1
             self.cond.notify_all()
@@ -1314,6 +1316,14 @@ class LiveTurnState:
             self.version += 1
             self.cond.notify_all()
 
+    def push_ui_action(self, action: dict) -> None:
+        with self.cond:
+            item = dict(action)
+            item["id"] = len(self.ui_actions) + 1
+            self.ui_actions.append(item)
+            self.version += 1
+            self.cond.notify_all()
+
     def snapshot(self) -> dict:
         with self.cond:
             return {
@@ -1325,6 +1335,7 @@ class LiveTurnState:
                 "thinking": self.thinking,
                 "reply": self.reply,
                 "tools": [dict(t) for t in self.tools],
+                "ui_actions": [dict(a) for a in self.ui_actions],
             }
 
 
@@ -1483,9 +1494,11 @@ class ErdeStreamHub:
                     for tc in tool_calls:
                         tname = tc["name"]
                         tidx = st.start_tool(tname)
-                        ok_tool, out_str = self._exec_sandbox_tool(user, tid, tname, tc["arguments"])
+                        ok_tool, out_str, ui_act = self._exec_sandbox_tool(user, tid, tname, tc["arguments"])
                         summary = (out_str if ok_tool else f"err: {out_str}")[:140]
                         st.finish_tool(tidx, ok_tool, summary)
+                        if ui_act:
+                            st.push_ui_action(ui_act)
                         oai_msgs.append({
                             "role": "tool",
                             "tool_call_id": tc["id"],
@@ -1531,9 +1544,11 @@ class ErdeStreamHub:
                     for tc in tool_calls:
                         tname = tc["name"]
                         tidx = st.start_tool(tname)
-                        ok_tool, out_str = self._exec_sandbox_tool(user, tid, tname, tc["arguments"])
+                        ok_tool, out_str, ui_act = self._exec_sandbox_tool(user, tid, tname, tc["arguments"])
                         summary = (out_str if ok_tool else f"err: {out_str}")[:140]
                         st.finish_tool(tidx, ok_tool, summary)
+                        if ui_act:
+                            st.push_ui_action(ui_act)
                         result_blocks.append({
                             "type": "tool_result",
                             "tool_use_id": tc["id"],
@@ -1562,7 +1577,7 @@ class ErdeStreamHub:
             with self._lock:
                 self._active_threads.pop(user, None)
 
-    def _exec_sandbox_tool(self, user: str, tid: str, tname: str, args_json: str) -> tuple[bool, str]:
+    def _exec_sandbox_tool(self, user: str, tid: str, tname: str, args_json: str) -> tuple[bool, str, dict | None]:
         try:
             inp_obj = json.loads(args_json) if args_json else {}
             if not isinstance(inp_obj, dict):
@@ -1578,14 +1593,31 @@ class ErdeStreamHub:
                 out = str(res.get("output") or "")
                 summary = out[:140]
                 self._commit_trace(user, tid, "tool", f"Tool: {tname}", summary)
-                return True, out
+                ui_act = None
+                if tname == "app_install":
+                    slug = str(inp_obj.get("slug") or "").strip().lower()
+                    url = str(inp_obj.get("url") or f"/live/{user}/{slug}").strip()
+                    name = str(inp_obj.get("name") or slug).strip()
+                    sub = str(inp_obj.get("subtitle") or "Live app").strip()
+                    desk = str(inp_obj.get("desktop") or "Workspace").strip()
+                    if slug and url.startswith("/"):
+                        ui_act = {"action": "open_pane", "install": True, "slug": slug, "name": name, "url": url, "subtitle": sub, "desktop": desk}
+                elif tname == "open_pane":
+                    url = str(inp_obj.get("url") or "").strip()
+                    slug = str(inp_obj.get("slug") or "").strip().lower()
+                    if not slug and url.startswith("/"):
+                        slug = url.rstrip("/").split("/")[-1].lower()
+                    name = str(inp_obj.get("name") or slug or url).strip()
+                    if url.startswith("/"):
+                        ui_act = {"action": "open_pane", "install": False, "slug": slug, "name": name, "url": url}
+                return True, out, ui_act
             err = str(res.get("error") or "tool_failed")
             self._commit_trace(user, tid, "tool", f"Tool: {tname}", f"err: {err[:120]}")
-            return False, err
+            return False, err, None
         except Exception as exc:
             err = str(exc)[:160]
             self._commit_trace(user, tid, "tool", f"Tool: {tname}", f"err: {err[:120]}")
-            return False, err
+            return False, err, None
 
     def _commit_trace(self, user: str, tid: str, kind: str, label: str, detail: str) -> None:
         try:
@@ -1613,20 +1645,39 @@ class ErdeStreamHub:
 def _render_tool_chips_html(tools: list[dict[str, str]]) -> str:
     if not tools:
         return ""
-    out = []
+    rows = []
+    running_name = ""
+    names = []
     for t in tools:
         st_cls = "is-running" if t.get("status") == "running" else ("is-err" if t.get("status") == "err" else "is-done")
         icon = "⏳" if t.get("status") == "running" else ("✗" if t.get("status") == "err" else "✓")
-        nm = html.escape(t.get("name", ""))
-        sm = html.escape(t.get("summary", ""))
-        out.append(
+        nm = str(t.get("name") or "")
+        if nm:
+            names.append(nm)
+        if t.get("status") == "running":
+            running_name = nm
+        rows.append(
             f'<div class="erde-tool-chip {st_cls}">'
             f'<span class="erde-tool-ic">{icon}</span> '
-            f'<strong>{nm}</strong>'
-            f'<span class="erde-tool-sum">{sm}</span>'
+            f'<strong>{html.escape(nm)}</strong>'
+            f'<span class="erde-tool-sum">{html.escape(str(t.get("summary") or ""))}</span>'
             f'</div>'
         )
-    return "".join(out)
+    cnt = len(tools)
+    noun = "tool call" if cnt == 1 else "tool calls"
+    if running_name:
+        summary = f'<span class="erde-dot"></span> Running <strong>{html.escape(running_name)}</strong>… ({cnt} {noun})'
+    else:
+        uniq = ", ".join(html.escape(n) for n in names[:4])
+        if len(names) > 4:
+            uniq += f" +{len(names) - 4}"
+        summary = f'🔧 {cnt} {noun} · <span class="erde-tools-names">{uniq}</span>'
+    return (
+        '<details class="erde-tools-box">'
+        f'<summary>{summary}</summary>'
+        f'<div class="erde-tools-list">{"".join(rows)}</div>'
+        '</details>'
+    )
 
 
 def _render_final_msg_html(reply: str, thinking: str, tools: list[dict[str, str]]) -> str:
@@ -1641,7 +1692,7 @@ def _render_final_msg_html(reply: str, thinking: str, tools: list[dict[str, str]
     tools_html = f'<div class="erde-live-tools">{_render_tool_chips_html(tools)}</div>' if tools else ""
     return (
         '<div class="erde-msg is-agent">'
-        '<div class="erde-role">Erde</div>'
+        '<div class="erde-role"><span class="erde-av"></span>Erde</div>'
         f'{think_html}{tools_html}'
         f'<div class="erde-txt">{html.escape(reply)}</div>'
         '</div>'
@@ -1806,6 +1857,7 @@ def _make_stream_handler(hub: ErdeStreamHub):
                 sent_think_len = 0
                 sent_reply_len = 0
                 sent_tools_json = ""
+                sent_actions_cnt = 0
 
                 while True:
                     snap = st.snapshot()
@@ -1834,6 +1886,16 @@ def _make_stream_handler(hub: ErdeStreamHub):
                         if t_json != sent_tools_json:
                             sent_tools_json = t_json
                             writer.send_part("#erde-live-tools", "innerHTML", _render_tool_chips_html(snap["tools"]))
+
+                        acts = snap.get("ui_actions") or []
+                        if len(acts) > sent_actions_cnt:
+                            new_acts = acts[sent_actions_cnt:]
+                            sent_actions_cnt = len(acts)
+                            calls = "".join(
+                                f"window.__ppErdeAction&&window.__ppErdeAction({json.dumps(a).replace('</', '<\\/')});"
+                                for a in new_acts
+                            )
+                            writer.send_part("#erde-live-actions", "innerHTML", f"<script>{calls}</script>")
 
                         r_txt = snap["reply"]
                         if len(r_txt) != sent_reply_len:

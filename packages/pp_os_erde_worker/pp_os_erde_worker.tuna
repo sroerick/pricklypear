@@ -49,10 +49,10 @@ def ew_default_policy_for user =
     "";
     "CORE CAPABILITIES:";
     "1. Roam Knowledge Graph (/notes): Use notes_list, notes_read, and notes_write to create and extend structured rose-tree outlines in CAS (with TODO/DONE states and tags).";
-    "2. Live Self-Extending Apps (/live/" ++ user ++ "/<name>): Use tuna_compile, live_test, and live_list to build, verify, and iterate on real persistent web apps inside the user's running OS — zero restarts required.";
+    "2. Live Self-Extending Apps (/live/" ++ user ++ "/<name>): Use tuna_compile, live_test, live_list, app_install, and open_pane to build, verify, mount onto the user's Filmstrip menu, and open persistent web apps side-by-side — zero restarts required.";
     "3. Live Exploration: Use tuna_eval, image_defs, image_call, and cas_get to inspect packages and test logic.";
     "";
-    "PROTOCOL FOR BUILDING A LIVE APP (follow every step so it works on the first try):";
+    "PROTOCOL FOR BUILDING A LIVE APP (follow EVERY step so it works and opens right away):";
     "Step 1 — Design a small, self-contained Tuna program with `export def <app_name> req = ...`.";
     "  - `req` is a record with fields: `req.method` (\"GET\" or \"POST\"), `req.path`, `req.query`, `req.body`, `req.user`, `req.is_admin`.";
     "  - Return an HTML string starting with `<div`, `<h1`, `<section`, `<style`, or `<html` (auto-wrapped in Pricklypear's dark UI), OR `<\"html\" | \"...\">`, OR `<\"redirect\" | \"/live/" ++ user ++ "/<app_name>\">`.";
@@ -75,8 +75,9 @@ def ew_default_policy_for user =
     "      \"<div class=\\\"card\\\"><h1>Counter: \" ++ prim(\"int.to_bytes\", next) ++ \"</h1><form method=\\\"post\\\" action=\\\"/live/" ++ user ++ "/counter\\\"><button type=\\\"submit\\\">+1</button></form></div>\"";
     "    ```";
     "Step 2 — Call `tuna_compile` with your Tuna source.";
-    "Step 3 — ALWAYS call `live_test` with `def=\"<app_name>\"` (and `method=\"GET\"`, plus `method=\"POST\"` if interactive) to verify the compiled handler executes cleanly without trapping or errors. If it fails, fix the source and recompile before replying.";
-    "Step 4 — Reply concisely with the live URL `/live/" ++ user ++ "/<app_name>` (or `/notes/<doc_id>` for notes) and a brief summary of what you created."
+    "Step 3 — ALWAYS call `live_test` with `def=\"<app_name>\"` (and `method=\"GET\"`, plus `method=\"POST\"` if interactive) to verify the compiled handler executes cleanly without trapping or errors. If it fails, fix the source and recompile before proceeding.";
+    "Step 4 — ALWAYS call `app_install` with `slug=\"<app_name>\"`, a friendly `name` (e.g. \"Counter\"), `url=\"/live/" ++ user ++ "/<app_name>\"`, and a short `subtitle` so the app is added to the user's Left OS Rail menu & Command Palette AND immediately opens in a side-by-side Filmstrip pane! If you only updated an already-installed app or wrote a note (`/notes/<doc_id>`), call `open_pane` to display or refresh it in Filmstrip.";
+    "Step 5 — Reply concisely with the live URL `/live/" ++ user ++ "/<app_name>` (or `/notes/<doc_id>` for notes) and a brief summary of what you created."
   ]
 
 def ew_str_or k obj fallback =
@@ -437,6 +438,88 @@ def ew_tool_notes_write user tinp =
            | <"err" | tag> -> <"err" | "notes_add_failed:" ++ tag>
            | _ -> <"err" | "notes_add_failed">)
 
+def ew_slug_valid s =
+  let n = bytes_len s in
+  n >= 1 && n <= 32 && ew_all_bytes_pred s (fn b -> is_lower b || is_digit b || b == 95 || b == 45)
+
+def ew_url_chars_safe u =
+  let n = bytes_len u in
+  n >= 2 && n <= 200
+  && bytes_starts_with "/" u
+  && not (bytes_starts_with "//" u)
+  && not (bytes_contains u "..")
+  && ew_all_bytes_pred u (fn b -> b > 32 && b < 127 && b != 34 && b != 39 && b != 60 && b != 62 && b != 92 && b != 96)
+
+def ew_app_url_allowed user url =
+  if not (ew_url_chars_safe url) then false
+  else
+    let lu = ascii_lower url in
+    bytes_starts_with ("/live/" ++ ascii_lower user ++ "/") lu
+    || bytes_starts_with "/notes/" lu
+    || bytes_starts_with "/apps/" lu
+
+def ew_open_url_allowed user url =
+  ew_app_url_allowed user url
+  || url == "/notes" || url == "/drive" || url == "/pads" || url == "/repl"
+  || url == "/os" || url == "/packages" || url == "/profile"
+
+def ew_tool_app_install user tinp =
+  let slug = ascii_lower (bytes_trim (ew_str_or "slug" tinp "")) in
+  let url = bytes_trim (ew_str_or "url" tinp ("/live/" ++ user ++ "/" ++ slug)) in
+  let name = bytes_trim (ew_str_or "name" tinp slug) in
+  let subtitle = bytes_trim (ew_str_or "subtitle" tinp "Live app") in
+  let desktop = bytes_trim (ew_str_or "desktop" tinp "Workspace") in
+  if not (ew_slug_valid slug) then <"err" | "invalid_slug">
+  else if not (ew_app_url_allowed user url) then <"err" | "invalid_app_url">
+  else if bytes_len name == 0 || bytes_len name > 80 then <"err" | "invalid_name">
+  else
+    let kind = if bytes_starts_with "/live/" (ascii_lower url) then "live" else "builtin" in
+    let eff_desk = if desktop == "" || bytes_len desktop > 48 then "Workspace" else desktop in
+    let eff_sub = if bytes_len subtitle > 160 then bytes_slice subtitle 0 160 else subtitle in
+    let app_json = json_encode (jobj [
+      <"slug", jstr slug>;
+      <"name", jstr name>;
+      <"subtitle", jstr eff_sub>;
+      <"url", jstr url>;
+      <"desktop", jstr eff_desk>;
+      <"order", jint 50>;
+      <"kind", jstr kind>;
+      <"checklist", jarr []>
+    ]) in
+    let b_root = "branch/" ++ user ++ "/personal" in
+    let rec save_branch tries =
+      if tries <= 0 then <"err" | "cas_conflict">
+      else
+        let prev = prim("store.get_root", b_root) in
+        let next_m =
+          match prev with
+          | <true, h> ->
+              (match prim("store.get", h) with
+               | <true, m> ->
+                   { owner = m.owner; name = m.name; kind = m.kind; parent = m.parent;
+                     seq = m.seq + 1; defs = kv_set ("app:" ++ slug) app_json m.defs;
+                     routes = m.routes; templates = m.templates; base_hash = m.base_hash }
+               | _ ->
+                   { owner = user; name = "personal"; kind = "personal"; parent = <"ref" | "system", "main">;
+                     seq = 1; defs = [<"app:" ++ slug, app_json>]; routes = []; templates = []; base_hash = "" })
+          | _ ->
+              { owner = user; name = "personal"; kind = "personal"; parent = <"ref" | "system", "main">;
+                seq = 1; defs = [<"app:" ++ slug, app_json>]; routes = []; templates = []; base_hash = "" }
+        in
+        let nh = prim("store.put", next_m) in
+        if prim("store.cas_root", b_root, prev, nh) then
+          <"ok" | "installed '" ++ name ++ "' (" ++ slug ++ ") at " ++ url ++ " onto " ++ user ++ "/personal menu and opened in Filmstrip">
+        else save_branch (tries - 1)
+    in
+    save_branch 6
+
+def ew_tool_open_pane user tinp =
+  let url = bytes_trim (ew_str_or "url" tinp "") in
+  let slug = ascii_lower (bytes_trim (ew_str_or "slug" tinp "")) in
+  let name = bytes_trim (ew_str_or "name" tinp (if slug != "" then slug else url)) in
+  if not (ew_open_url_allowed user url) then <"err" | "invalid_pane_url">
+  else <"ok" | "opened Filmstrip pane '" ++ name ++ "' (" ++ url ++ ")">
+
 export def pp_os_erde_tools =
   let empty_schema = jobj [<"type", jstr "object">; <"properties", jobj []>] in
   let call_schema = jobj [
@@ -498,6 +581,26 @@ export def pp_os_erde_tools =
     ]>;
     <"required", jarr [jstr "root"]>
   ] in
+  let app_install_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"slug", jobj [<"type", jstr "string">; <"description", jstr "Lowercase app slug (a-z, 0-9, -, _; usually matches the compiled def name)">]>;
+      <"name", jobj [<"type", jstr "string">; <"description", jstr "Friendly display name shown in the Left OS Rail menu & pane title (e.g. Counter)">]>;
+      <"url", jobj [<"type", jstr "string">; <"description", jstr "App URL (e.g. /live/<user>/<def>)">]>;
+      <"subtitle", jobj [<"type", jstr "string">; <"description", jstr "Short description shown in Command Palette">]>;
+      <"desktop", jobj [<"type", jstr "string">; <"description", jstr "Desktop group (defaults to Workspace)">]>
+    ]>;
+    <"required", jarr [jstr "slug"; jstr "name"; jstr "url"]>
+  ] in
+  let open_pane_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"url", jobj [<"type", jstr "string">; <"description", jstr "Same-origin app or note URL to open or reload in Filmstrip (e.g. /live/<user>/<def> or /notes/<doc_id>)">]>;
+      <"slug", jobj [<"type", jstr "string">; <"description", jstr "Optional app slug for the pane">]>;
+      <"name", jobj [<"type", jstr "string">; <"description", jstr "Optional display title for the pane">]>
+    ]>;
+    <"required", jarr [jstr "url"]>
+  ] in
   [
     <"tool_def" | "notes_list", "List all Roam note documents in /notes for the current user", empty_schema>;
     <"tool_def" | "notes_read", "Read the full outline tree of a Roam note document in /notes", notes_read_schema>;
@@ -505,6 +608,8 @@ export def pp_os_erde_tools =
     <"tool_def" | "tuna_compile", "Compile a Tuna program and mount live /live/<user>/<def> web app routes in CAS", comp_schema>;
     <"tool_def" | "live_test", "Execute a compiled /live/<user>/<def> handler with a simulated GET/POST request to verify it works", test_schema>;
     <"tool_def" | "live_list", "List all compiled /live/<user>/* apps and preview their Tuna source code", empty_schema>;
+    <"tool_def" | "app_install", "Install a live app onto the user's personal Filmstrip branch menu (Left OS Rail + Command Palette) and open it side-by-side in Filmstrip", app_install_schema>;
+    <"tool_def" | "open_pane", "Open or reload a live app (/live/<user>/<def>) or note (/notes/<doc_id>) in a side-by-side Filmstrip pane", open_pane_schema>;
     <"tool_def" | "tuna_eval", "Compile and evaluate a Tuna ML or Lisp expression in-VM", eval_schema>;
     <"tool_def" | "image_defs", "List exported definitions booted in the live Pricklypear OS image", empty_schema>;
     <"tool_def" | "image_call", "Invoke an exported function from any booted .tpack package", call_schema>;
@@ -515,6 +620,7 @@ export def pp_os_erde_tool_names =
   [
     "notes_list"; "notes_read"; "notes_write";
     "tuna_compile"; "live_test"; "live_list";
+    "app_install"; "open_pane";
     "tuna_eval"; "image_defs"; "image_call"; "cas_get"
   ]
 
@@ -532,6 +638,10 @@ export def pp_os_erde_exec_tool user tname tinp =
       ew_tool_live_test user tinp
   | "live_list" ->
       ew_tool_live_list user
+  | "app_install" ->
+      ew_tool_app_install user tinp
+  | "open_pane" ->
+      ew_tool_open_pane user tinp
   | "tuna_eval" ->
       ew_tool_tuna_eval user (ew_str_or "expr" tinp "")
   | "image_defs" ->
@@ -874,11 +984,19 @@ export def pp_os_erde_worker_tick user =
                      "err:" ++ tid)))
 
 spec pp_os_erde_tools
-  "Exposes 10 OS/Roam/App-builder tools, enforces user CAS read/write isolation, validates LLM config, and bounds thread history."
+  "Exposes 12 OS/Roam/App-builder/Filmstrip tools, enforces user CAS read/write isolation, validates LLM config and app URLs, and bounds thread history."
   status implemented
   caps []
-  accept "tool list and tool names align" =
-    list_len pp_os_erde_tools == 10 && list_len pp_os_erde_tool_names == 10
+  accept "tool list and tool names align and validate app/pane URLs safely" =
+    list_len pp_os_erde_tools == 12 && list_len pp_os_erde_tool_names == 12
+    && ew_app_url_allowed "alice" "/live/alice/counter"
+    && ew_app_url_allowed "alice" "/notes/daily"
+    && not (ew_app_url_allowed "alice" "/live/bob/counter")
+    && not (ew_app_url_allowed "alice" "javascript:alert(1)")
+    && not (ew_app_url_allowed "alice" "//evil.com/x")
+    && ew_open_url_allowed "alice" "/notes"
+    && ew_slug_valid "my-counter_1"
+    && not (ew_slug_valid "../bad")
   accept "enforces per-user CAS root read/write isolation and safe root names" =
     ew_root_read_allowed "alice" "data/u/alice/habits"
     && ew_root_read_allowed "alice" "data.u.alice.notes.docs"
