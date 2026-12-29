@@ -82,15 +82,23 @@ def next_patch_tag(repo_dir: Path = PP_ROOT) -> str:
 def cmd_seed_src(client: FactoryClient, repo_dir: Path = PP_ROOT) -> dict[str, Any]:
     sha = current_head(repo_dir)
     br = current_branch(repo_dir)
-    files_payload: list[dict[str, str]] = []
+    entries: list[tuple[str, bytes]] = []
     for rel in TRACKED_SOURCE_PATHS:
         p = repo_dir / rel
-        if not p.is_file():
-            continue
-        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-        files_payload.append({"path": rel, "content_b64": b64})
-    res = client.rpc("factory.seed_src", {"git_sha": sha, "branch": br, "files": files_payload})
-    print(f"[pp-factory-release] seeded {len(files_payload)} source file(s) into CAS at {sha[:12]} ({br})", flush=True)
+        if p.is_file():
+            entries.append((rel, p.read_bytes()))
+    res: dict[str, Any] = {}
+    for idx, (rel, raw_b) in enumerate(entries):
+        if len(raw_b) <= 24576:
+            fobj = {"path": rel, "content_b64": base64.b64encode(raw_b).decode("ascii")}
+        else:
+            # Keep RPC fast on small VPS: stamp exact git blob pointer for large files (>24KB)
+            fobj = {"path": rel, "content": f"@git:{sha}:{rel}"}
+        res = client.rpc(
+            "factory.seed_src",
+            {"git_sha": sha, "branch": br, "merge": idx > 0, "files": [fobj]},
+        )
+    print(f"[pp-factory-release] seeded {len(entries)} source file(s) into CAS at {sha[:12]} ({br})", flush=True)
     return res
 
 
@@ -137,11 +145,29 @@ def land_candidate(
         if add_p.returncode != 0:
             return False, f"git worktree add failed: {add_p.stderr.strip()}"
 
-        # Write candidate .tuna blobs at exact base_sha (guaranteed zero conflict)
+        # Write candidate .tuna blobs (or apply exact unified diff for large `@diff` files) at base_sha
+        diff_files: list[str] = []
         for rel, content in edited_files.items():
+            if content.strip() == "@diff":
+                diff_files.append(rel)
+                continue
             dest = wt_dir / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
+
+        if diff_files:
+            diff_txt = str(cand.get("diff") or "")
+            if not diff_txt.strip():
+                return False, "candidate uses @diff but diff field is empty"
+            patch_file = wt_parent / "cand.patch"
+            patch_file.write_text(diff_txt, encoding="utf-8")
+            ap_p = git(["apply", "--whitespace=nowarn", str(patch_file)], cwd=wt_dir, check=False)
+            if ap_p.returncode != 0:
+                client.rpc(
+                    "factory.mark_needs_rebase",
+                    {"bug_id": bug_id, "note": f"git apply failed at {base_sha[:12]}:\n{ap_p.stderr.strip()[:1500]}"},
+                )
+                return False, f"git apply failed: {ap_p.stderr.strip()[:200]}"
 
         git(["add", *sorted(edited_files.keys())], cwd=wt_dir)
         st_p = git(["status", "--porcelain"], cwd=wt_dir)

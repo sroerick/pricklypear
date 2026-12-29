@@ -23,6 +23,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -290,8 +291,14 @@ RULES:
    at the same time, and Git 3-way rebase merges non-overlapping hunks cleanly.
 2. Tuna syntax reminders: string concat is `++`, equality is `==`/`!=`, unit is `<>`, 0-child rose tree is `<"none" |>`,
    lists and records use `;`, recursive top-level defs need `def rec`.
-3. ALWAYS verify with `stage_and_snap` on the bug's route + viewport after patching (ensure zero console/network errors).
-4. Once verified, call `submit_fix(summary=...)` to publish the immutable CAS candidate for mandatory review.
+3. `stage_and_snap(route=..., viewport=..., steps=[...])` AUTOMATICALLY boots an ephemeral local staging server with
+   your patched `.tpack`s and logs in as `admin` for you — do NOT add `/login` steps. Just pass the target route
+   (e.g. `"/"` for Filmstrip rail / pane sizing controls, or `"/notes/welcome"` for the Notes editor).
+   Note: if the ticket contains `[element: ... | frame: /]`, snap `"/"` (the outer Filmstrip shell) too!
+4. ALWAYS verify with `stage_and_snap` on the bug's route + viewport after patching (ensure zero console/network errors).
+5. Once verified, call `submit_fix(summary=...)` to publish the immutable CAS candidate for mandatory review.
+6. If a ticket is blank, gibberish, or completely unactionable (e.g. just "hnmmm" or empty notes with no description),
+   call `flag_needs_info(reason=...)` immediately instead of guessing or making random edits.
 """
 
 FIXER_TOOLS = [
@@ -388,18 +395,41 @@ FIXER_TOOLS = [
             "required": ["summary"],
         },
     },
+    {
+        "name": "flag_needs_info",
+        "description": "Flag an empty or unactionable ticket for human triage instead of guessing.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "description": "Why the ticket lacks actionable details"},
+            },
+            "required": ["reason"],
+        },
+    },
 ]
 
 
-def _load_cas_sources(client: FactoryClient) -> tuple[str, dict[str, str]]:
+def _load_cas_sources(client: FactoryClient, repo_dir: Path = PP_ROOT) -> tuple[str, dict[str, str]]:
     meta = client.rpc("factory.get_src", {}).get("src") or {}
     base_sha = str(meta.get("git_sha") or "")
     files: dict[str, str] = {}
     for fref in meta.get("files") or []:
         p = str(fref.get("path") or "")
-        if p:
-            res = client.rpc("factory.get_src", {"path": p})
-            files[p] = str(res.get("content") or "")
+        if not p:
+            continue
+        res = client.rpc("factory.get_src", {"path": p})
+        content = str(res.get("content") or "")
+        if content.startswith("@git:"):
+            # Large file pointer: hydrate exact immutable bytes from local git at base_sha
+            gp = subprocess.run(
+                ["git", "show", f"{base_sha}:{p}"],
+                cwd=str(repo_dir),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            content = gp.stdout
+        files[p] = content
     if not files:
         raise RuntimeError("CAS source tree is empty; run `pp-factory-release seed-src` first")
     return base_sha, files
@@ -593,13 +623,17 @@ def run_fixer_lane(
                                 result_str = f"error: cannot submit until compile succeeds:\n{pk_log}"
                             else:
                                 diff_txt = make_unified_diff(base_files, edited_map)
-                                file_entries = [
-                                    {
-                                        "path": k,
-                                        "content_b64": base64.b64encode(v.encode("utf-8")).decode("ascii"),
-                                    }
-                                    for k, v in edited_map.items()
-                                ]
+                                file_entries = []
+                                for k, v in edited_map.items():
+                                    raw_b = v.encode("utf-8")
+                                    if len(raw_b) <= 24576:
+                                        file_entries.append({
+                                            "path": k,
+                                            "content_b64": base64.b64encode(raw_b).decode("ascii"),
+                                        })
+                                    else:
+                                        # Large file (e.g. 520KB pp_os_runtime.tuna): store exact unified diff in cand.diff
+                                        file_entries.append({"path": k, "content": "@diff"})
                                 client.rpc(
                                     "factory.put_candidate",
                                     {
@@ -616,6 +650,12 @@ def run_fixer_lane(
                                 submitted = True
                                 final_summary = summary
                                 result_str = f"OK submitted CAS candidate for {bug_id} (status -> in_review)"
+                    elif name == "flag_needs_info":
+                        reason = str(args.get("reason") or "Ticket lacks actionable details").strip()
+                        client.rpc("bugs.status", {"id": bug_id, "status": "needs_approval", "note": f"Factory fixer flagged needs_info: {reason}"})
+                        submitted = True
+                        final_summary = f"flagged needs_info: {reason}"
+                        result_str = f"OK flagged {bug_id} as needs_approval for human triage"
                     else:
                         result_str = f"error: unknown tool {name}"
 
