@@ -31,6 +31,9 @@ services:
       PP_DOMAIN: "${PP_DOMAIN:-}"
       PP_INSTALL_PACKAGES: "${PP_INSTALL_PACKAGES:-}"
       PP_REBOOT_ON_START: "${PP_REBOOT_ON_START:-1}"
+      PP_SIGNUPS_ENABLED: "${PP_SIGNUPS_ENABLED:-}"
+      PP_SIGNUPS_MAX_PER_HOUR: "${PP_SIGNUPS_MAX_PER_HOUR:-10}"
+      PP_SIGNUPS_MAX_USERS: "${PP_SIGNUPS_MAX_USERS:-250}"
     volumes:
       - pricklypear-data:/data
     cap_drop:

@@ -22,8 +22,8 @@
 (pp_minimal_routes) {
 	import pp_security_common
 
-	# --- Drive 1:1 Raw Blob Gateway (DigitalOcean Spaces / S3 / Local) ---
-	@drive_blobs path /api/drive/blobs/*
+	# --- Drive 1:1 Raw Blob Gateway & One-Click Executable Export ---
+	@drive_blobs path /api/drive/blobs/* /api/export/download /download/pricklypear-linux-x86_64
 	handle @drive_blobs {
 		reverse_proxy 127.0.0.1:18086 {
 			header_up X-Real-IP {remote_host}
@@ -173,8 +173,8 @@
 		}
 	}
 
-	# --- Drive 1:1 Raw Blob Gateway (DigitalOcean Spaces / S3 / Local) ---
-	@drive_blobs path /api/drive/blobs/*
+	# --- Drive 1:1 Raw Blob Gateway & One-Click Executable Export ---
+	@drive_blobs path /api/drive/blobs/* /api/export/download /download/pricklypear-linux-x86_64
 	handle @drive_blobs {
 		reverse_proxy 127.0.0.1:18086 {
 			header_up X-Real-IP {remote_host}

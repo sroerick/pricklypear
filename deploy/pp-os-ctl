@@ -155,6 +155,30 @@ set_mothership_intake() {
   fix_store_perms
 }
 
+set_signups() {
+  local mode="${1:-off}"
+  local max_hr="${2:-10}"
+  local max_u="${3:-250}"
+  local en="false"
+  case "${mode,,}" in
+    1|on|true|yes) en="true" ;;
+  esac
+  local payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({"enabled":sys.argv[1]=="true","max_per_hour":int(sys.argv[2]),"max_users":int(sys.argv[3])}))' "$en" "$max_hr" "$max_u")"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_set_signups "$payload"
+  fix_store_perms
+}
+
+list_users() {
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_list_users_cli ""
+}
+
+delete_user() {
+  local u="${1:?usage: pp-os-ctl delete-user <username>}"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_delete_user_cli "$u"
+  fix_store_perms
+}
+
 list_catalog() {
   local p bn
   shopt -s nullglob
@@ -358,6 +382,9 @@ case "${1:-help}" in
   set-domain)          shift; set_domain "$@" ;;
   set-mothership)      shift; set_mothership "$@" ;;
   mothership-intake)   shift; set_mothership_intake "$@" ;;
+  set-signups)         shift; set_signups "$@" ;;
+  list-users)          list_users ;;
+  delete-user)         shift; delete_user "$@" ;;
   catalog)             list_catalog ;;
   install|install-pkg) shift; install_pkg "$@" ;;
   remove|remove-pkg)   shift; remove_pkg "$@" ;;

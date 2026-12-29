@@ -16,7 +16,7 @@ on:
 env:
   REGISTRY: ghcr.io
   TUNA_REPO: sroerick/tuna
-  TUNA_VERSION: v0.3.1
+  TUNA_VERSION: v0.4.0
 
 permissions:
   contents: read
@@ -30,8 +30,11 @@ jobs:
 
       - name: Check shell script syntax
         run: |
+          sh -n install.sh
           bash -n scripts/pricklypear-os
           bash -n scripts/build-release.sh
+          bash -n scripts/build-selfcontained.sh
+          bash -n deploy/pricklypear-launcher.sh
           bash -n deploy/pp-os-ctl
           bash -n deploy/provision-linux.sh
           bash -n docker/entrypoint-web.sh
@@ -41,7 +44,7 @@ jobs:
 
       - name: Check Python script syntax
         run: |
-          python3 -m py_compile deploy/pp-erde-worker-run deploy/seed-showcase.py deploy/bt-demo-swarm.py scripts/test_pricklypear_os.py
+          python3 -m py_compile deploy/pp-blobd deploy/pp-erde-worker-run deploy/seed-showcase.py deploy/bt-demo-swarm.py scripts/test_pricklypear_os.py scripts/test_public_signups.py scripts/test_download_and_run.py
 
       - name: Validate compose.yml (default, tls, and showcase profiles)
         run: |
@@ -170,6 +173,7 @@ jobs:
             sleep 0.5
           done
           curl -fsS http://127.0.0.1:18086/api/drive/blobs/health | grep -q '"ok":true'
+          curl -fsSI http://127.0.0.1:18086/download/pricklypear-linux-x86_64 | grep -qi "pricklypear-linux-x86_64"
 
           # Verify opt-in showcase office container
           docker run -d --name pp-office --network pp-test-net \
@@ -222,7 +226,7 @@ jobs:
             docker push "$img"
           done
 
-      - name: Publish GitHub Release with tarball & checksum
+      - name: Publish GitHub Release with tarball, self-contained binary & checksums
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
@@ -230,3 +234,5 @@ jobs:
           files: |
             dist/pricklypear-os-release.tar.gz
             dist/pricklypear-os-release.tar.gz.sha256
+            dist/pricklypear-linux-x86_64
+            dist/pricklypear-linux-x86_64.sha256

@@ -98,13 +98,15 @@ RUN apk add --no-cache ca-certificates curl python3 \
  && chown -R pricklypear-blobs:pricklypear-blobs /blobs
 
 COPY --from=extract /opt/pricklypear-os/bin/pp-blobd /usr/local/bin/pp-blobd
-RUN chmod 0755 /usr/local/bin/pp-blobd
+COPY --from=extract /opt/pricklypear-os/dist/pricklypear-linux-x86_64 /opt/pricklypear-os/dist/pricklypear-linux-x86_64
+RUN chmod 0755 /usr/local/bin/pp-blobd /opt/pricklypear-os/dist/pricklypear-linux-x86_64
 
 ENV PP_CORE_URL=http://pricklypear:18080 \
     PP_BLOB_BIND=0.0.0.0 \
     PP_BLOB_PORT=18086 \
     PP_BLOB_DIR=/blobs \
-    PP_BLOB_BACKEND=auto
+    PP_BLOB_BACKEND=auto \
+    PP_EXPORT_BASE_BIN=/opt/pricklypear-os/dist/pricklypear-linux-x86_64
 
 EXPOSE 18086
 VOLUME ["/blobs"]

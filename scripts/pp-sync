@@ -1063,19 +1063,22 @@ def cmd_graduate(args: argparse.Namespace) -> int:
 # Deploy anywhere: `docker compose up -d` (add `--profile tls` with PP_DOMAIN set)
 services:
   pricklypear:
-    image: ghcr.io/sroerick/pricklypear:web
+    image: ghcr.io/sroerick/pricklypear:latest
+    platform: linux/amd64
     restart: unless-stopped
     ports:
-      - "${{PP_PORT:-{port}}}:8080"
+      - "${{PP_PORT:-{port}}}:18080"
     volumes:
       - ./store:/data/store
     environment:
+      PP_PORT: "18080"
       PP_ADMIN_USER: "${{PP_ADMIN_USER:-{user}}}"
       PP_ADMIN_PASS: "${{PP_ADMIN_PASS}}"
       PP_DOMAIN: "${{PP_DOMAIN:-}}"
 
   pricklypear-blobs:
     image: ghcr.io/sroerick/pricklypear:blobs
+    platform: linux/amd64
     restart: unless-stopped
     volumes:
       - ./blobs:/blobs
@@ -1093,6 +1096,7 @@ services:
 
   erde-worker:
     image: ghcr.io/sroerick/pricklypear:worker
+    platform: linux/amd64
     restart: unless-stopped
     volumes:
       - ./store:/data/store

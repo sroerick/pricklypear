@@ -96,6 +96,20 @@ if [[ -n "${PP_MOTHERSHIP_INTAKE:-}" ]]; then
   echo "==> Configured mothership intake: ${PP_MOTHERSHIP_INTAKE}"
 fi
 
+# Opt-in public signups (/signup) with hourly rate limit & total user cap; default off
+if [[ -n "${PP_SIGNUPS_ENABLED:-}" ]]; then
+  su_en=false
+  case "${PP_SIGNUPS_ENABLED,,}" in
+    1|on|true|yes) su_en=true ;;
+  esac
+  su_hr="${PP_SIGNUPS_MAX_PER_HOUR:-10}"
+  su_cap="${PP_SIGNUPS_MAX_USERS:-250}"
+  su_payload="$(jq -cn --argjson e "$su_en" --argjson h "$su_hr" --argjson u "$su_cap" \
+    '{enabled:$e, max_per_hour:$h, max_users:$u}')"
+  "$TCVM" call "$STORE_DIR" --authority data pp_os_set_signups "$su_payload" >/dev/null
+  echo "==> Configured public signups: enabled=${su_en} max_per_hour=${su_hr} max_users=${su_cap}"
+fi
+
 # Seed initial admin user (idempotent — skipped automatically if user already exists)
 ADMIN_USER="${PP_ADMIN_USER:-admin}"
 ADMIN_PASS="${PP_ADMIN_PASS:-}"

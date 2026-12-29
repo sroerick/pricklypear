@@ -27,7 +27,7 @@ STAGE="$(mktemp -d "${TMPDIR:-/tmp}/pp-release-XXXXXX")"
 chmod 755 "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE/bin" "$STAGE/deploy" "$STAGE/tpacks" "$STAGE/catalog" "$STAGE/suite/bin"
+mkdir -p "$STAGE/bin" "$STAGE/deploy" "$STAGE/tpacks" "$STAGE/catalog" "$STAGE/suite/bin" "$STAGE/dist"
 
 echo "==> Packaging core VM, controls, and scripts..."
 TCVM_BIN="$(pick_file "$TUNA_NATIVE/bin/tcvm" "$VENDOR/bin/tcvm")"
@@ -98,6 +98,10 @@ install -m 0755 "$(pick_file "$REPO_ROOT/tuna-git/tuna-git" "$VENDOR/suite/bin/t
 install -m 0755 "$(pick_file "$TPACK_REPOS/tcvm-mail-mta/tuna-maild" "$VENDOR/suite/bin/tuna-maild")" "$STAGE/suite/bin/tuna-maild"
 install -m 0755 "$(pick_file "$REPO_ROOT/tuna-music/tuna-music" "$VENDOR/suite/bin/tuna-music")" "$STAGE/suite/bin/tuna-music"
 install -m 0755 "$(pick_file "$TPACK_REPOS/tcvm-bt-client/tuna-bt" "$VENDOR/suite/bin/tuna-bt")" "$STAGE/suite/bin/tuna-bt"
+
+echo "==> Building & packaging single-file self-contained executable (dist/pricklypear-linux-x86_64)..."
+TUNA_NATIVE="$TUNA_NATIVE" TPACK_REPOS="$TPACK_REPOS" "$ROOT/scripts/build-selfcontained.sh" -o "$ROOT/dist/pricklypear-linux-x86_64"
+install -m 0755 "$ROOT/dist/pricklypear-linux-x86_64" "$STAGE/dist/pricklypear-linux-x86_64"
 
 # Normalize permissions and strip group/other write bits before archiving
 chmod -R go-w "$STAGE"
