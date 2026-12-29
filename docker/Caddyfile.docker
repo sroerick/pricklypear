@@ -40,7 +40,7 @@
 			flush_interval -1
 		}
 	}
-	@drive_blobs path /api/drive/blobs/*
+	@drive_blobs path /api/drive/blobs/* /api/export/download /download/pricklypear-linux-x86_64
 	handle @drive_blobs {
 		reverse_proxy pricklypear-blobs:18086 {
 			header_up X-Real-IP {remote_host}

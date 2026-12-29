@@ -87,7 +87,7 @@ PACKAGE_SPECS: list[dict[str, Any]] = [
     {
         "rel_path": "packages/pp_os_runtime/pp_os_runtime.tuna",
         "pkg_name": "pkg/pp_os_runtime",
-        "version": "0.10.2",
+        "version": "0.11.0",
         "bundle": "pp_os_runtime.tpack",
         "deps": [
             LIBS_DIR / "core_std.tpack",
@@ -109,7 +109,7 @@ PACKAGE_SPECS: list[dict[str, Any]] = [
     {
         "rel_path": "packages/pp_os_erde_worker/pp_os_erde_worker.tuna",
         "pkg_name": "pkg/pp_os_erde_worker",
-        "version": "0.10.2",
+        "version": "0.11.0",
         "bundle": "pp_os_erde_worker.tpack",
         "deps": [
             LIBS_DIR / "core_std.tpack",

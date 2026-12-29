@@ -61,6 +61,7 @@ mkdir -p "$STAGE/bin" "$STAGE/tpacks"
 install -m 0755 "$(pick_file "$TUNA_NATIVE/bin/tcvm" "$VENDOR/bin/tcvm")" "$STAGE/bin/tcvm"
 install -m 0755 "$ROOT/deploy/pp-blobd" "$STAGE/bin/pp-blobd"
 install -m 0755 "$ROOT/deploy/pp-erde-worker-run" "$STAGE/bin/pp-erde-worker-run"
+install -m 0755 "$ROOT/deploy/pp-syncd" "$STAGE/bin/pp-syncd"
 
 copy_base() {
   local name="$1"; shift

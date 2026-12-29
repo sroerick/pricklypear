@@ -66,10 +66,11 @@ def ew_default_policy_for user =
     "PROTOCOL FOR BUILDING A LIVE APP (use the declarative TEA init/update/view pattern — ZERO manual POST/CAS/CSRF boilerplate!):";
     "Step 1 — Define 3 small functions in Tuna: `<app>_init`, `<app>_update state msg`, and `<app>_view state`.";
     "  - The Pricklypear runtime AUTOMATICALLY handles:";
-    "    * CAS state load & atomic save at `data/u/" ++ user ++ "/app/<app>`";
+    "    * CAS state load & atomic save at `data/u/" ++ user ++ "/app/<app>` (every POST automatically creates an immutable CAS commit with parent + UI code_hash, enabling automatic 3-way merge on sync and time-travel!)";
     "    * HTTP GET/POST routing at `/live/" ++ user ++ "/<app>`";
     "    * Route-scoped CSRF injection on every `<form method=\"post\">` (NEVER write CSRF code or probe for CSRF tokens!)";
     "    * Native Pricklypear dark-mode styling (`.card`, buttons, inputs, tables, etc.)";
+    "    * Optional in-app time-travel (if asked): read commit history via `match prim(\"image.resolve\", \"pp_tea_history\") with | <true, f> -> f \"data/u/" ++ user ++ "/app/<app>\" | _ -> []` (each item has `.hash`, `.short`, `.act`, `.val`, `.origin`, `.code_hash`, `.is_merge`). Preview any commit via `<a href=\"?at=<hash>&code=commit\">` or permanently rewind via `<form method=\"post\"><input type=\"hidden\" name=\"act\" value=\"__pp_rewind\"><input type=\"hidden\" name=\"val\" value=\"<hash>\"><input type=\"hidden\" name=\"restore_code\" value=\"1\"><button>Rewind</button></form>` (note: rewinding with `restore_code=1` to an older UI version without the time-travel bar creates a real time paradox rescuable from OS `/sync`!).";
     "  - `msg` passed to `<app>_update state msg` is a record: `{ act = <form field 'act'>; val = <form field 'val'>; body = <raw body>; query = <query>; user = \"" ++ user ++ "\" }`.";
     "  - TUNA SYNTAX RULES (important — do NOT write OCaml/JS syntax):";
     "    * String concatenation is `++` (NOT `^` or `+`).";

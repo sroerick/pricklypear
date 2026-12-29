@@ -153,7 +153,7 @@ import "pkg/pp_docs" [
   pp_docs_search
 ]
 
-def pp_os_version = "0.10.2"
+def pp_os_version = "0.11.0"
 def pp_os_default_fuel = 50000000
 def pp_os_max_fuel = 200000000
 def pp_os_max_src = 65536
@@ -8227,7 +8227,7 @@ def pp_os_handle_api_live_rewind req ident =
                        <"restored_from", jstr target_h>;
                        <"code_restored", jbool code_restored>
                      ]))
-                 | <"err" | e> -> tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))))
+                 | <"err" | e> -> tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])))
             | _ -> tcvm_pricklypear_resp_json 404 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "commit_not_found">]))
 
 def pp_os_handle_sync_panel_json req ident =

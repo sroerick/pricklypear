@@ -84,7 +84,7 @@ if [[ ! -f "$RUNTIME_DIR/.extracted-${SELF_SIG}" ]]; then
   mkdir -p "$RUNTIME_DIR"
   tail -n "+${PAYLOAD_LINE}" "$SELF" | tar -xzf - -C "$RUNTIME_DIR"
   chmod 0755 "$RUNTIME_DIR/bin/tcvm" 2>/dev/null || true
-  chmod 0755 "$RUNTIME_DIR/bin/pp-blobd" "$RUNTIME_DIR/bin/pp-erde-worker-run" 2>/dev/null || true
+  chmod 0755 "$RUNTIME_DIR/bin/pp-blobd" "$RUNTIME_DIR/bin/pp-erde-worker-run" "$RUNTIME_DIR/bin/pp-syncd" 2>/dev/null || true
   touch "$RUNTIME_DIR/.extracted-${SELF_SIG}"
 fi
 
@@ -104,6 +104,13 @@ if [[ ! -f "$STORE_DIR/.pp_local_initialized" ]]; then
     cp -a "$RUNTIME_DIR/snapshot/store/." "$STORE_DIR/"
     if [[ -d "$RUNTIME_DIR/snapshot/blobs" ]]; then
       cp -a "$RUNTIME_DIR/snapshot/blobs/." "$BLOBS_DIR/"
+    fi
+    if [[ -f "$RUNTIME_DIR/snapshot/sync-remote.json" && ! -f "$SECRETS_DIR/sync.json" ]]; then
+      (
+        umask 077
+        cp "$RUNTIME_DIR/snapshot/sync-remote.json" "$SECRETS_DIR/sync.json"
+      )
+      chmod 600 "$SECRETS_DIR/sync.json"
     fi
   fi
 
@@ -231,6 +238,14 @@ done
 if [[ "$READY" -ne 1 ]]; then
   echo "Error: Timed out waiting for Pricklypear OS on http://127.0.0.1:${PORT}" >&2
   exit 1
+fi
+
+# Start capability-separated local pp-syncd sidecar if python3 is available
+if [[ -x "$RUNTIME_DIR/bin/pp-syncd" ]] && command -v python3 >/dev/null 2>&1; then
+  PP_TCVM_BIN="$TCVM" PP_STORE_DIR="$STORE_DIR" PP_SECRETS_DIR="$SECRETS_DIR" \
+    PP_VAULT_KEY="$SECRETS_DIR/vault.key" PP_SYNC_INTERVAL="${PP_SYNC_INTERVAL:-2}" \
+    python3 "$RUNTIME_DIR/bin/pp-syncd" >/dev/null 2>&1 &
+  PIDS+=("$!")
 fi
 
 # Start optional local Erde worker loop if python3 + cryptography are available

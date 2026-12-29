@@ -66,8 +66,9 @@ COPY --from=extract /opt/pricklypear-os/tpacks /opt/pricklypear-os/tpacks
 COPY --from=extract /opt/pricklypear-os/catalog /opt/pricklypear-os/catalog
 COPY --from=extract /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
 COPY --from=extract /opt/pricklypear-os/bin/pp-erde-worker-run /usr/local/bin/pp-erde-worker-run
+COPY --from=extract /opt/pricklypear-os/bin/pp-syncd /usr/local/bin/pp-syncd
 COPY docker/entrypoint-worker.sh /usr/local/bin/entrypoint-worker.sh
-RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-erde-worker-run /usr/local/bin/entrypoint-worker.sh \
+RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-erde-worker-run /usr/local/bin/pp-syncd /usr/local/bin/entrypoint-worker.sh \
  && chmod -R go-w /opt/pricklypear-os/tpacks /opt/pricklypear-os/catalog
 
 ENV PP_TCVM_BIN=/usr/local/bin/tcvm \

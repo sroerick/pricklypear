@@ -34,6 +34,7 @@ TCVM_BIN="$(pick_file "$TUNA_NATIVE/bin/tcvm" "$VENDOR/bin/tcvm")"
 install -m 0755 "$TCVM_BIN" "$STAGE/bin/tcvm"
 install -m 0755 "$ROOT/deploy/pp-os-ctl" "$STAGE/bin/pp-os-ctl"
 install -m 0755 "$ROOT/deploy/pp-erde-worker-run" "$STAGE/bin/pp-erde-worker-run"
+install -m 0755 "$ROOT/deploy/pp-syncd" "$STAGE/bin/pp-syncd"
 install -m 0755 "$ROOT/deploy/pp-blobd" "$STAGE/bin/pp-blobd"
 install -m 0755 "$ROOT/deploy/seed-showcase.py" "$STAGE/bin/seed-showcase.py"
 

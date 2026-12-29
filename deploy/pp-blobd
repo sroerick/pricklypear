@@ -912,6 +912,7 @@ def build_personal_executable(
     user: str,
     auth_hdrs: dict[str, str],
     base_bin: Path,
+    origin_url: str = "",
 ) -> bytes:
     """Build a single-file Linux x86-64 executable pre-seeded with ONLY `user`'s
     verified CAS roots and Drive blobs, using the user's own fail-closed sync session.
@@ -936,7 +937,7 @@ def build_personal_executable(
             if _personal_root_for_export(rname, user) and is_hex64(rh):
                 root_hashes[rname] = rh
 
-    # Also discover all live apps compiled by this user (`/api/live` -> `live/<user>/index` + `live/<user>/def/<name>`)
+    # Also discover all live apps compiled by this user (`/api/live` -> `live/<user>/index`, `def/*`, `src/*`, `data/u/<user>/app/*`)
     lst, _, lraw = _core_request(store.core_url, "GET", "/api/live", auth_hdrs)
     if lst == 200:
         ldoc = json.loads(lraw.decode("utf-8"))
@@ -946,13 +947,41 @@ def build_personal_executable(
                 aname = str(app.get("name") or "").strip()
                 if aname and re.match(r"^[A-Za-z0-9._-]+$", aname):
                     live_roots.append(f"live/{user}/def/{aname}")
-        qs = urllib.parse.urlencode({"roots": ",".join(live_roots)})
+                    live_roots.append(f"live/{user}/src/{aname}")
+                    if aname.endswith("_view") and len(aname) > 5:
+                        live_roots.append(f"data/u/{user}/app/{aname[:-5]}")
+        qs = urllib.parse.urlencode({"roots": ",".join(sorted(set(live_roots)))})
         sst, _, sraw = _core_request(store.core_url, "GET", f"/api/sync/status?{qs}", auth_hdrs)
         if sst == 200:
             for line in sraw.decode("utf-8", "replace").splitlines():
                 parts = line.strip().split()
                 if len(parts) == 2 and _personal_root_for_export(parts[0], user) and is_hex64(parts[1]):
                     root_hashes[parts[0]] = parts[1]
+
+    # Mint a scoped, revocable sync bearer token so the downloaded binary boots pre-paired!
+    sync_remote_json: bytes | None = None
+    eff_origin = (origin_url or os.environ.get("PP_PUBLIC_URL") or store.core_url).strip().rstrip("/")
+    if eff_origin:
+        tok_body = json.dumps({"label": "personal-binary"}, separators=(",", ":")).encode("utf-8")
+        tst, _, traw = _core_request(
+            store.core_url, "POST", "/api/sync/token", auth_hdrs,
+            body=tok_body, content_type="application/json",
+        )
+        if tst == 200:
+            try:
+                tdoc = json.loads(traw.decode("utf-8"))
+                stok = str(tdoc.get("token") or "")
+                if stok.startswith("ppsync_"):
+                    sync_remote_json = json.dumps({
+                        "user": user,
+                        "remote_url": eff_origin,
+                        "remote_user": user,
+                        "token": stok,
+                        "enabled": True,
+                        "last_heads": root_hashes,
+                    }, indent=2).encode("utf-8")
+            except Exception:
+                sync_remote_json = None
 
     # 2. Fetch ONLY reachable CAS objects for each personal root via /api/sync/object + /refs
     chunks: dict[str, bytes] = {}
@@ -1014,6 +1043,8 @@ def build_personal_executable(
             dst_tf.addfile(ti, io.BytesIO(payload))
 
         add_bytes("snapshot/user", (user + "\n").encode("utf-8"), 0o644)
+        if sync_remote_json is not None:
+            add_bytes("snapshot/sync-remote.json", sync_remote_json, 0o600)
         for rname, rh in sorted(root_hashes.items()):
             add_bytes(f"snapshot/store/roots/{_encode_root_filename(rname)}", (rh + "\n").encode("ascii"), 0o644)
         for ch, raw in sorted(chunks.items()):
@@ -1365,7 +1396,16 @@ def make_handler(store: BlobStore) -> type[http.server.BaseHTTPRequestHandler]:
                     self._send_json(503, {"ok": False, "error": "selfcontained_binary_not_configured"})
                     return
                 try:
-                    exe_bytes = build_personal_executable(store, user, auth_hdrs, base_bin)
+                    pub_env = os.environ.get("PP_PUBLIC_URL", "").strip()
+                    if pub_env:
+                        req_origin = pub_env.rstrip("/")
+                    else:
+                        proto = (self.headers.get("X-Forwarded-Proto") or "http").split(",", 1)[0].strip().lower()
+                        if proto not in ("http", "https"):
+                            proto = "http"
+                        host_h = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",", 1)[0].strip()
+                        req_origin = f"{proto}://{host_h}" if host_h and not host_h.endswith(":18086") else store.core_url
+                    exe_bytes = build_personal_executable(store, user, auth_hdrs, base_bin, origin_url=req_origin)
                 except Exception as exc:
                     sys.stderr.write(f"[pp-blobd] export error for {user}: {exc}\n")
                     self._send_json(502, {"ok": False, "error": f"export_failed: {exc}"})

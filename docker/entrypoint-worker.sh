@@ -21,6 +21,16 @@ fi
 echo "==> Initializing X25519 sealed-box vault keypair (private key isolated in worker container)..."
 python3 /usr/local/bin/pp-erde-worker-run --init-vault "$VAULT_KEY" "$VAULT_PUB"
 
+if [[ -x /usr/local/bin/pp-syncd ]]; then
+  echo "==> Starting capability-separated pp-syncd sidecar..."
+  PP_TCVM_BIN="${PP_TCVM_BIN:-/usr/local/bin/tcvm}" \
+  PP_STORE_DIR="$STORE_DIR" \
+  PP_SECRETS_DIR="$(dirname "$VAULT_KEY")" \
+  PP_VAULT_KEY="$VAULT_KEY" \
+  PP_SYNC_INTERVAL="${PP_SYNC_INTERVAL:-2}" \
+    python3 /usr/local/bin/pp-syncd &
+fi
+
 echo "==> Starting Erde streaming worker (bind=${PP_WORKER_BIND:-0.0.0.0}:${PP_WORKER_PORT:-18087}, sweep=${INTERVAL}s)..."
 export PP_WORKER_BIND="${PP_WORKER_BIND:-0.0.0.0}"
 export PP_WORKER_PORT="${PP_WORKER_PORT:-18087}"
