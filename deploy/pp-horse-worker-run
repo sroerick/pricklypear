@@ -1982,7 +1982,39 @@ class HorseStreamHub:
             "text": text,
         }
         if segments:
-            doc["segments"] = json.dumps(segments)
+            compact: list[dict] = []
+            for seg in segments:
+                sk = seg.get("kind")
+                if sk == "thinking":
+                    tt = str(seg.get("text") or "").strip()
+                    if tt:
+                        if len(tt) > 600:
+                            tt = tt[:600].rstrip() + "…"
+                        compact.append({"kind": "thinking", "text": tt})
+                elif sk == "tools":
+                    items = []
+                    for it in (seg.get("items") or [])[:24]:
+                        sm = str(it.get("summary") or "")
+                        if len(sm) > 160:
+                            sm = sm[:160].rstrip() + "…"
+                        items.append({
+                            "name": str(it.get("name") or "")[:64],
+                            "status": str(it.get("status") or "ok")[:16],
+                            "summary": sm,
+                        })
+                    if items:
+                        compact.append({"kind": "tools", "items": items})
+                elif sk == "text":
+                    tx = str(seg.get("text") or "").strip()
+                    if tx:
+                        compact.append({"kind": "text", "text": tx[:4000]})
+            seg_json = json.dumps(compact, separators=(",", ":"))
+            if len(seg_json) > 6000:
+                # Drop thinking segments first if still large; always keep tools + reply text
+                compact_no_think = [s for s in compact if s.get("kind") != "thinking"]
+                seg_json = json.dumps(compact_no_think, separators=(",", ":"))
+            if len(seg_json) <= 8000:
+                doc["segments"] = seg_json
         tcvm_call("data", "pp_os_horse_worker_finish_json", json.dumps(doc))
 
 

@@ -3483,6 +3483,9 @@ def pp_os_horse_meta_load user tid =
   | _ -> []
 
 def pp_os_horse_render_saved_segs segs_json fallback_txt =
+  if bytes_len segs_json > 12000 then
+    "<div class=\"horse-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>"
+  else
   match json_parse segs_json with
   | <"ok" | arr> ->
       (match json_as_arr arr with
