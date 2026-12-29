@@ -693,6 +693,8 @@ def pp_os_store_read_allowed ident root_name =
 
 def pp_os_def_blocked def_name =
   bytes_starts_with "pp_os_vault_" def_name
+  || bytes_starts_with "pp_os_syncd_" def_name
+  || bytes_starts_with "pp_os_sync_token_" def_name
   || def_name == "pp_os_boot_admin"
   || def_name == "pp_os_set_domain"
   || def_name == "pp_os_set_mothership"
@@ -1096,6 +1098,7 @@ def pp_os_override_asset_for_def dname =
   | "pp_os_notes_js" -> "notes.js"
   | "pp_os_studio_js" -> "studio.js"
   | "pp_os_drive_js" -> "drive.js"
+  | "pp_os_sync_js" -> "sync.js"
   | "pp_os_packages_js" -> "packages.js"
   | "pp_os_feedback_widget_js" -> "feedback.js"
   | "pp_os_theme_js" -> "theme.js"
@@ -1103,7 +1106,7 @@ def pp_os_override_asset_for_def dname =
   | _ -> ""
 
 def pp_os_known_override_assets =
-  ["filmstrip.js"; "filmstrip.css"; "notes.js"; "studio.js"; "drive.js"; "packages.js"; "feedback.js"; "theme.js"; "theme.css"]
+  ["filmstrip.js"; "filmstrip.css"; "notes.js"; "studio.js"; "drive.js"; "sync.js"; "packages.js"; "feedback.js"; "theme.js"; "theme.css"]
 
 def pp_os_live_override_get asset =
   match pp_os_store_load (pp_os_live_override_root asset) with
@@ -1337,12 +1340,38 @@ def pp_os_compile_program ident src =
                        let _ = pp_os_tombstone_live_def ident.name base in
                        base :: drops
                      else drops
-                   else if not (pp_os_ends_with "_init" dname) && not (pp_os_ends_with "_update" dname) && not (pp_os_ends_with "_view" dname) then
+                   else if not (pp_os_ends_with "_init" dname) && not (pp_os_ends_with "_update" dname) && not (pp_os_ends_with "_view" dname) && not (pp_os_ends_with "_merge" dname) then
                      if not (list_mem (dname ++ "_view") dnames) then
                        let _ = pp_os_tombstone_live_def ident.name (dname ++ "_view") in
                        (dname ++ "_view") :: drops
                      else drops
                    else drops
+                 in
+                 let _ =
+                   if pp_os_ends_with "_view" dname && bytes_len dname > 5 then
+                     let app_nm = bytes_slice dname 0 (bytes_len dname - 5) in
+                     let sroot = "data/u/" ++ ident.name ++ "/app/" ++ app_nm in
+                     match pp_os_store_load sroot with
+                     | <"some" | prev_h, prev_raw> ->
+                         let prev_st =
+                           match prev_raw with
+                           | <"pp_tea_commit" | pst, _, _, _, _, _> -> pst
+                           | _ -> prev_raw
+                         in
+                         let prev_ch =
+                           match prev_raw with
+                           | <"pp_tea_commit" | _, _, _, pch, _, _> -> pch
+                           | _ -> ""
+                         in
+                         if prev_ch != dh then
+                           let up_msg = { act = "upgrade"; val = "code"; body = ""; query = ""; user = ident.name } in
+                           let now_s = prim("host.now_ns", <>) / 1000000000 in
+                           let cval = <"pp_tea_commit" | prev_st, [prev_h], up_msg, dh, now_s, "upgrade"> in
+                           let _ = pp_os_store_save sroot cval in
+                           <>
+                         else <>
+                     | _ -> <>
+                   else <>
                  in
                  save_defs rest (<dname, dh> :: saved) drops2
              | <"err" | tag> -> <"err" | tag>)
@@ -1609,7 +1638,7 @@ def pp_os_header ident active_path =
   ++ pp_os_nav_link active_path "/studio" "Studio"
   ++ pp_os_nav_link active_path "/feedback" "Feedback"
   ++ pp_os_nav_link active_path "/notes" "Notes"
-  ++ pp_os_nav_link active_path "/drive" "Drive"
+  ++ pp_os_nav_link active_path "/sync" "Sync"
   ++ pp_os_nav_link active_path "/erde" "Erde"
   ++ pp_os_nav_link active_path "/browser" "Browser"
   ++ pp_os_nav_link active_path "/repl" "REPL"
@@ -1988,6 +2017,48 @@ def pp_os_bearer_token req =
       else ""
   | _ -> ""
 
+def pp_os_sync_token_by_hash_root = "os/sync_tokens_by_hash"
+def pp_os_sync_tokens_user_root user = "os/sync_tokens/" ++ user
+
+def pp_os_sync_token_path_ok path =
+  path == "/api/sync/roots"
+  || path == "/api/sync/status"
+  || path == "/api/sync/missing"
+  || path == "/api/sync/advance"
+  || path == "/api/sync/object"
+  || bytes_starts_with "/api/sync/object/" path
+  || bytes_starts_with "/api/sync/refs/" path
+  || path == "/api/auth/check"
+  || path == "/api/live"
+  || path == "/api/drive/reachable-blobs"
+
+def pp_os_sync_token_verify req btok =
+  if not (bytes_starts_with "ppsync_" btok) || not (pp_os_sync_token_path_ok req.path) then
+    <"none" |>
+  else
+    let th = bytes_sha256 btok in
+    match pp_os_store_load pp_os_sync_token_by_hash_root with
+    | <"some" | _, tbl> ->
+        (match kv_get th tbl with
+         | <"some" | uname> when uname != "" ->
+             let is_adm =
+               match prim("store.get_root", "os/identities") with
+               | <true, ih> ->
+                   (match prim("store.get", ih) with
+                    | <true, xs> ->
+                        let rec find_adm l =
+                          match l with
+                          | [] -> false
+                          | hd :: tl -> if hd.name == uname then hd.is_admin else find_adm tl
+                        in
+                        find_adm xs
+                    | _ -> false)
+               | _ -> false
+             in
+             <"some" | { id = uname; name = uname; is_admin = is_adm; salt = ""; pw_hash = ""; token_hash = th }>
+         | _ -> <"none" |>)
+    | _ -> <"none" |>
+
 def pp_os_auth_ident_full req =
   let req2 = pp_os_req_with_xsid req in
   match pp_os_run_trusted_with_clock tcvm_pricklypear_auth_verify_session req2 with
@@ -1996,14 +2067,17 @@ def pp_os_auth_ident_full req =
       let btok = pp_os_bearer_token req in
       if btok == "" then <pp_os_anon_ident, "">
       else
-        let req_bsid = {
-          method = req.method; path = req.path; query = req.query;
-          headers = [<"cookie", "pp_sid=" ++ btok>];
-          body = req.body; htmx = req.htmx
-        } in
-        match pp_os_run_trusted_with_clock tcvm_pricklypear_auth_verify_session req_bsid with
-        | <"ok" | <"some" | <ident, _>>> -> <ident, "">
-        | _ -> <pp_os_anon_ident, "">
+        match pp_os_sync_token_verify req btok with
+        | <"some" | sident> -> <sident, "">
+        | _ ->
+            let req_bsid = {
+              method = req.method; path = req.path; query = req.query;
+              headers = [<"cookie", "pp_sid=" ++ btok>];
+              body = req.body; htmx = req.htmx
+            } in
+            match pp_os_run_trusted_with_clock tcvm_pricklypear_auth_verify_session req_bsid with
+            | <"ok" | <"some" | <ident, _>>> -> <ident, "">
+            | _ -> <pp_os_anon_ident, "">
 
 def pp_os_auth_ident req =
   let <ident, _> = pp_os_auth_ident_full req in
@@ -2855,52 +2929,359 @@ def pp_os_make_req_record req ident =
   { method = req.method; path = req.path; query = req.query;
     body = req.body; user = ident.name; is_admin = ident.is_admin }
 
+def pp_os_tea_empty_msg =
+  { act = ""; val = ""; body = ""; query = ""; user = "" }
+
+def pp_os_tea_unwrap raw =
+  match raw with
+  | <"pp_tea_commit" | st, parents, msg, code_h, ts, origin> ->
+      { is_commit = true; state = st; parents = parents; msg = msg; code_hash = code_h; ts = ts; origin = origin }
+  | _ ->
+      { is_commit = false; state = raw; parents = []; msg = pp_os_tea_empty_msg; code_hash = ""; ts = 0; origin = "legacy" }
+
+def pp_os_tea_make_commit st parents msg code_h origin =
+  let now_s = prim("host.now_ns", <>) / 1000000000 in
+  <"pp_tea_commit" | st, parents, msg, code_h, now_s, origin>
+
+def pp_os_tea_get_commit h =
+  if not (pp_cas_sync_is_hex64 h) then <"none" |>
+  else
+    match prim("store.get", h) with
+    | <true, v> -> <"some" | pp_os_tea_unwrap v>
+    | _ -> <"none" |>
+
+def pp_os_tea_short_hash h =
+  if bytes_len h >= 8 then bytes_slice h 0 8 else h
+
+def pp_os_tea_first_parent parents =
+  match parents with
+  | p :: _ -> if pp_cas_sync_is_hex64 p then p else ""
+  | _ -> ""
+
+def pp_os_tea_chain start_h max_n =
+  let rec go h rem seen acc =
+    if rem <= 0 || not (pp_cas_sync_is_hex64 h) || list_mem h seen then list_rev acc
+    else
+      match pp_os_tea_get_commit h with
+      | <"some" | c> ->
+          let p0 = pp_os_tea_first_parent c.parents in
+          go p0 (rem - 1) (h :: seen) (<h, c> :: acc)
+      | _ -> list_rev acc
+  in
+  go start_h max_n [] []
+
+def pp_os_tea_ancestors start_h max_n =
+  let rec go queue rem seen =
+    if rem <= 0 then seen
+    else
+      match queue with
+      | [] -> seen
+      | h :: rest ->
+          if not (pp_cas_sync_is_hex64 h) || list_mem h seen then go rest rem seen
+          else
+            let seen2 = h :: seen in
+            let next_q =
+              match pp_os_tea_get_commit h with
+              | <"some" | c> -> list_append rest c.parents
+              | _ -> rest
+            in
+            go next_q (rem - 1) seen2
+  in
+  if pp_cas_sync_is_hex64 start_h then go [start_h] max_n [] else []
+
+def pp_os_tea_find_lca local_h remote_h =
+  if not (pp_cas_sync_is_hex64 local_h) || not (pp_cas_sync_is_hex64 remote_h) then ""
+  else if local_h == remote_h then local_h
+  else
+    let loc_ancs = pp_os_tea_ancestors local_h 128 in
+    let rec bfs queue rem seen =
+      if rem <= 0 then ""
+      else
+        match queue with
+        | [] -> ""
+        | h :: rest ->
+            if not (pp_cas_sync_is_hex64 h) || list_mem h seen then bfs rest rem seen
+            else if list_mem h loc_ancs then h
+            else
+              let next_q =
+                match pp_os_tea_get_commit h with
+                | <"some" | c> -> list_append rest c.parents
+                | _ -> rest
+              in
+              bfs next_q (rem - 1) (h :: seen)
+    in
+    bfs [remote_h] 128 []
+
+def pp_os_tea_path_since stop_h tip_h max_n =
+  let rec go h rem seen acc =
+    if rem <= 0 || not (pp_cas_sync_is_hex64 h) || h == stop_h || list_mem h seen then acc
+    else
+      match pp_os_tea_get_commit h with
+      | <"some" | c> ->
+          let p0 = pp_os_tea_first_parent c.parents in
+          go p0 (rem - 1) (h :: seen) (<h, c> :: acc)
+      | _ -> acc
+  in
+  go tip_h max_n [] []
+
+def pp_os_sync_remote_heads_root user = "sync/u/" ++ user ++ "/remote_heads"
+
+def pp_os_sync_get_remote_head user root_name =
+  match pp_os_store_load (pp_os_sync_remote_heads_root user) with
+  | <"some" | _h, kvs> ->
+      (match kv_get root_name kvs with
+       | <"some" | rh> -> if pp_cas_sync_is_hex64 rh then rh else ""
+       | _ -> "")
+  | _ -> ""
+
+def pp_os_tea_allowed_hashes owner def_name =
+  let sroot = "data/u/" ++ owner ++ "/app/" ++ def_name in
+  let loc_h = pp_os_store_root_hex sroot in
+  let rem_h = pp_os_sync_get_remote_head owner sroot in
+  let a1 = pp_os_tea_ancestors loc_h 128 in
+  let a2 = pp_os_tea_ancestors rem_h 128 in
+  list_append a1 a2
+
+def pp_os_tea_init_state owner def_name =
+  match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_init")) with
+  | <"some" | _h2, <"live_def" | _n, _s, init_v>> -> init_v
+  | _ -> <>
+
+def pp_os_tea_replay_steps owner_ident fn_upd init_st steps =
+  let rec go xs cur n_applied =
+    match xs with
+    | [] -> <"ok" | cur, n_applied>
+    | <_h, c> :: rest ->
+        let act = c.msg.act in
+        if c.origin == "merge" || c.origin == "init" || c.origin == "upgrade" || act == "" || act == "__pp_rewind" then
+          go rest cur n_applied
+        else
+          (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_upd cur with
+           | <"ok" | fn_step2, _> ->
+               (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_step2 c.msg with
+                | <"ok" | next_st, _> -> go rest next_st (n_applied + 1)
+                | <"err" | r2, _> -> <"err" | r2>)
+           | <"err" | r1, _> -> <"err" | r1>)
+  in
+  go steps init_st 0
+
+def pp_os_tea_merge_states owner_ident owner def_name local_h remote_h =
+  match <pp_os_tea_get_commit local_h, pp_os_tea_get_commit remote_h> with
+  | << "some" | lc>, <"some" | rc>> ->
+      let base_h = pp_os_tea_find_lca local_h remote_h in
+      let base_st =
+        match pp_os_tea_get_commit base_h with
+        | <"some" | bc> -> bc.state
+        | _ -> pp_os_tea_init_state owner def_name
+      in
+      if local_h == remote_h then <"ok" | lc.state, "equal", base_h>
+      else if base_h != "" && base_h == local_h then <"ok" | rc.state, "fast_forward_remote", base_h>
+      else if base_h != "" && base_h == remote_h then <"ok" | lc.state, "fast_forward_local", base_h>
+      else
+        let app_merge_res =
+          match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_merge")) with
+          | <"some" | _hm, <"live_def" | _nm, _sm, fn_merge>> ->
+              (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_merge base_st with
+               | <"ok" | fm1, _> ->
+                   (match pp_os_step_with_caps owner_ident pp_os_default_fuel fm1 lc.state with
+                    | <"ok" | fm2, _> ->
+                        (match pp_os_step_with_caps owner_ident pp_os_default_fuel fm2 rc.state with
+                         | <"ok" | mst, _> -> <"some" | mst>
+                         | _ -> <"none" |>)
+                    | _ -> <"none" |>)
+               | _ -> <"none" |>)
+          | _ -> <"none" |>
+        in
+        (match app_merge_res with
+         | <"some" | mst> -> <"ok" | mst, "app_merge", base_h>
+         | _ ->
+             if lc.state == base_st then <"ok" | rc.state, "structural_remote", base_h>
+             else if rc.state == base_st then <"ok" | lc.state, "structural_local", base_h>
+             else
+               let remote_steps = pp_os_tea_path_since base_h remote_h 64 in
+               (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_update")) with
+                | <"some" | _hu, <"live_def" | _nu, _su, fn_upd>> ->
+                    (match pp_os_tea_replay_steps owner_ident fn_upd lc.state remote_steps with
+                     | <"ok" | mst, n_app> when n_app > 0 -> <"ok" | mst, "tea_replay", base_h>
+                     | _ -> <"ok" | lc.state, "local_wins", base_h>)
+                | _ -> <"ok" | lc.state, "local_wins", base_h>))
+  | _ -> <"err" | "missing_commit">
+
+def pp_os_tea_restore_code owner def_name code_h =
+  if not (pp_cas_sync_is_hex64 code_h) then <"none" |>
+  else
+    match prim("store.get", code_h) with
+    | <true, <"live_def" | dn, src, fv>> ->
+        let _ = pp_os_store_save (pp_os_live_src_root owner (def_name ++ "_view")) (<"live_src" | def_name ++ "_view", src>) in
+        let _ = pp_os_store_save (pp_os_live_def_root owner (def_name ++ "_view")) (<"live_def" | dn, src, fv>) in
+        let _ = pp_os_store_update (pp_os_live_index_root owner) [] (fn idx -> kv_set (def_name ++ "_view") code_h idx) in
+        <"some" | fv>
+    | _ -> <"none" |>
+
+def pp_os_tea_view_from_code_hash code_h fallback_view =
+  if not (pp_cas_sync_is_hex64 code_h) then fallback_view
+  else
+    match prim("store.get", code_h) with
+    | <true, <"live_def" | _dn, _src, fv>> -> fv
+    | _ -> fallback_view
+
+export def pp_tea_history state_root =
+  let rec walk h rem seen acc =
+    if rem <= 0 || h == "" || list_mem h seen then list_rev acc
+    else
+      match prim("store.get", h) with
+      | <true, raw> ->
+          let c = pp_os_tea_unwrap raw in
+          let p0 = pp_os_tea_first_parent c.parents in
+          let item = {
+            hash = h;
+            short = pp_os_tea_short_hash h;
+            act = c.msg.act;
+            val = c.msg.val;
+            origin = c.origin;
+            code_hash = c.code_hash;
+            ts = c.ts;
+            is_merge = list_len c.parents >= 2
+          } in
+          walk p0 (rem - 1) (h :: seen) (item :: acc)
+      | _ -> list_rev acc
+  in
+  match prim("store.get_root", state_root) with
+  | <true, head_h> -> walk head_h 24 [] []
+  | _ -> []
+
+def pp_os_tea_preview_banner label =
+  "<div style=\"max-width:640px;margin:0 auto .75rem;padding:.45rem .75rem;border-radius:8px;background:#1f2937;border:1px solid #388bfd;color:#e6edf3;font-size:12px;display:flex;justify-content:space-between;align-items:center;gap:.5rem\">"
+  ++ "<span>" ++ label ++ "</span>"
+  ++ "<span style=\"opacity:.75\">Read-only preview</span></div>"
+
 def pp_os_handle_live_tea req owner def_name fn_view =
   let owner_ident = { id = owner; name = owner; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
   let state_root = "data/u/" ++ owner ++ "/app/" ++ def_name in
-  let cur_state =
+  let view_def_root = pp_os_live_def_root owner (def_name ++ "_view") in
+  let cur_code_h = pp_os_store_root_hex view_def_root in
+  let <cur_h, cur_state, has_existing> =
     match pp_os_store_load state_root with
-    | <"some" | _h, st> -> st
+    | <"some" | h, raw> ->
+        let c = pp_os_tea_unwrap raw in
+        <h, c.state, true>
+    | _ -> <"", pp_os_tea_init_state owner def_name, false>
+  in
+  let q_merge = bytes_trim (percent_decode (pp_os_query_get req.query "merge")) in
+  let q_at = bytes_trim (percent_decode (pp_os_query_get req.query "at")) in
+  let q_code = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "code"))) in
+  if req.method != "POST" && q_merge != "" then
+    match bytes_split_once "," q_merge with
+    | <"some" | h1, h2> ->
+        let allowed = pp_os_tea_allowed_hashes owner def_name in
+        if not (list_mem h1 allowed) || not (list_mem h2 allowed) then
+          pp_os_apply_live_sandbox (tcvm_pricklypear_resp_html 403 (pp_os_live_wrap_html "<div class=\"card\"><h1>Preview forbidden</h1></div>"))
+        else
+          (match pp_os_tea_merge_states owner_ident owner def_name h1 h2 with
+           | <"ok" | mst, strat, _bh> ->
+               (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_view mst with
+                | <"ok" | val, _> ->
+                    let body =
+                      if pp_os_probe_bytes val then
+                        pp_os_tea_preview_banner ("✦ 3-Way Merge Preview (" ++ pp_os_html_esc strat ++ " · " ++ pp_os_tea_short_hash h1 ++ " + " ++ pp_os_tea_short_hash h2 ++ ")") ++ val
+                      else val
+                    in
+                    pp_os_result_to_http owner_ident req.path true body
+                | <"err" | reason, _> ->
+                    pp_os_apply_live_sandbox (tcvm_pricklypear_resp_html 500 (pp_os_live_wrap_html ("<div class=\"card\"><h1>Merge preview error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
+           | <"err" | reason> ->
+               pp_os_apply_live_sandbox (tcvm_pricklypear_resp_html 400 (pp_os_live_wrap_html ("<div class=\"card\"><h1>Merge error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
     | _ ->
-        (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_init")) with
-         | <"some" | _h2, <"live_def" | _n, _s, init_v>> -> init_v
-         | _ -> <>)
-  in
-  let eff_res =
-    if req.method == "POST" then
-      (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_update")) with
-       | <"some" | _hu, <"live_def" | _nu, _su, fn_upd>> ->
-           let kvs = pp_os_parse_form req.body in
-           let msg_rec = {
-             act = pp_os_form_get kvs "act";
-             val = pp_os_form_get kvs "val";
-             body = req.body;
-             query = req.query;
-             user = owner
-           } in
-           (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_upd cur_state with
-            | <"ok" | fn_step2, _> ->
-                (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_step2 msg_rec with
-                 | <"ok" | next_st, _> ->
-                     let _ = pp_os_store_save state_root next_st in
-                     <"ok" | next_st>
-                 | <"err" | r2, _> -> <"err" | r2>)
-            | <"err" | r1, _> -> <"err" | r1>)
-       | _ -> <"ok" | cur_state>)
-    else <"ok" | cur_state>
-  in
-  match eff_res with
-  | <"err" | reason> ->
-      pp_os_apply_live_sandbox
-        (tcvm_pricklypear_resp_html 500
-          (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live app update error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>")))
-  | <"ok" | st_now> ->
-      (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_view st_now with
-       | <"ok" | val, _> -> pp_os_result_to_http owner_ident req.path true val
-       | <"err" | reason, _> ->
-           pp_os_apply_live_sandbox
-             (tcvm_pricklypear_resp_html 500
-               (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live app view error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
+        pp_os_apply_live_sandbox (tcvm_pricklypear_resp_html 400 (pp_os_live_wrap_html "<div class=\"card\"><h1>Invalid merge param</h1></div>"))
+  else if req.method != "POST" && q_at != "" then
+    let allowed = pp_os_tea_allowed_hashes owner def_name in
+    if not (pp_cas_sync_is_hex64 q_at) || not (list_mem q_at allowed) then
+      pp_os_apply_live_sandbox (tcvm_pricklypear_resp_html 403 (pp_os_live_wrap_html "<div class=\"card\"><h1>Commit not found in app history</h1></div>"))
+    else
+      match pp_os_tea_get_commit q_at with
+      | <"some" | c> ->
+          let fv = if q_code == "commit" || q_code == "1" then pp_os_tea_view_from_code_hash c.code_hash fn_view else fn_view in
+          (match pp_os_step_with_caps owner_ident pp_os_default_fuel fv c.state with
+           | <"ok" | val, _> ->
+               let banner =
+                 if q_code == "commit" || q_code == "1" then ""
+                 else pp_os_tea_preview_banner ("⏱ Time-Travel · " ++ pp_os_tea_short_hash q_at ++ (if c.msg.act != "" then " (" ++ pp_os_html_esc c.msg.act ++ ")" else ""))
+               in
+               let body = if pp_os_probe_bytes val then banner ++ val else val in
+               pp_os_result_to_http owner_ident req.path true body
+           | <"err" | reason, _> ->
+               pp_os_apply_live_sandbox (tcvm_pricklypear_resp_html 500 (pp_os_live_wrap_html ("<div class=\"card\"><h1>Time-travel view error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
+      | _ ->
+          pp_os_apply_live_sandbox (tcvm_pricklypear_resp_html 404 (pp_os_live_wrap_html "<div class=\"card\"><h1>Commit not found</h1></div>"))
+  else
+    let eff_res =
+      if req.method == "POST" then
+        let kvs = pp_os_parse_form req.body in
+        let act = pp_os_form_get kvs "act" in
+        let val_f = pp_os_form_get kvs "val" in
+        let msg_rec = {
+          act = act;
+          val = val_f;
+          body = req.body;
+          query = req.query;
+          user = owner
+        } in
+        if act == "__pp_rewind" then
+          let allowed = pp_os_tea_allowed_hashes owner def_name in
+          if not (pp_cas_sync_is_hex64 val_f) || not (list_mem val_f allowed) then
+            <"err" | "invalid_rewind_target">
+          else
+            (match pp_os_tea_get_commit val_f with
+             | <"some" | tc> ->
+                 let rc_flag = pp_os_form_get kvs "restore_code" in
+                 let want_code = rc_flag == "1" || rc_flag == "true" || rc_flag == "on" in
+                 let next_fv =
+                   if want_code then
+                     (match pp_os_tea_restore_code owner def_name tc.code_hash with
+                      | <"some" | fv2> -> fv2
+                      | _ -> fn_view)
+                   else fn_view
+                 in
+                 let next_ch = if want_code && pp_cas_sync_is_hex64 tc.code_hash then tc.code_hash else cur_code_h in
+                 let parents = if cur_h == "" then [] else [cur_h] in
+                 let _ = pp_os_store_save state_root (pp_os_tea_make_commit tc.state parents msg_rec next_ch "rewind") in
+                 <"ok" | tc.state, next_fv>
+             | _ -> <"err" | "rewind_commit_not_found">)
+        else
+          (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_update")) with
+           | <"some" | _hu, <"live_def" | _nu, _su, fn_upd>> ->
+               (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_upd cur_state with
+                | <"ok" | fn_step2, _> ->
+                    (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_step2 msg_rec with
+                     | <"ok" | next_st, _> ->
+                         let parent_h =
+                           if has_existing then cur_h
+                           else
+                             let init_c = pp_os_tea_make_commit cur_state [] pp_os_tea_empty_msg cur_code_h "init" in
+                             (match pp_os_store_save state_root init_c with
+                              | <"ok" | ih> -> ih
+                              | _ -> "")
+                         in
+                         let parents = if parent_h == "" then [] else [parent_h] in
+                         let _ = pp_os_store_save state_root (pp_os_tea_make_commit next_st parents msg_rec cur_code_h "local") in
+                         <"ok" | next_st, fn_view>
+                     | <"err" | r2, _> -> <"err" | r2>)
+                | <"err" | r1, _> -> <"err" | r1>)
+           | _ -> <"ok" | cur_state, fn_view>)
+      else <"ok" | cur_state, fn_view>
+    in
+    match eff_res with
+    | <"err" | reason> ->
+        pp_os_apply_live_sandbox
+          (tcvm_pricklypear_resp_html 500
+            (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live app update error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>")))
+    | <"ok" | st_now, use_view> ->
+        (match pp_os_step_with_caps owner_ident pp_os_default_fuel use_view st_now with
+         | <"ok" | val, _> -> pp_os_result_to_http owner_ident req.path true val
+         | <"err" | reason, _> ->
+             pp_os_apply_live_sandbox
+               (tcvm_pricklypear_resp_html 500
+                 (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live app view error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
 
 def pp_os_handle_live_route req ident =
   if ident.id == "" then
@@ -3169,7 +3550,7 @@ def pp_os_ensure_welcome_note user =
                "none" ["erde"] in
              let _ = tcvm_pp_notes_doc_add_node user "welcome" "root" "w-tips"
                "Quick tips"
-               "• Use the left rail to open Notes, Drive, Browser, REPL, or new virtual desktops.\n• Press Ctrl+K for the command palette.\n• Press Ctrl+Shift+F anytime to send feedback (with screenshots or Pick Element)."
+               "• Use the left rail to open Notes, Browser, REPL, or new virtual desktops.\n• Press Ctrl+K for the command palette.\n• Press Ctrl+Shift+F anytime to send feedback (with screenshots or Pick Element)."
                "none" ["tips"] in
              <>
          | _ -> <>)
@@ -4268,7 +4649,7 @@ def pp_os_parse_app_def_json slug_hint raw_json src_branch =
 export def pp_os_default_main_apps =
   [
     { slug = "notes"; name = "Notes"; subtitle = "Roam Outliner & CAS Markdown"; url = "/notes"; desktop = "Workspace"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
-    { slug = "drive"; name = "Drive"; subtitle = "CAS Files & Sync"; url = "/drive"; desktop = "Workspace"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" };
+    { slug = "sync"; name = "Sync"; subtitle = "Merkle Sync, Promote & Time-Travel"; url = "/sync"; desktop = "System"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "erde"; name = "Erde"; subtitle = "Self-Editing Workspace Agent"; url = "/erde"; desktop = "Workspace"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "browser"; name = "Browser"; subtitle = "Smalltalk Image & Docs Browser"; url = "/browser"; desktop = "Workspace"; order = 35; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "repl"; name = "Live REPL"; subtitle = "In-VM Tuna Compiler"; url = "/repl"; desktop = "Workspace"; order = 40; kind = "builtin"; checklist = []; source_branch = "system/main" };
@@ -4297,6 +4678,18 @@ def pp_os_ensure_system_main_seeded _ =
                 { kind = "def"; key = "app:browser"; value = pp_os_app_def_encode b_app } in
               let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
                 { kind = "def"; key = "meta:seeded_browser_v1"; value = "1" } in
+              <>
+        in
+        let _ =
+          match kv_get "meta:seeded_sync_v1" m.defs with
+          | <"some" | _> -> <>
+          | _ ->
+              let bref = <"ref" | "system", "main"> in
+              let s_app = { slug = "sync"; name = "Sync"; subtitle = "Merkle Sync, Promote & Time-Travel"; url = "/sync"; desktop = "System"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" } in
+              let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                { kind = "def"; key = "app:sync"; value = pp_os_app_def_encode s_app } in
+              let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                { kind = "def"; key = "meta:seeded_sync_v1"; value = "1" } in
               <>
         in
         <"ok" | "already_seeded">
@@ -6930,6 +7323,7 @@ def pp_os_render_studio_home ident =
   ++ "<div class=\"st-bar\">"
   ++ "<button type=\"button\" class=\"st-tab active\" data-tab=\"notes\" data-url=\"/notes\">Notes</button>"
   ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"apps\">My Live Apps</button>"
+  ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"sync\" data-url=\"/sync\">Sync</button>"
   ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"repl\" data-url=\"/repl\">REPL</button>"
   ++ "<button type=\"button\" class=\"st-tab\" data-tab=\"filmstrip\" data-url=\"/filmstrip\">Filmstrip</button>"
   ++ "<div class=\"st-bar-right\"><a id=\"st-open-ext\" class=\"pp-btn-ghost\" href=\"/notes\" target=\"_blank\">Open ↗</a></div>"
@@ -7328,10 +7722,24 @@ def pp_os_sync_write_allowed ident root_name =
     || bytes_starts_with ("repl/" ++ u ++ "/") r
     || bytes_starts_with ("live/" ++ u ++ "/") r
 
+def pp_os_tea_app_names user =
+  let entries = pp_os_live_list user in
+  let rec go xs acc =
+    match xs with
+    | [] -> dedup (list_rev acc)
+    | <dn, _> :: rest ->
+        if pp_os_ends_with "_view" dn && bytes_len dn > 5 then
+          go rest (bytes_slice dn 0 (bytes_len dn - 5) :: acc)
+        else go rest acc
+    | _ :: rest -> go rest acc
+  in
+  go entries []
+
 def pp_os_sync_user_root_candidates user =
-  [
+  let base = [
     "branch/" ++ user ++ "/personal";
     "repl/" ++ user ++ "/last";
+    "live/" ++ user ++ "/index";
     "data/u/" ++ user ++ "/drive";
     "data/u/" ++ user ++ "/notes";
     "data/u/" ++ user ++ "/pads";
@@ -7344,7 +7752,20 @@ def pp_os_sync_user_root_candidates user =
     "data/u/" ++ user ++ "/structed";
     "erde/u/" ++ user ++ "/thread";
     "erde/u/" ++ user ++ "/llm_cfg"
-  ]
+  ] in
+  let live_defs =
+    list_fold (fn acc kv ->
+      match kv with
+      | <dn, _> ->
+          if pp_os_root_shape_ok dn then
+            ("live/" ++ user ++ "/def/" ++ dn) :: ("live/" ++ user ++ "/src/" ++ dn) :: acc
+          else acc
+      | _ -> acc) [] (pp_os_live_list user)
+  in
+  let app_states =
+    list_map (fn app_nm -> "data/u/" ++ user ++ "/app/" ++ app_nm) (pp_os_tea_app_names user)
+  in
+  dedup (list_append base (list_append (list_rev live_defs) app_states))
 
 def pp_os_handle_sync_roots req ident =
   if ident.id == "" then
@@ -7439,6 +7860,940 @@ def pp_os_handle_sync_missing req ident =
               | _ -> go tl (rem - 1) (h :: acc)
     in
     tcvm_pricklypear_resp_text 200 (bytes_join "\n" (go lines 4096 []))
+
+-- ============================================================================
+-- 8b. Scoped Sync Tokens, Sync Mailbox, Push/Promote & Time-Travel UI (`/sync`)
+-- ============================================================================
+
+def pp_os_sync_config_root user = "sync/u/" ++ user ++ "/config"
+def pp_os_sync_status_root user = "sync/u/" ++ user ++ "/status"
+def pp_os_sync_cmd_root user = "sync/u/" ++ user ++ "/cmd"
+def pp_os_sync_users_root = "sync/system/users"
+def pp_os_sync_vault_root user slot = "vault/u/" ++ user ++ "/sync/" ++ slot
+def pp_os_sync_vault_aad user slot = "pp-sync:v1:" ++ user ++ ":" ++ slot
+
+def pp_os_sync_register_user user =
+  let _ = pp_os_store_update pp_os_sync_users_root [] (fn xs ->
+    if list_mem user xs then xs else user :: xs) in
+  <>
+
+def pp_os_sync_load_config user =
+  match pp_os_store_load (pp_os_sync_config_root user) with
+  | <"some" | _, cfg> -> cfg
+  | _ -> { enabled = false; remote_url = ""; remote_user = user; mode = "local_only"; label = ""; updated_ts = 0 }
+
+def pp_os_sync_load_status user =
+  match pp_os_store_load (pp_os_sync_status_root user) with
+  | <"some" | _, st> -> st
+  | _ -> { state = "idle"; message = "Not connected to a remote server yet."; last_sync_ts = 0; remote_url = ""; remote_user = user; local_only = true; diverged_roots = []; promoted_url = ""; promoted_user = ""; promoted_pass = ""; log = [] }
+
+def pp_os_sync_queue_cmd user action payload_json =
+  let _ = pp_os_sync_register_user user in
+  let now_s = prim("host.now_ns", <>) / 1000000000 in
+  let next_seq =
+    match pp_os_store_load (pp_os_sync_cmd_root user) with
+    | <"some" | _, c> -> c.seq + 1
+    | _ -> 1
+  in
+  let cmd = { seq = next_seq; action = action; payload = payload_json; ts = now_s } in
+  let _ = pp_os_store_save (pp_os_sync_cmd_root user) cmd in
+  next_seq
+
+def pp_os_sync_seal_secret user slot secret_json =
+  match pp_os_vault_get_pubkey <> with
+  | <"none" |> -> <"err" | "vault_pubkey_missing">
+  | <"some" | host_pub_hex> ->
+      let eph_priv = prim("host.random_bytes", 32) in
+      let nonce = prim("host.random_bytes", 12) in
+      let aad = pp_os_sync_vault_aad user slot in
+      (match pp_os_vault_seal_with_pub eph_priv nonce host_pub_hex aad secret_json with
+       | <"err" | e> -> <"err" | e>
+       | <"ok" | eph_pub_hex, nonce_hex, ct_hex> ->
+           let env_rec = <"sealed_sync" | "v1", slot, host_pub_hex, eph_pub_hex, nonce_hex, ct_hex> in
+           (match pp_os_store_save (pp_os_sync_vault_root user slot) env_rec with
+            | <"ok" | h> -> <"ok" | h>
+            | <"err" | e> -> <"err" | e>))
+
+def pp_os_sync_token_mint user label =
+  let raw_hex = bytes_slice (bytes_sha256 (prim("host.random_bytes", 32))) 0 48 in
+  let raw_tok = "ppsync_" ++ raw_hex in
+  let th = bytes_sha256 raw_tok in
+  let tid = bytes_slice th 0 12 in
+  let now_s = prim("host.now_ns", <>) / 1000000000 in
+  let clean_lbl = if bytes_trim label == "" then "sync-device" else bytes_trim label in
+  let rec_item = { id = tid; label = clean_lbl; token_hash = th; created_ts = now_s } in
+  let _ = pp_os_store_update (pp_os_sync_tokens_user_root user) [] (fn xs -> rec_item :: xs) in
+  let _ = pp_os_store_update pp_os_sync_token_by_hash_root [] (fn tbl -> kv_set th user tbl) in
+  <"ok" | tid, clean_lbl, raw_tok>
+
+def pp_os_sync_token_list user =
+  match pp_os_store_load (pp_os_sync_tokens_user_root user) with
+  | <"some" | _, xs> -> xs
+  | _ -> []
+
+def pp_os_sync_token_revoke user tid revoke_all =
+  let cur = pp_os_sync_token_list user in
+  let to_drop =
+    if revoke_all then cur
+    else list_filter (fn it -> it.id == tid) cur
+  in
+  let kept =
+    if revoke_all then []
+    else list_filter (fn it -> it.id != tid) cur
+  in
+  let _ = pp_os_store_save (pp_os_sync_tokens_user_root user) kept in
+  let _ = pp_os_store_update pp_os_sync_token_by_hash_root [] (fn tbl ->
+    list_fold (fn acc it -> kv_del it.token_hash acc) tbl to_drop) in
+  list_len to_drop
+
+def pp_os_handle_sync_token_mint req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let lbl =
+      match json_parse req.body with
+      | <"ok" | doc> -> pp_os_str_or "label" doc "sync-device"
+      | _ -> "sync-device"
+    in
+    match pp_os_sync_token_mint ident.name lbl with
+    | <"ok" | tid, clbl, raw_tok> ->
+        tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+          <"ok", jbool true>;
+          <"id", jstr tid>;
+          <"label", jstr clbl>;
+          <"user", jstr ident.name>;
+          <"token", jstr raw_tok>
+        ]))
+
+def pp_os_handle_sync_tokens_list req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let items = list_map (fn it -> jobj [
+      <"id", jstr it.id>;
+      <"label", jstr it.label>;
+      <"created_ts", jint it.created_ts>
+    ]) (pp_os_sync_token_list ident.name) in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"tokens", jarr items>]))
+
+def pp_os_handle_sync_tokens_revoke req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let <tid, all_f> =
+      match json_parse req.body with
+      | <"ok" | doc> -> <pp_os_str_or "id" doc "", match jget_bool "all" doc with | <"some" | b> -> b | _ -> false>
+      | _ -> <"", false>
+    in
+    let n = pp_os_sync_token_revoke ident.name tid all_f in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"revoked", jint n>]))
+
+def pp_os_sync_ensure_admin_user target_user pass =
+  if target_user == "" then <"err" | "missing_user">
+  else if target_user != "root" && target_user != "admin" && not (tcvm_pricklypear_username_valid target_user) then
+    <"err" | "bad_username">
+  else if bytes_len pass < 8 then <"err" | "password_too_short">
+  else
+    let prev = prim("store.get_root", "os/identities") in
+    let existing = match prev with
+      | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+      | _ -> []
+    in
+    let rec has_u xs =
+      match xs with
+      | [] -> false
+      | hd :: tl -> if hd.name == target_user then true else has_u tl
+    in
+    if has_u existing then
+      let updated = list_map (fn hd ->
+        if hd.name == target_user then
+          { id = hd.id; name = hd.name; is_admin = true; salt = hd.salt; pw_hash = hd.pw_hash; token_hash = hd.token_hash }
+        else hd) existing
+      in
+      let h = prim("store.put", updated) in
+      let _ = prim("store.cas_root", "os/identities", prev, h) in
+      let _p = pp_os_ensure_branch target_user "personal" "empty_child" (<"ref" | "system", "main">) in
+      <"ok" | "exists", "">
+    else
+      let salt = bytes_slice (bytes_sha256 (prim("host.random_bytes", 16))) 0 32 in
+      let pw_hash = bytes_sha256 (salt ++ ":" ++ pass) in
+      let new_id = { id = target_user; name = target_user; is_admin = true; salt = salt; pw_hash = pw_hash; token_hash = "" } in
+      let h = prim("store.put", list_rev (new_id :: list_rev existing)) in
+      if prim("store.cas_root", "os/identities", prev, h) then
+        let _p = pp_os_ensure_branch target_user "personal" "empty_child" (<"ref" | "system", "main">) in
+        <"ok" | "created", pass>
+      else <"err" | "cas_conflict">
+
+def pp_os_handle_sync_claim req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let target_u = ascii_lower (bytes_trim (pp_os_str_or "user" doc ident.name)) in
+        let req_pass = pp_os_str_or "password" doc "" in
+        let gen_pass =
+          if bytes_len req_pass >= 8 then req_pass
+          else "pp-" ++ bytes_slice (bytes_sha256 (prim("host.random_bytes", 16))) 0 18
+        in
+        let lbl = pp_os_str_or "label" doc "promoted-sync" in
+        (match pp_os_sync_ensure_admin_user target_u gen_pass with
+         | <"err" | e> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+         | <"ok" | st, created_pw> ->
+             (match pp_os_sync_token_mint target_u lbl with
+              | <"ok" | tid, _, stok> ->
+                  tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                    <"ok", jbool true>;
+                    <"user", jstr target_u>;
+                    <"status", jstr st>;
+                    <"token_id", jstr tid>;
+                    <"sync_token", jstr stok>;
+                    <"password", jstr created_pw>
+                  ]))))
+
+def pp_os_tea_commit_json h c =
+  jobj [
+    <"hash", jstr h>;
+    <"short", jstr (pp_os_tea_short_hash h)>;
+    <"parents", jarr (list_map jstr c.parents)>;
+    <"act", jstr c.msg.act>;
+    <"val", jstr c.msg.val>;
+    <"origin", jstr c.origin>;
+    <"code_hash", jstr c.code_hash>;
+    <"ts", jint c.ts>;
+    <"is_merge", jbool (list_len c.parents >= 2)>
+  ]
+
+def pp_os_tea_app_history_json user app_name =
+  let owner_ident = { id = user; name = user; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
+  let sroot = "data/u/" ++ user ++ "/app/" ++ app_name in
+  let local_h = pp_os_store_root_hex sroot in
+  let remote_h = pp_os_sync_get_remote_head user sroot in
+  let view_root = pp_os_live_def_root user (app_name ++ "_view") in
+  let cur_view_h = pp_os_store_root_hex view_root in
+  let rem_view_h = pp_os_sync_get_remote_head user view_root in
+  let remote_in_store =
+    if remote_h == "" then false
+    else match prim("store.get", remote_h) with | <true, _> -> true | _ -> false
+  in
+  let base_h =
+    if local_h != "" && remote_in_store then pp_os_tea_find_lca local_h remote_h
+    else ""
+  in
+  let diverged =
+    local_h != "" && remote_in_store && local_h != remote_h && base_h != local_h && base_h != remote_h
+  in
+  let local_chain = list_rev (pp_os_tea_chain local_h 32) in
+  let local_since = if base_h != "" then pp_os_tea_path_since base_h local_h 32 else local_chain in
+  let remote_since = if remote_in_store && base_h != "" then pp_os_tea_path_since base_h remote_h 32 else if remote_in_store then list_rev (pp_os_tea_chain remote_h 32) else [] in
+  let merge_strat =
+    if diverged then
+      match pp_os_tea_merge_states owner_ident user app_name local_h remote_h with
+      | <"ok" | _, strat, _> -> strat
+      | _ -> "local_wins"
+    else if local_h == remote_h && local_h != "" then "synced"
+    else if remote_in_store && base_h == local_h then "fast_forward_remote"
+    else if remote_in_store && base_h == remote_h then "fast_forward_local"
+    else "local_only"
+  in
+  let base_j =
+    match pp_os_tea_get_commit base_h with
+    | <"some" | bc> -> pp_os_tea_commit_json base_h bc
+    | _ -> jnull
+  in
+  let mk_list xs = jarr (list_map (fn hc -> match hc with | <h, c> -> pp_os_tea_commit_json h c) xs) in
+  jobj [
+    <"app", jstr app_name>;
+    <"root", jstr sroot>;
+    <"live_url", jstr ("/live/" ++ user ++ "/" ++ app_name)>;
+    <"local_head", jstr local_h>;
+    <"remote_head", jstr remote_h>;
+    <"remote_in_store", jbool remote_in_store>;
+    <"base_hash", jstr base_h>;
+    <"base_commit", base_j>;
+    <"diverged", jbool diverged>;
+    <"merge_strategy", jstr merge_strat>;
+    <"local_code_hash", jstr cur_view_h>;
+    <"remote_code_hash", jstr rem_view_h>;
+    <"code_diverged", jbool (rem_view_h != "" && cur_view_h != "" && rem_view_h != cur_view_h)>;
+    <"history", mk_list local_chain>;
+    <"local_since_base", mk_list local_since>;
+    <"remote_since_base", mk_list remote_since>;
+    <"merge_preview_url", jstr (if diverged then "/live/" ++ user ++ "/" ++ app_name ++ "?merge=" ++ local_h ++ "," ++ remote_h else "")>
+  ]
+
+def pp_os_handle_api_live_history req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let app_q = bytes_trim (percent_decode (pp_os_query_get req.query "app")) in
+    if app_q != "" then
+      if not (pp_os_root_shape_ok app_q) then
+        tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_app">]))
+      else
+        tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+          <"ok", jbool true>;
+          <"item", pp_os_tea_app_history_json ident.name app_q>
+        ]))
+    else
+      let apps = pp_os_tea_app_names ident.name in
+      tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+        <"ok", jbool true>;
+        <"apps", jarr (list_map (pp_os_tea_app_history_json ident.name) apps)>
+      ]))
+
+def pp_os_handle_api_live_merge req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let app_nm = bytes_trim (pp_os_str_or "app" doc "") in
+        let mode = ascii_lower (bytes_trim (pp_os_str_or "mode" doc "3way")) in
+        if app_nm == "" || not (pp_os_root_shape_ok app_nm) then
+          tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_app">]))
+        else
+          let sroot = "data/u/" ++ ident.name ++ "/app/" ++ app_nm in
+          let local_h_in = bytes_trim (pp_os_str_or "local_hash" doc "") in
+          let remote_h_in = bytes_trim (pp_os_str_or "remote_hash" doc "") in
+          let local_h = if pp_cas_sync_is_hex64 local_h_in then local_h_in else pp_os_store_root_hex sroot in
+          let remote_h = if pp_cas_sync_is_hex64 remote_h_in then remote_h_in else pp_os_sync_get_remote_head ident.name sroot in
+          let allowed = pp_os_tea_allowed_hashes ident.name app_nm in
+          if not (list_mem local_h allowed) || not (list_mem remote_h allowed) then
+            tcvm_pricklypear_resp_json 403 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "commit_not_in_history">]))
+          else
+            let owner_ident = { id = ident.name; name = ident.name; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
+            let res =
+              if mode == "local" then
+                match pp_os_tea_get_commit local_h with | <"some" | lc> -> <"ok" | lc.state, "keep_local", ""> | _ -> <"err" | "missing_local">
+              else if mode == "remote" then
+                match pp_os_tea_get_commit remote_h with | <"some" | rc> -> <"ok" | rc.state, "keep_remote", ""> | _ -> <"err" | "missing_remote">
+              else
+                pp_os_tea_merge_states owner_ident ident.name app_nm local_h remote_h
+            in
+            (match res with
+             | <"err" | e> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+             | <"ok" | merged_st, strat, base_h> ->
+                 let cur_code_h = pp_os_store_root_hex (pp_os_live_def_root ident.name (app_nm ++ "_view")) in
+                 let m_msg = { act = "merge"; val = strat; body = ""; query = ""; user = ident.name } in
+                 let cval = pp_os_tea_make_commit merged_st [local_h; remote_h] m_msg cur_code_h "merge" in
+                 (match pp_os_store_save sroot cval with
+                  | <"ok" | mh> ->
+                      let _seq = pp_os_sync_queue_cmd ident.name "push" (json_encode (jobj [<"app", jstr app_nm>; <"force_remote", jbool true>])) in
+                      tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                        <"ok", jbool true>;
+                        <"hash", jstr mh>;
+                        <"strategy", jstr strat>;
+                        <"base_hash", jstr base_h>;
+                        <"parents", jarr [jstr local_h; jstr remote_h]>
+                      ]))
+                  | <"err" | e> -> tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))))
+
+def pp_os_handle_api_live_rewind req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let app_nm = bytes_trim (pp_os_str_or "app" doc "") in
+        let target_h = bytes_trim (pp_os_str_or "hash" doc "") in
+        let restore_code = match jget_bool "restore_code" doc with | <"some" | b> -> b | _ -> false in
+        if app_nm == "" || not (pp_os_root_shape_ok app_nm) || not (pp_cas_sync_is_hex64 target_h) then
+          tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_args">]))
+        else
+          let allowed = pp_os_tea_allowed_hashes ident.name app_nm in
+          if not (list_mem target_h allowed) then
+            tcvm_pricklypear_resp_json 403 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "commit_not_in_history">]))
+          else
+            match pp_os_tea_get_commit target_h with
+            | <"some" | tc> ->
+                let sroot = "data/u/" ++ ident.name ++ "/app/" ++ app_nm in
+                let cur_h = pp_os_store_root_hex sroot in
+                let code_restored =
+                  if restore_code && pp_cas_sync_is_hex64 tc.code_hash then
+                    match pp_os_tea_restore_code ident.name app_nm tc.code_hash with
+                    | <"some" | _> -> true
+                    | _ -> false
+                  else false
+                in
+                let next_ch =
+                  if code_restored then tc.code_hash
+                  else pp_os_store_root_hex (pp_os_live_def_root ident.name (app_nm ++ "_view"))
+                in
+                let r_msg = { act = "__pp_rewind"; val = target_h; body = ""; query = ""; user = ident.name } in
+                let parents = if cur_h == "" then [] else [cur_h] in
+                (match pp_os_store_save sroot (pp_os_tea_make_commit tc.state parents r_msg next_ch "rewind") with
+                 | <"ok" | nh> ->
+                     tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                       <"ok", jbool true>;
+                       <"hash", jstr nh>;
+                       <"restored_from", jstr target_h>;
+                       <"code_restored", jbool code_restored>
+                     ]))
+                 | <"err" | e> -> tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))))
+            | _ -> tcvm_pricklypear_resp_json 404 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "commit_not_found">]))
+
+def pp_os_handle_sync_panel_json req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let cfg = pp_os_sync_load_config ident.name in
+    let st = pp_os_sync_load_status ident.name in
+    let apps = pp_os_tea_app_names ident.name in
+    let app_items = list_map (pp_os_tea_app_history_json ident.name) apps in
+    let tok_items = list_map (fn it -> jobj [
+      <"id", jstr it.id>;
+      <"label", jstr it.label>;
+      <"created_ts", jint it.created_ts>
+    ]) (pp_os_sync_token_list ident.name) in
+    let root_items = list_map (fn r ->
+      let lh = pp_os_store_root_hex r in
+      let rh = pp_os_sync_get_remote_head ident.name r in
+      jobj [<"root", jstr r>; <"local", jstr lh>; <"remote", jstr rh>; <"exists", jbool (lh != "" || rh != "")>]
+    ) (pp_os_sync_user_root_candidates ident.name) in
+    let active_roots = list_filter (fn _ -> true) root_items in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+      <"ok", jbool true>;
+      <"user", jstr ident.name>;
+      <"is_admin", jbool ident.is_admin>;
+      <"config", jobj [
+        <"enabled", jbool cfg.enabled>;
+        <"remote_url", jstr cfg.remote_url>;
+        <"remote_user", jstr cfg.remote_user>;
+        <"mode", jstr cfg.mode>;
+        <"label", jstr cfg.label>;
+        <"updated_ts", jint cfg.updated_ts>
+      ]>;
+      <"status", jobj [
+        <"state", jstr st.state>;
+        <"message", jstr st.message>;
+        <"last_sync_ts", jint st.last_sync_ts>;
+        <"remote_url", jstr st.remote_url>;
+        <"remote_user", jstr st.remote_user>;
+        <"local_only", jbool st.local_only>;
+        <"diverged_roots", jarr (list_map jstr st.diverged_roots)>;
+        <"promoted_url", jstr st.promoted_url>;
+        <"promoted_user", jstr st.promoted_user>;
+        <"promoted_pass", jstr st.promoted_pass>;
+        <"log", jarr (list_map jstr st.log)>
+      ]>;
+      <"apps", jarr app_items>;
+      <"roots", jarr active_roots>;
+      <"tokens", jarr tok_items>
+    ]))
+
+def pp_os_handle_sync_connect req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let rurl = bytes_trim (pp_os_str_or "remote_url" doc "") in
+        let ruser = bytes_trim (pp_os_str_or "remote_user" doc ident.name) in
+        let rtok = bytes_trim (pp_os_str_or "token" doc "") in
+        let rpass = pp_os_str_or "password" doc "" in
+        let rlbl = bytes_trim (pp_os_str_or "label" doc "") in
+        let cfg_prev = pp_os_sync_load_config ident.name in
+        let eff_url = if rurl != "" then rurl else cfg_prev.remote_url in
+        let eff_user = if ruser != "" then ruser else (if cfg_prev.remote_user != "" then cfg_prev.remote_user else ident.name) in
+        if eff_url == "" then
+          tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_remote_url">]))
+        else
+          let seal_err =
+            if rtok != "" || rpass != "" then
+              let sec_json = json_encode (jobj [
+                <"remote_url", jstr eff_url>;
+                <"remote_user", jstr eff_user>;
+                <"token", jstr rtok>;
+                <"password", jstr rpass>
+              ]) in
+              (match pp_os_sync_seal_secret ident.name "remote" sec_json with
+               | <"ok" | _> -> ""
+               | <"err" | e> -> e)
+            else ""
+          in
+          if seal_err != "" then
+            tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr seal_err>]))
+          else
+            let now_s = prim("host.now_ns", <>) / 1000000000 in
+            let next_cfg = { enabled = true; remote_url = eff_url; remote_user = eff_user; mode = "sync"; label = rlbl; updated_ts = now_s } in
+            let _ = pp_os_store_save (pp_os_sync_config_root ident.name) next_cfg in
+            let seq = pp_os_sync_queue_cmd ident.name "connect" (json_encode (jobj [<"remote_url", jstr eff_url>; <"remote_user", jstr eff_user>])) in
+            tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"seq", jint seq>; <"remote_url", jstr eff_url>; <"enabled", jbool true>]))
+
+def pp_os_handle_sync_disconnect req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let cfg = pp_os_sync_load_config ident.name in
+    let now_s = prim("host.now_ns", <>) / 1000000000 in
+    let next_cfg = { enabled = false; remote_url = cfg.remote_url; remote_user = cfg.remote_user; mode = "local_only"; label = cfg.label; updated_ts = now_s } in
+    let _ = pp_os_store_save (pp_os_sync_config_root ident.name) next_cfg in
+    let st_prev = pp_os_sync_load_status ident.name in
+    let next_st = {
+      state = "disconnected";
+      message = "Disconnected — running 100% local-only. All edits stay in your local CAS store.";
+      last_sync_ts = st_prev.last_sync_ts;
+      remote_url = cfg.remote_url;
+      remote_user = cfg.remote_user;
+      local_only = true;
+      diverged_roots = st_prev.diverged_roots;
+      promoted_url = st_prev.promoted_url;
+      promoted_user = st_prev.promoted_user;
+      promoted_pass = st_prev.promoted_pass;
+      log = ("Disconnected to Local-Only mode") :: list_take 19 st_prev.log
+    } in
+    let _ = pp_os_store_save (pp_os_sync_status_root ident.name) next_st in
+    let seq = pp_os_sync_queue_cmd ident.name "disconnect" "{}" in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"seq", jint seq>; <"enabled", jbool false>; <"mode", jstr "local_only">]))
+
+def pp_os_handle_sync_now req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let act =
+      match json_parse req.body with
+      | <"ok" | doc> ->
+          let a = bytes_trim (pp_os_str_or "action" doc "sync_now") in
+          if a == "fetch" || a == "push" || a == "sync_now" then a else "sync_now"
+      | _ -> "sync_now"
+    in
+    let seq = pp_os_sync_queue_cmd ident.name act "{}" in
+    tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"seq", jint seq>; <"action", jstr act>]))
+
+def pp_os_handle_sync_promote req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let turl = bytes_trim (pp_os_str_or "target_url" doc "") in
+        let auser = bytes_trim (pp_os_str_or "admin_user" doc "admin") in
+        let apass = pp_os_str_or "admin_password" doc "" in
+        let atok = bytes_trim (pp_os_str_or "admin_token" doc "") in
+        let switch_rem = match jget_bool "switch_remote" doc with | <"some" | b> -> b | _ -> false in
+        if turl == "" then
+          tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_target_url">]))
+        else if apass == "" && atok == "" then
+          tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_admin_credentials">]))
+        else
+          let sec_json = json_encode (jobj [
+            <"target_url", jstr turl>;
+            <"admin_user", jstr auser>;
+            <"admin_password", jstr apass>;
+            <"admin_token", jstr atok>;
+            <"user", jstr ident.name>;
+            <"switch_remote", jbool switch_rem>
+          ]) in
+          (match pp_os_sync_seal_secret ident.name "promote" sec_json with
+           | <"err" | e> -> tcvm_pricklypear_resp_json 500 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+           | <"ok" | _> ->
+               let seq = pp_os_sync_queue_cmd ident.name "promote" (json_encode (jobj [<"target_url", jstr turl>; <"switch_remote", jbool switch_rem>])) in
+               tcvm_pricklypear_resp_json 200 (json_encode (jobj [<"ok", jbool true>; <"seq", jint seq>; <"target_url", jstr turl>])))
+
+def pp_os_sync_js =
+  bytes_join "\n" [
+    "(function(){";
+    "  if (window.__ppSyncInit) return; window.__ppSyncInit = true;";
+    "  function csrf(){ var m = document.querySelector('meta[name=\"pp-csrf\"]'); return (m && m.content) || ''; }";
+    "  async function api(method, url, body){";
+    "    var hdrs = {};";
+    "    if (csrf()) hdrs['X-CSRF-Token'] = csrf();";
+    "    var opts = { method: method, credentials: 'same-origin', headers: hdrs };";
+    "    if (body !== undefined) { hdrs['Content-Type'] = 'application/json'; opts.body = JSON.stringify(body); }";
+    "    var r = await fetch(url, opts);";
+    "    var txt = await r.text();";
+    "    try { return { ok: r.ok, status: r.status, data: JSON.parse(txt) }; } catch(_) { return { ok: r.ok, status: r.status, data: { error: txt } }; }";
+    "  }";
+    "  function esc(s){ return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;'); }";
+    "  var state = { panel: null, selectedApp: '', stops: [], idx: 0, withCode: true, busy: false };";
+    "  function buildStops(app){";
+    "    var stops = [];";
+    "    if (!app) return stops;";
+    "    if (app.diverged) {";
+    "      if (app.base_commit) stops.push({ kind:'base', label:'Base (' + app.base_commit.short + ')', sub: (app.base_commit.act || app.base_commit.origin || 'base'), hash: app.base_commit.hash, code_hash: app.base_commit.code_hash, url: app.live_url + '?at=' + app.base_commit.hash });";
+    "      (app.local_since_base || []).forEach(function(c, i){";
+    "        stops.push({ kind:'local', label:'Local ' + (i+1) + ' (' + c.short + ')', sub: (c.act ? c.act + (c.val ? ': ' + c.val : '') : c.origin), hash: c.hash, code_hash: c.code_hash, url: app.live_url + '?at=' + c.hash });";
+    "      });";
+    "      (app.remote_since_base || []).forEach(function(c, i){";
+    "        stops.push({ kind:'remote', label:'Remote ' + (i+1) + ' (' + c.short + ')', sub: (c.act ? c.act + (c.val ? ': ' + c.val : '') : c.origin), hash: c.hash, code_hash: c.code_hash, url: app.live_url + '?at=' + c.hash });";
+    "      });";
+    "      if (app.merge_preview_url) {";
+    "        stops.push({ kind:'merge', label:'✦ 3-Way Merge Preview', sub: 'strategy: ' + (app.merge_strategy || 'tea_replay'), hash: '', code_hash: '', url: app.merge_preview_url });";
+    "      }";
+    "    } else {";
+    "      (app.history || []).forEach(function(c, i){";
+    "        stops.push({ kind: c.is_merge ? 'merge' : 'local', label: '#' + (i+1) + ' (' + c.short + ')', sub: (c.act ? c.act + (c.val ? ': ' + c.val : '') : c.origin), hash: c.hash, code_hash: c.code_hash, url: app.live_url + '?at=' + c.hash });";
+    "      });";
+    "    }";
+    "    return stops;";
+    "  }";
+    "  function updatePreview(){";
+    "    var stop = state.stops[state.idx];";
+    "    var lbl = document.getElementById('sync-tt-label');";
+    "    var sub = document.getElementById('sync-tt-sub');";
+    "    var frame = document.getElementById('sync-tt-frame');";
+    "    var rewindBtn = document.getElementById('sync-tt-rewind');";
+    "    var mergeBtn = document.getElementById('sync-tt-merge');";
+    "    var app = (state.panel && state.panel.apps || []).find(function(a){ return a.app === state.selectedApp; });";
+    "    if (!stop) { if (lbl) lbl.textContent = 'No commits yet — interact with your app first.'; if (frame) frame.src = app ? app.live_url : 'about:blank'; return; }";
+    "    if (lbl) lbl.textContent = stop.label;";
+    "    if (sub) sub.textContent = stop.sub || '';";
+    "    var u = stop.url;";
+    "    if (stop.kind !== 'merge' && state.withCode && stop.code_hash) u += '&code=commit';";
+    "    if (frame && frame.getAttribute('data-cur-url') !== u) { frame.setAttribute('data-cur-url', u); frame.src = u; }";
+    "    if (rewindBtn) rewindBtn.disabled = !stop.hash;";
+    "    if (mergeBtn) mergeBtn.style.display = (app && app.diverged) ? 'inline-block' : 'none';";
+    "    document.querySelectorAll('.tt-node').forEach(function(el){ el.classList.toggle('is-cur', Number(el.getAttribute('data-idx')) === state.idx); });";
+    "  }";
+    "  function renderApps(panel){";
+    "    var box = document.getElementById('sync-tt-wrap'); if (!box) return;";
+    "    var apps = panel.apps || [];";
+    "    if (!apps.length) { box.innerHTML = '<p class=\"empty\">No TEA live apps yet. Ask Erde in Studio to build a to-do app and it will appear here automatically with CAS time-travel &amp; 3-way merge.</p>'; return; }";
+    "    if (!state.selectedApp || !apps.some(function(a){ return a.app === state.selectedApp; })) {";
+    "      var divApp = apps.find(function(a){ return a.diverged; });";
+    "      state.selectedApp = divApp ? divApp.app : apps[0].app;";
+    "    }";
+    "    var app = apps.find(function(a){ return a.app === state.selectedApp; });";
+    "    var prevKey = box.getAttribute('data-render-key') || '';";
+    "    var nextKey = app.app + '|' + app.local_head + '|' + app.remote_head + '|' + app.diverged + '|' + (app.history||[]).length;";
+    "    if (prevKey === nextKey) return;";
+    "    box.setAttribute('data-render-key', nextKey);";
+    "    state.stops = buildStops(app);";
+    "    state.idx = state.stops.length ? (state.stops.length - 1) : 0;";
+    "    var appTabs = apps.map(function(a){";
+    "      var badge = a.diverged ? ' ⚡' : '';";
+    "      return '<button type=\"button\" class=\"pp-btn-ghost tt-app-btn' + (a.app === app.app ? ' is-active' : '') + '\" data-app=\"' + esc(a.app) + '\">' + esc(a.app) + badge + '</button>';";
+    "    }).join('');";
+    "    var nodesHtml = state.stops.map(function(s, i){";
+    "      return '<button type=\"button\" class=\"tt-node kind-' + s.kind + (i === state.idx ? ' is-cur' : '') + '\" data-idx=\"' + i + '\">' + esc(s.label) + '</button>';";
+    "    }).join('<span class=\"tt-arrow\">→</span>');";
+    "    var divBanner = app.diverged ? '<div class=\"sync-div-banner\">⚡ <strong>Diverged</strong> from common ancestor <code>' + esc((app.base_hash||'').slice(0,8) || 'root') + '</code> — scrub the slider to compare Base, Local, Remote, and live ✦ 3-Way Merge preview!</div>' : '';";
+    "    box.innerHTML = ''";
+    "      + '<div class=\"tt-head\"><div>' + appTabs + '</div><a class=\"pp-btn-ghost\" href=\"' + esc(app.live_url) + '\" target=\"_blank\">Open Live App ↗</a></div>'";
+    "      + divBanner";
+    "      + '<div class=\"tt-dag\">' + (nodesHtml || '<span class=\"muted\">No commits yet</span>') + '</div>'";
+    "      + '<div class=\"tt-slider-row\">'";
+    "      + '  <input id=\"sync-tt-range\" type=\"range\" min=\"0\" max=\"' + Math.max(0, state.stops.length - 1) + '\" value=\"' + state.idx + '\" style=\"flex:1\">'";
+    "      + '  <span id=\"sync-tt-label\" class=\"badge\"></span>'";
+    "      + '</div>'";
+    "      + '<div class=\"tt-meta-row\">'";
+    "      + '  <span id=\"sync-tt-sub\" class=\"muted\"></span>'";
+    "      + '  <label class=\"tt-chk\"><input id=\"sync-tt-code\" type=\"checkbox\"' + (state.withCode ? ' checked' : '') + '> Time-travel UI code too (v1 ↔ v2)</label>'";
+    "      + '</div>'";
+    "      + '<div class=\"tt-actions\">'";
+    "      + '  <button type=\"button\" id=\"sync-tt-merge\" style=\"background:#8957e5;display:' + (app.diverged ? 'inline-block' : 'none') + '\">✦ Commit 3-Way Merge &amp; Sync</button>'";
+    "      + '  <button type=\"button\" id=\"sync-tt-rewind\" class=\"pp-btn-ghost\">⏱ Restore Selected Commit (Rescue Paradox)</button>'";
+    "      + '  <span id=\"sync-tt-msg\" class=\"muted\"></span>'";
+    "      + '</div>'";
+    "      + '<iframe id=\"sync-tt-frame\" class=\"tt-frame\" title=\"Live App Time-Travel Preview\"></iframe>';";
+    "    box.querySelectorAll('.tt-app-btn').forEach(function(b){ b.onclick = function(){ state.selectedApp = b.getAttribute('data-app'); box.setAttribute('data-render-key',''); renderApps(state.panel); }; });";
+    "    box.querySelectorAll('.tt-node').forEach(function(b){ b.onclick = function(){ state.idx = Number(b.getAttribute('data-idx')); var rg = document.getElementById('sync-tt-range'); if (rg) rg.value = String(state.idx); updatePreview(); }; });";
+    "    var rg = document.getElementById('sync-tt-range');";
+    "    if (rg) rg.oninput = function(){ state.idx = Number(rg.value); updatePreview(); };";
+    "    var chk = document.getElementById('sync-tt-code');";
+    "    if (chk) chk.onchange = function(){ state.withCode = chk.checked; updatePreview(); };";
+    "    var mbtn = document.getElementById('sync-tt-merge');";
+    "    if (mbtn) mbtn.onclick = async function(){";
+    "      var msg = document.getElementById('sync-tt-msg'); if (msg) msg.textContent = 'Merging...';";
+    "      var r = await api('POST', '/api/live/merge', { app: app.app, local_hash: app.local_head, remote_hash: app.remote_head, mode: '3way' });";
+    "      if (msg) msg.textContent = r.ok ? ('Merged (' + (r.data.strategy||'3way') + ') & queued push!') : ('Error: ' + (r.data.error||r.status));";
+    "      box.setAttribute('data-render-key',''); refresh();";
+    "    };";
+    "    var rbtn = document.getElementById('sync-tt-rewind');";
+    "    if (rbtn) rbtn.onclick = async function(){";
+    "      var stop = state.stops[state.idx]; if (!stop || !stop.hash) return;";
+    "      var msg = document.getElementById('sync-tt-msg'); if (msg) msg.textContent = 'Restoring...';";
+    "      var r = await api('POST', '/api/live/rewind', { app: app.app, hash: stop.hash, restore_code: state.withCode });";
+    "      if (msg) msg.textContent = r.ok ? ('Restored ' + stop.hash.slice(0,8) + (r.data.code_restored ? ' (with UI code!)' : '')) : ('Error: ' + (r.data.error||r.status));";
+    "      box.setAttribute('data-render-key',''); refresh();";
+    "    };";
+    "    updatePreview();";
+    "  }";
+    "  function renderPanel(p){";
+    "    state.panel = p;";
+    "    var cfg = p.config || {}, st = p.status || {};";
+    "    var pill = document.getElementById('sync-state-pill');";
+    "    var msgEl = document.getElementById('sync-status-msg');";
+    "    var remEl = document.getElementById('sync-remote-disp');";
+    "    var discBtn = document.getElementById('sync-disconnect-btn');";
+    "    var reconBtn = document.getElementById('sync-reconnect-btn');";
+    "    var hasDiv = (p.apps || []).some(function(a){ return a.diverged; }) || (st.diverged_roots || []).length > 0;";
+    "    var modeTxt = !cfg.enabled ? '○ Local-Only (Disconnected)' : (hasDiv ? '⚡ Diverged — 3-Way Merge Ready' : ('● Syncing with ' + (cfg.remote_url || 'remote')));";
+    "    if (pill) { pill.textContent = modeTxt; pill.className = 'sync-pill ' + (!cfg.enabled ? 'is-off' : (hasDiv ? 'is-div' : 'is-on')); }";
+    "    if (msgEl) msgEl.textContent = st.message || '';";
+    "    if (remEl) remEl.textContent = cfg.remote_url ? (cfg.remote_url + ' (' + (cfg.remote_user || p.user) + ')') : 'None (local-only)';";
+    "    if (discBtn) discBtn.style.display = cfg.enabled ? 'inline-block' : 'none';";
+    "    if (reconBtn) reconBtn.style.display = (!cfg.enabled && cfg.remote_url) ? 'inline-block' : 'none';";
+    "    var promRes = document.getElementById('sync-promote-res');";
+    "    if (promRes && st.promoted_url) {";
+    "      promRes.innerHTML = '✓ Self-hosted instance ready: <a href=\"' + esc(st.promoted_url) + '\" target=\"_blank\"><strong>' + esc(st.promoted_url) + '</strong> ↗</a> (user: <code>' + esc(st.promoted_user || p.user) + '</code>' + (st.promoted_pass ? ', pass: <code>' + esc(st.promoted_pass) + '</code>' : '') + ')';";
+    "    }";
+    "    var logEl = document.getElementById('sync-log');";
+    "    if (logEl) logEl.textContent = (st.log && st.log.length) ? st.log.join('\\n') : 'Waiting for sync activity...';";
+    "    var tokBody = document.getElementById('sync-tokens-list');";
+    "    if (tokBody) {";
+    "      var toks = p.tokens || [];";
+    "      tokBody.innerHTML = toks.length ? toks.map(function(t){ return '<div class=\"sync-tok-row\"><span><code>' + esc(t.id) + '</code> · ' + esc(t.label) + '</span><button type=\"button\" class=\"pp-btn-ghost\" data-rev-tok=\"' + esc(t.id) + '\">Revoke</button></div>'; }).join('') : '<span class=\"muted\">No active scoped sync tokens.</span>';";
+    "      tokBody.querySelectorAll('[data-rev-tok]').forEach(function(b){ b.onclick = async function(){ await api('POST', '/api/sync/tokens/revoke', { id: b.getAttribute('data-rev-tok') }); refresh(); }; });";
+    "    }";
+    "    renderApps(p);";
+    "  }";
+    "  async function refresh(){";
+    "    var r = await api('GET', '/api/sync/panel');";
+    "    if (r.ok && r.data && r.data.ok) renderPanel(r.data);";
+    "  }";
+    "  var discBtn = document.getElementById('sync-disconnect-btn');";
+    "  if (discBtn) discBtn.onclick = async function(){ await api('POST', '/api/sync/disconnect', {}); refresh(); };";
+    "  var reconBtn = document.getElementById('sync-reconnect-btn');";
+    "  if (reconBtn) reconBtn.onclick = async function(){ await api('POST', '/api/sync/connect', {}); refresh(); };";
+    "  var nowBtn = document.getElementById('sync-now-btn');";
+    "  if (nowBtn) nowBtn.onclick = async function(){ await api('POST', '/api/sync/now', { action: 'sync_now' }); setTimeout(refresh, 700); };";
+    "  var connForm = document.getElementById('sync-connect-form');";
+    "  if (connForm) connForm.onsubmit = async function(e){";
+    "    e.preventDefault();";
+    "    var fd = new FormData(connForm);";
+    "    var msg = document.getElementById('sync-conn-msg'); if (msg) msg.textContent = 'Connecting...';";
+    "    var r = await api('POST', '/api/sync/connect', { remote_url: fd.get('remote_url'), remote_user: fd.get('remote_user'), token: fd.get('token'), password: fd.get('password') });";
+    "    if (msg) msg.textContent = r.ok ? 'Connected! Fetching remote heads...' : ('Error: ' + (r.data.error || r.status));";
+    "    setTimeout(refresh, 800);";
+    "  };";
+    "  var promForm = document.getElementById('sync-promote-form');";
+    "  if (promForm) promForm.onsubmit = async function(e){";
+    "    e.preventDefault();";
+    "    var fd = new FormData(promForm);";
+    "    var msg = document.getElementById('sync-prom-msg'); if (msg) msg.textContent = 'Pushing & promoting to target server...';";
+    "    var r = await api('POST', '/api/sync/promote', { target_url: fd.get('target_url'), admin_user: fd.get('admin_user'), admin_password: fd.get('admin_password'), admin_token: fd.get('admin_token'), switch_remote: !!fd.get('switch_remote') });";
+    "    if (msg) msg.textContent = r.ok ? 'Promote job queued — watch status below!' : ('Error: ' + (r.data.error || r.status));";
+    "    setTimeout(refresh, 1000);";
+    "  };";
+    "  var mintBtn = document.getElementById('sync-mint-tok-btn');";
+    "  if (mintBtn) mintBtn.onclick = async function(){";
+    "    var lbl = (document.getElementById('sync-mint-lbl') || {}).value || 'manual-sync';";
+    "    var r = await api('POST', '/api/sync/token', { label: lbl });";
+    "    var out = document.getElementById('sync-mint-out');";
+    "    if (out) out.innerHTML = r.ok ? ('Copy once: <code>' + esc(r.data.token) + '</code>') : ('Error: ' + esc(r.data.error||r.status));";
+    "    refresh();";
+    "  };";
+    "  refresh();";
+    "  setInterval(refresh, 2500);";
+    "})();"
+  ]
+
+def pp_os_sync_css =
+  "<style>"
+  ++ ".sync-pill{display:inline-block;padding:.25rem .7rem;border-radius:999px;font-weight:600;font-size:.85rem;border:1px solid var(--pp-border)}"
+  ++ ".sync-pill.is-on{background:#122b1b;color:#3fb950;border-color:#238636}"
+  ++ ".sync-pill.is-off{background:#2d2208;color:#d29922;border-color:#9e6a03}"
+  ++ ".sync-pill.is-div{background:#271a45;color:#d2a8ff;border-color:#8957e5}"
+  ++ ".sync-receipt{display:flex;flex-wrap:wrap;gap:.5rem;margin:.6rem 0;font-size:.8rem;color:#8b949e}"
+  ++ ".sync-receipt span{background:var(--pp-surface-2);border:1px solid var(--pp-border);border-radius:6px;padding:.18rem .5rem}"
+  ++ ".sync-grid{display:grid;grid-template-columns:1fr 1fr;gap:1rem;margin-top:1rem}"
+  ++ "@media(max-width:860px){.sync-grid{grid-template-columns:1fr}}"
+  ++ ".tt-head{display:flex;justify-content:space-between;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.6rem}"
+  ++ ".tt-app-btn.is-active{background:var(--pp-accent-bg);color:#fff}"
+  ++ ".sync-div-banner{background:#271a45;border:1px solid #8957e5;color:#e6edf3;border-radius:8px;padding:.55rem .75rem;margin:.5rem 0;font-size:.88rem}"
+  ++ ".tt-dag{display:flex;flex-wrap:wrap;align-items:center;gap:.35rem;margin:.6rem 0}"
+  ++ ".tt-node{padding:.22rem .55rem;border-radius:999px;font-size:.78rem;border:1px solid var(--pp-border);background:var(--pp-surface-2);color:var(--pp-text);cursor:pointer}"
+  ++ ".tt-node.kind-base{border-color:#6e7681}.tt-node.kind-local{border-color:#388bfd}.tt-node.kind-remote{border-color:#d29922}.tt-node.kind-merge{border-color:#8957e5;background:#271a45;color:#d2a8ff}"
+  ++ ".tt-node.is-cur{outline:2px solid #58a6ff;font-weight:700}"
+  ++ ".tt-arrow{color:var(--pp-muted);font-size:.8rem}"
+  ++ ".tt-slider-row{display:flex;align-items:center;gap:.75rem;margin:.65rem 0 .35rem}"
+  ++ ".tt-meta-row{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem;font-size:.83rem;margin-bottom:.6rem}"
+  ++ ".tt-chk{display:flex;align-items:center;gap:.35rem;font-size:.83rem;color:var(--pp-text);cursor:pointer}"
+  ++ ".tt-chk input{width:auto;margin:0}"
+  ++ ".tt-actions{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-bottom:.7rem}"
+  ++ ".tt-frame{width:100%;height:360px;border:1px solid var(--pp-border);border-radius:8px;background:#0d1117}"
+  ++ ".sync-tok-row{display:flex;justify-content:space-between;align-items:center;padding:.3rem 0;border-bottom:1px solid var(--pp-border)}"
+  ++ "</style>"
+
+def pp_os_render_sync_page ident =
+  if ident.id == "" then tcvm_pricklypear_resp_redirect "/login"
+  else
+    let u = pp_os_html_esc ident.name in
+    let body =
+      pp_os_sync_css
+      ++ "<h1>PP Sync &amp; System Time-Travel</h1>"
+      ++ "<div class=\"card\">"
+      ++ "  <div style=\"display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.6rem\">"
+      ++ "    <div><span id=\"sync-state-pill\" class=\"sync-pill is-off\">Loading sync status…</span>"
+      ++ "    <div class=\"muted\" style=\"margin-top:.35rem\">Remote: <strong id=\"sync-remote-disp\">—</strong></div></div>"
+      ++ "    <div style=\"display:flex;gap:.5rem;flex-wrap:wrap\">"
+      ++ "      <button type=\"button\" id=\"sync-now-btn\">↻ Sync Now</button>"
+      ++ "      <button type=\"button\" id=\"sync-disconnect-btn\" class=\"pp-btn-ghost\" style=\"display:none\">Disconnect (Local-Only)</button>"
+      ++ "      <button type=\"button\" id=\"sync-reconnect-btn\" style=\"display:none\">Reconnect Sync</button>"
+      ++ "    </div>"
+      ++ "  </div>"
+      ++ "  <p id=\"sync-status-msg\" class=\"muted\" style=\"margin:.55rem 0 .2rem\"></p>"
+      ++ "  <div class=\"sync-receipt\">"
+      ++ "    <span>✓ 0 other users&#39; chunks exported</span>"
+      ++ "    <span>✓ Fresh local X25519 vault</span>"
+      ++ "    <span>✓ Scoped revocable sync token</span>"
+      ++ "    <span>✓ Web VM caps: [store] only</span>"
+      ++ "  </div>"
+      ++ "</div>"
+      ++ "<div class=\"card\">"
+      ++ "  <h2>⏱ System Time-Travel &amp; 3-Way Merge Workbench</h2>"
+      ++ "  <p class=\"muted\">Every TEA app action is an immutable CAS commit. Scrub history, rescue in-app time paradoxes, or visually preview &amp; commit 3-way merges.</p>"
+      ++ "  <div id=\"sync-tt-wrap\">Loading apps…</div>"
+      ++ "</div>"
+      ++ "<div class=\"sync-grid\">"
+      ++ "  <div class=\"card\">"
+      ++ "    <h2>🚀 Push &amp; Promote to Self-Hosted Server</h2>"
+      ++ "    <p class=\"muted\">Deploy a fresh Pricklypear Docker instance, then push &amp; promote your workspace (<code>" ++ u ++ "</code>), live apps, and commit history straight up to it.</p>"
+      ++ "    <form id=\"sync-promote-form\">"
+      ++ "      <label>Target Docker / VPS URL<input name=\"target_url\" placeholder=\"http://127.0.0.1:8080\" required></label>"
+      ++ "      <label>Target Admin Username<input name=\"admin_user\" value=\"admin\"></label>"
+      ++ "      <label>Target Admin Password<input name=\"admin_password\" type=\"password\" placeholder=\"From docker compose logs\"></label>"
+      ++ "      <label>Or Target Admin Token (optional)<input name=\"admin_token\" type=\"password\" placeholder=\"PP_ADMIN_TOKEN\"></label>"
+      ++ "      <label class=\"tt-chk\"><input type=\"checkbox\" name=\"switch_remote\"> Also point this device&#39;s sync remote to the new server</label>"
+      ++ "      <button type=\"submit\" style=\"margin-top:.5rem\">🚀 Push &amp; Promote</button> <span id=\"sync-prom-msg\" class=\"muted\"></span>"
+      ++ "    </form>"
+      ++ "    <p id=\"sync-promote-res\" class=\"notice\" style=\"margin-top:.6rem\"></p>"
+      ++ "  </div>"
+      ++ "  <div class=\"card\">"
+      ++ "    <h2>🔗 Connect / Reconnect Remote Sync</h2>"
+      ++ "    <p class=\"muted\">Connect this instance (local binary or self-hosted Docker) to <code>https://pricklypear.rocks</code> or any Pricklypear peer. Diverged edits trigger 3-way merge automatically.</p>"
+      ++ "    <form id=\"sync-connect-form\">"
+      ++ "      <label>Remote Pricklypear URL<input name=\"remote_url\" value=\"https://pricklypear.rocks\" required></label>"
+      ++ "      <label>Remote Username<input name=\"remote_user\" value=\"" ++ u ++ "\"></label>"
+      ++ "      <label>Scoped Sync Token (<code>ppsync_...</code>)<input name=\"token\" type=\"password\" placeholder=\"Paste ppsync_... token (or enter password below)\"></label>"
+      ++ "      <label>Or Remote Password (exchanged for scoped sync token)<input name=\"password\" type=\"password\" placeholder=\"Optional if token provided\"></label>"
+      ++ "      <button type=\"submit\" style=\"margin-top:.5rem\">🔗 Connect &amp; Sync</button> <span id=\"sync-conn-msg\" class=\"muted\"></span>"
+      ++ "    </form>"
+      ++ "  </div>"
+      ++ "</div>"
+      ++ "<div class=\"sync-grid\">"
+      ++ "  <div class=\"card\">"
+      ++ "    <h2>Scoped Sync Tokens</h2>"
+      ++ "    <p class=\"muted\">Tokens are scoped strictly to <code>/api/sync/*</code> and Drive blobs (never Profile Keys, REPL, or Users). Revoke anytime.</p>"
+      ++ "    <div style=\"display:flex;gap:.5rem;margin-bottom:.6rem\"><input id=\"sync-mint-lbl\" placeholder=\"Device label (e.g. docker-vps)\"><button type=\"button\" id=\"sync-mint-tok-btn\">Mint Token</button></div>"
+      ++ "    <p id=\"sync-mint-out\" class=\"notice\"></p>"
+      ++ "    <div id=\"sync-tokens-list\">Loading…</div>"
+      ++ "  </div>"
+      ++ "  <div class=\"card\">"
+      ++ "    <h2>Sync Activity Log</h2>"
+      ++ "    <pre id=\"sync-log\" style=\"max-height:220px\">Waiting…</pre>"
+      ++ "  </div>"
+      ++ "</div>"
+      ++ "<script src=\"/static/sync.js\" defer></script>"
+    in
+    tcvm_pricklypear_resp_html 200 (pp_os_page_at "/sync" "PP Sync & Time-Travel" ident body)
+
+def pp_os_sync_sealed_json user slot =
+  match pp_os_store_load (pp_os_sync_vault_root user slot) with
+  | <"some" | _, <"sealed_sync" | ver, sl, hp, ep, nc, ct>> ->
+      jobj [
+        <"version", jstr ver>;
+        <"slot", jstr sl>;
+        <"aad", jstr (pp_os_sync_vault_aad user slot)>;
+        <"host_pub_hex", jstr hp>;
+        <"eph_pub_hex", jstr ep>;
+        <"nonce_hex", jstr nc>;
+        <"ct_hex", jstr ct>
+      ]
+  | _ -> jnull
+
+export def pp_os_syncd_poll _ =
+  let reg_users =
+    match pp_os_store_load pp_os_sync_users_root with
+    | <"some" | _, xs> -> xs
+    | _ -> []
+  in
+  let id_users =
+    match prim("store.get_root", "os/identities") with
+    | <true, ih> ->
+        (match prim("store.get", ih) with
+         | <true, xs> -> list_map (fn id -> id.name) xs
+         | _ -> [])
+    | _ -> []
+  in
+  let all_users = dedup (list_append reg_users id_users) in
+  let mk_u = fn u ->
+    let cfg = pp_os_sync_load_config u in
+    let cmd_j =
+      match pp_os_store_load (pp_os_sync_cmd_root u) with
+      | <"some" | _, c> -> jobj [<"seq", jint c.seq>; <"action", jstr c.action>; <"payload", jstr c.payload>; <"ts", jint c.ts>]
+      | _ -> jnull
+    in
+    let roots = pp_os_sync_user_root_candidates u in
+    let root_heads = list_map (fn r -> jobj [<"root", jstr r>; <"hash", jstr (pp_os_store_root_hex r)>]) roots in
+    jobj [
+      <"user", jstr u>;
+      <"config", jobj [<"enabled", jbool cfg.enabled>; <"remote_url", jstr cfg.remote_url>; <"remote_user", jstr cfg.remote_user>; <"mode", jstr cfg.mode>; <"label", jstr cfg.label>]>;
+      <"cmd", cmd_j>;
+      <"sealed_remote", pp_os_sync_sealed_json u "remote">;
+      <"sealed_promote", pp_os_sync_sealed_json u "promote">;
+      <"roots", jarr root_heads>
+    ]
+  in
+  json_encode (jobj [<"ok", jbool true>; <"users", jarr (list_map mk_u all_users)>])
+
+export def pp_os_syncd_report json_arg =
+  match json_parse json_arg with
+  | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
+  | <"ok" | doc> ->
+      let u = bytes_trim (pp_os_str_or "user" doc "") in
+      if u == "" then json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+      else
+        let _ = pp_os_sync_register_user u in
+        let _ =
+          match json_get "config" doc with
+          | <"some" | cdoc> ->
+              let prev = pp_os_sync_load_config u in
+              let en = match jget_bool "enabled" cdoc with | <"some" | b> -> b | _ -> prev.enabled in
+              let ru = pp_os_str_or "remote_url" cdoc prev.remote_url in
+              let rusr = pp_os_str_or "remote_user" cdoc prev.remote_user in
+              let md = pp_os_str_or "mode" cdoc (if en then "sync" else "local_only") in
+              let lbl = pp_os_str_or "label" cdoc prev.label in
+              let now_s = prim("host.now_ns", <>) / 1000000000 in
+              let _ = pp_os_store_save (pp_os_sync_config_root u) { enabled = en; remote_url = ru; remote_user = rusr; mode = md; label = lbl; updated_ts = now_s } in
+              <>
+          | _ -> <>
+        in
+        let _ =
+          match jget_arr "remote_heads" doc with
+          | <"some" | arr> ->
+              let pairs = list_fold (fn acc item ->
+                let rn = bytes_trim (pp_os_str_or "root" item "") in
+                let rh = bytes_trim (pp_os_str_or "hash" item "") in
+                if rn != "" && pp_cas_sync_is_hex64 rh then kv_set rn rh acc else acc) [] arr
+              in
+              let _ = pp_os_store_save (pp_os_sync_remote_heads_root u) pairs in
+              <>
+          | _ -> <>
+        in
+        let _ =
+          match jget_bool "clear_promote_secret" doc with
+          | <"some" | true> ->
+              let _ = pp_os_store_save (pp_os_sync_vault_root u "promote") (<"cleared" |>) in
+              <>
+          | _ -> <>
+        in
+        let _ =
+          match json_get "status" doc with
+          | <"some" | sdoc> ->
+              let prev = pp_os_sync_load_status u in
+              let div_rs = match jget_arr "diverged_roots" sdoc with
+                | <"some" | xs> -> list_filter (fn s -> s != "") (list_map (fn x -> match json_as_str x with | <"some" | s> -> s | _ -> "") xs)
+                | _ -> prev.diverged_roots
+              in
+              let log_xs = match jget_arr "log" sdoc with
+                | <"some" | xs> -> list_filter (fn s -> s != "") (list_map (fn x -> match json_as_str x with | <"some" | s> -> s | _ -> "") xs)
+                | _ -> prev.log
+              in
+              let next_st = {
+                state = pp_os_str_or "state" sdoc prev.state;
+                message = pp_os_str_or "message" sdoc prev.message;
+                last_sync_ts = match jget_int "last_sync_ts" sdoc with | <"some" | n> -> n | _ -> prev.last_sync_ts;
+                remote_url = pp_os_str_or "remote_url" sdoc prev.remote_url;
+                remote_user = pp_os_str_or "remote_user" sdoc prev.remote_user;
+                local_only = match jget_bool "local_only" sdoc with | <"some" | b> -> b | _ -> prev.local_only;
+                diverged_roots = div_rs;
+                promoted_url = pp_os_str_or "promoted_url" sdoc prev.promoted_url;
+                promoted_user = pp_os_str_or "promoted_user" sdoc prev.promoted_user;
+                promoted_pass = pp_os_str_or "promoted_pass" sdoc prev.promoted_pass;
+                log = list_take 30 log_xs
+              } in
+              let _ = pp_os_store_save (pp_os_sync_status_root u) next_st in
+              <>
+          | _ -> <>
+        in
+        json_encode (jobj [<"ok", jbool true>; <"user", jstr u>])
 
 def pp_os_drive_url_enc s =
   s
@@ -8786,6 +10141,8 @@ def pp_os_try_static req =
         <"some" | pp_os_static_serve "packages.js" "application/javascript; charset=utf-8" "300" pp_os_packages_js>
     | path == "/static/drive.js" ->
         <"some" | pp_os_static_serve "drive.js" "application/javascript; charset=utf-8" "300" pp_os_drive_js>
+    | path == "/static/sync.js" ->
+        <"some" | pp_os_static_serve "sync.js" "application/javascript; charset=utf-8" "300" pp_os_sync_js>
     | path == "/static/notes.js" ->
         <"some" | pp_os_static_serve "notes.js" "application/javascript; charset=utf-8" "300" pp_os_notes_js>
     | _ -> <"none" |>
@@ -9015,6 +10372,32 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_api_live_src req ident path
   | bytes_starts_with "/api/live/patch/" path && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_api_live_patch_src req ident path
+  | path == "/api/live/history" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_live_history req ident
+  | path == "/api/live/merge" && meth == "POST" ->
+      pp_os_handle_api_live_merge req ident
+  | path == "/api/live/rewind" && meth == "POST" ->
+      pp_os_handle_api_live_rewind req ident
+  | path == "/sync" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_render_sync_page ident
+  | path == "/api/sync/panel" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_sync_panel_json req ident
+  | path == "/api/sync/connect" && meth == "POST" ->
+      pp_os_handle_sync_connect req ident
+  | path == "/api/sync/disconnect" && meth == "POST" ->
+      pp_os_handle_sync_disconnect req ident
+  | path == "/api/sync/now" && meth == "POST" ->
+      pp_os_handle_sync_now req ident
+  | path == "/api/sync/promote" && meth == "POST" ->
+      pp_os_handle_sync_promote req ident
+  | path == "/api/sync/claim" && meth == "POST" ->
+      pp_os_handle_sync_claim req ident
+  | path == "/api/sync/token" && meth == "POST" ->
+      pp_os_handle_sync_token_mint req ident
+  | path == "/api/sync/tokens" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_sync_tokens_list req ident
+  | path == "/api/sync/tokens/revoke" && meth == "POST" ->
+      pp_os_handle_sync_tokens_revoke req ident
   | path == "/api/call" && meth == "POST" ->
       pp_os_handle_api_call req ident
   | path == "/profile" && (meth == "GET" || meth == "HEAD") ->

@@ -789,7 +789,7 @@ def main() -> int:
         )
         assert_eq(st, 403, "Non-admin alice cannot install onto system/main (403)")
 
-        # Alice CAN install her own live app onto alice/personal and tombstone an inherited app (drive) without affecting system/main
+        # Alice CAN install her own live app onto alice/personal and tombstone an inherited app (browser) without affecting system/main
         st, _, _, body = req(
             port2, "POST", "/api/apps/install",
             json.dumps({"branch": "alice/personal", "slug": "journal", "name": "Alice Journal", "url": "/live/alice/journal", "desktop": "Workspace", "order": 15, "kind": "live"}),
@@ -798,18 +798,18 @@ def main() -> int:
         assert_eq(st, 200, "alice installs personal live app onto alice/personal -> 200", body)
         st, _, _, body = req(
             port2, "POST", "/api/apps/uninstall",
-            json.dumps({"branch": "alice/personal", "slug": "drive"}),
+            json.dumps({"branch": "alice/personal", "slug": "browser"}),
             alice_hdr,
         )
-        assert_eq(st, 200, "alice tombstones inherited drive on alice/personal -> 200", body)
+        assert_eq(st, 200, "alice tombstones inherited browser on alice/personal -> 200", body)
         assert_eq(json.loads(body)["mode"], "tombstoned", "hiding inherited app uses tombstone")
 
         st, _, _, body = req(port2, "GET", "/api/apps", headers=alice_hdr)
         alice_slugs = [a["slug"] for a in json.loads(body)["apps"]]
-        assert_true("journal" in alice_slugs and "drive" not in alice_slugs and "pads" not in alice_slugs, "alice/personal sees journal and hides drive (and pads absent)", str(alice_slugs))
+        assert_true("journal" in alice_slugs and "browser" not in alice_slugs and "drive" not in alice_slugs and "pads" not in alice_slugs, "alice/personal sees journal and hides browser (drive & pads absent)", str(alice_slugs))
         st, _, _, body = req(port2, "GET", "/api/apps?branch=system/main", headers=auth_hdr)
         main_slugs3 = [a["slug"] for a in json.loads(body)["apps"]]
-        assert_true("drive" in main_slugs3 and "pads" not in main_slugs3 and "journal" not in main_slugs3, "system/main still has drive, no pads, and does not see alice's journal", str(main_slugs3))
+        assert_true("browser" in main_slugs3 and "drive" not in main_slugs3 and "pads" not in main_slugs3 and "journal" not in main_slugs3, "system/main still has browser, no drive/pads, and does not see alice's journal", str(main_slugs3))
 
         st, _, _, _ = req(port2, "GET", "/users", headers={"Cookie": alice_cookie})
         assert_eq(st, 403, "Non-admin alice GET /users -> 403")
