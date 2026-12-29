@@ -409,9 +409,17 @@ FIXER_TOOLS = [
 ]
 
 
+_SRC_CACHE_LOCK = threading.Lock()
+_SRC_CACHE: dict[str, dict[str, str]] = {}
+
+
 def _load_cas_sources(client: FactoryClient, repo_dir: Path = PP_ROOT) -> tuple[str, dict[str, str]]:
     meta = client.rpc("factory.get_src", {}).get("src") or {}
     base_sha = str(meta.get("git_sha") or "")
+    with _SRC_CACHE_LOCK:
+        cached = _SRC_CACHE.get(base_sha)
+        if base_sha and cached is not None:
+            return base_sha, dict(cached)
     files: dict[str, str] = {}
     for fref in meta.get("files") or []:
         p = str(fref.get("path") or "")
@@ -432,6 +440,9 @@ def _load_cas_sources(client: FactoryClient, repo_dir: Path = PP_ROOT) -> tuple[
         files[p] = content
     if not files:
         raise RuntimeError("CAS source tree is empty; run `pp-factory-release seed-src` first")
+    if base_sha:
+        with _SRC_CACHE_LOCK:
+            _SRC_CACHE[base_sha] = dict(files)
     return base_sha, files
 
 
@@ -448,6 +459,8 @@ def run_fixer_lane(
     tid = str(job["thread_id"])
 
     def trace(label: str, detail: str) -> None:
+        one_line = detail.replace("\n", " ")[:120]
+        print(f"[lane:{bug_id}:{model}] {label} :: {one_line}", flush=True)
         try:
             client.rpc("factory.trace", {"thread_id": tid, "kind": "tool", "label": label, "detail": detail[:240]})
         except Exception:
@@ -670,6 +683,11 @@ def run_fixer_lane(
 
                 if submitted:
                     return True, False, final_summary
+            # Exceeded max_steps without submitting: reopen ticket so another Erde lane can retry
+            try:
+                client.rpc("bugs.status", {"id": bug_id, "status": "open", "note": f"Fixer lane ({model}) exceeded max_steps ({max_steps}); requeued"})
+            except Exception:
+                pass
             return False, False, f"exceeded max_steps ({max_steps}) without submitting candidate"
         finally:
             try:
@@ -730,6 +748,8 @@ def run_reviewer_lane(
     tid = str(job["thread_id"])
 
     def trace(label: str, detail: str) -> None:
+        one_line = detail.replace("\n", " ")[:120]
+        print(f"[lane:{bug_id}:{model}] {label} :: {one_line}", flush=True)
         try:
             client.rpc("factory.trace", {"thread_id": tid, "kind": "tool", "label": label, "detail": detail[:240]})
         except Exception:
@@ -811,12 +831,12 @@ def main() -> int:
     ap.add_argument("--url", default=os.environ.get("PP_URL", ""), help="Remote Pricklypear OS URL (e.g. https://pricklypear.rocks)")
     ap.add_argument("--token", default=os.environ.get("PP_ADMIN_TOKEN", ""), help="Admin bearer token")
     ap.add_argument("--store", default=os.environ.get("PP_STORE_DIR", ""), help="Local CAS store dir (alternative to --url)")
-    ap.add_argument("--lanes", default=os.environ.get("PP_FACTORY_LANES", "syn:large:text:2"), help="Comma-separated model[:cap] Erde lanes")
+    ap.add_argument("--lanes", default=os.environ.get("PP_FACTORY_LANES", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:2,syn:large:vision:2"), help="Comma-separated model[:cap] Erde lanes")
     ap.add_argument("--max-par", type=int, default=3, help="Max concurrent in-flight Erde jobs")
     ap.add_argument("--require-human-approval", action="store_true", help="Hold ALL AI-approved fixes in needs_approval until human clicks Approve in /feedback")
     ap.add_argument("--auto-approve-reporters", default=os.environ.get("PP_FACTORY_AUTO_APPROVE", "admin,roerick"), help="Comma-separated reporter usernames whose fixes auto-approve after mandatory AI review (others hold at needs_approval; pass '*' for all)")
     ap.add_argument("--max-attempts", type=int, default=2, help="Max review-bounce retries before escalating to needs_approval")
-    ap.add_argument("--max-steps", type=int, default=18, help="Max LLM tool turns per fixer job")
+    ap.add_argument("--max-steps", type=int, default=28, help="Max LLM tool turns per fixer job")
     ap.add_argument("--llm-base-url", default=os.environ.get("PP_FACTORY_LLM_URL", ""), help="Optional explicit OpenAI/Anthropic base URL")
     ap.add_argument("--llm-api-key", default=os.environ.get("PP_FACTORY_LLM_KEY", ""), help="Optional explicit API key")
     ap.add_argument("--poll", type=float, default=3.0, help="Idle poll interval seconds")
