@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import base64
 import collections
+import concurrent.futures
 import datetime
 import fnmatch
 import hashlib
@@ -31,7 +32,11 @@ import socket
 import struct
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +51,7 @@ DRIVE_INDEX_FILE = "drive-index.json"
 SMALL_CHUNK_SIZE = 4096
 LARGE_CHUNK_SIZE = 49152
 LARGE_FILE_THRESHOLD = 65536
+DEFAULT_BLOB_CHUNK_SIZE = 4 * 1024 * 1024
 MAX_BATCH_JSON_BYTES = 32768
 
 DEFAULT_IGNORES = (
@@ -180,6 +186,227 @@ def stage_file_chunks_in_store(store: Path, raw: bytes) -> list[str]:
         pp_sync.write_local_chunk(store, chunk_hex, raw_tpk3)
         hashes.append(chunk_hex)
     return hashes
+
+
+# ============================================================================
+# 1:1 Raw Blob Sidecar Store & S3/Spaces Presigned Transfer Client
+# ============================================================================
+
+def local_blob_path(store: Path, sha256_hex: str) -> Path:
+    return store / "blobs" / sha256_hex[:2] / sha256_hex
+
+
+def has_local_blob(store: Path, sha256_hex: str) -> bool:
+    return pp_sync.is_hex64(sha256_hex) and local_blob_path(store, sha256_hex).is_file()
+
+
+def read_local_blob(store: Path, sha256_hex: str) -> bytes:
+    return local_blob_path(store, sha256_hex).read_bytes()
+
+
+def write_local_blob(store: Path, expected_hash: str, raw: bytes) -> None:
+    if not pp_sync.is_hex64(expected_hash):
+        raise ValueError(f"Invalid blob hash: {expected_hash!r}")
+    actual = hashlib.sha256(raw).hexdigest()
+    if actual != expected_hash:
+        raise ValueError(f"Blob SHA-256 mismatch: expected {expected_hash}, got {actual}")
+    dest = local_blob_path(store, actual)
+    if not dest.exists():
+        pp_sync.atomic_write_bytes(dest, raw)
+
+
+def stage_file_blobs_in_store(store: Path, fp: Path, chunk_size: int) -> tuple[int, str, list[str]]:
+    """Stream file in `chunk_size` slices into `<store>/blobs/` with O(chunk_size) RAM."""
+    full_hasher = hashlib.sha256()
+    blobs: list[str] = []
+    total_size = 0
+    with fp.open("rb") as f:
+        while True:
+            piece = f.read(chunk_size)
+            if not piece:
+                break
+            full_hasher.update(piece)
+            ch = hashlib.sha256(piece).hexdigest()
+            if not has_local_blob(store, ch):
+                pp_sync.atomic_write_bytes(local_blob_path(store, ch), piece)
+            blobs.append(ch)
+            total_size += len(piece)
+    return total_size, full_hasher.hexdigest(), blobs
+
+
+class BlobClient:
+    """Zero-dependency client for `/api/drive/blobs/*` + direct S3/DO Spaces presigned URLs."""
+
+    def __init__(
+        self,
+        base_url: str,
+        token: str,
+        cfg: dict[str, Any],
+        allow_insecure_http: bool = False,
+        timeout: float = 60.0,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+        self.backend = str(cfg.get("backend") or "local")
+        self.direct_presign = bool(cfg.get("direct_presign"))
+        self.chunk_size = int(cfg.get("chunk_size") or DEFAULT_BLOB_CHUNK_SIZE)
+        self.max_chunk_bytes = int(cfg.get("max_chunk_bytes") or (16 * 1024 * 1024))
+        self.allow_insecure_http = allow_insecure_http
+        self.timeout = timeout
+
+    @classmethod
+    def probe(
+        cls,
+        base_url: str,
+        token: str,
+        allow_insecure_http: bool = False,
+        timeout: float = 10.0,
+    ) -> "BlobClient | None":
+        u = base_url.rstrip("/") + "/api/drive/blobs/config"
+        req = urllib.request.Request(u, method="GET")
+        if token:
+            req.add_header("Authorization", f"Bearer {token}")
+        req.add_header("Accept", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if resp.status != 200:
+                    return None
+                doc = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(doc, dict) or not doc.get("ok"):
+                    return None
+                return cls(base_url, token, doc, allow_insecure_http=allow_insecure_http)
+        except Exception:
+            return None
+
+    def _api_json(self, method: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(self.base_url + path, data=body, method=method)
+        if self.token:
+            req.add_header("Authorization", f"Bearer {self.token}")
+        req.add_header("Accept", "application/json")
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")
+            raise RuntimeError(f"Blob API {method} {path} failed ({exc.code}): {detail}") from exc
+
+    def missing(self, hashes: list[str]) -> list[str]:
+        out: list[str] = []
+        uniq = list(dict.fromkeys(h for h in hashes if pp_sync.is_hex64(h)))
+        for off in range(0, len(uniq), 1024):
+            batch = uniq[off : off + 1024]
+            res = self._api_json("POST", "/api/drive/blobs/missing", {"hashes": batch})
+            if not res.get("ok"):
+                raise RuntimeError(f"Blob missing failed: {res}")
+            out.extend(str(h) for h in (res.get("missing") or []))
+        return out
+
+    def presign(self, op: str, hashes: list[str], sizes: dict[str, int] | None = None) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        uniq = list(dict.fromkeys(h for h in hashes if pp_sync.is_hex64(h)))
+        for off in range(0, len(uniq), 256):
+            batch = uniq[off : off + 256]
+            payload: dict[str, Any] = {"op": op, "hashes": batch}
+            if sizes:
+                payload["sizes"] = {h: sizes[h] for h in batch if h in sizes}
+            res = self._api_json("POST", "/api/drive/blobs/presign", payload)
+            if not res.get("ok"):
+                raise RuntimeError(f"Blob presign ({op}) failed: {res}")
+            urls = res.get("urls") or {}
+            for k, v in urls.items():
+                out[str(k)] = dict(v)
+        return out
+
+    def _resolve_transfer_url(self, entry: dict[str, Any]) -> tuple[str, bool]:
+        raw_url = str(entry.get("url") or "")
+        direct = bool(entry.get("direct"))
+        if raw_url.startswith("/"):
+            return self.base_url + raw_url, False
+        return raw_url, direct
+
+    def upload_missing_blobs(self, store: Path, hashes: list[str], workers: int = 6) -> int:
+        uniq = list(dict.fromkeys(h for h in hashes if pp_sync.is_hex64(h)))
+        if not uniq:
+            return 0
+        need = self.missing(uniq)
+        if not need:
+            return 0
+        sizes: dict[str, int] = {}
+        for h in need:
+            p = local_blob_path(store, h)
+            if not p.is_file():
+                raise RuntimeError(f"Local raw blob missing for upload: {h}")
+            sizes[h] = p.stat().st_size
+
+        urls = self.presign("put", need, sizes=sizes)
+
+        def _put_one(h: str) -> None:
+            entry = urls[h]
+            target_url, is_direct = self._resolve_transfer_url(entry)
+            data = read_local_blob(store, h)
+            req = urllib.request.Request(target_url, data=data, method="PUT")
+            req.add_header("Content-Length", str(len(data)))
+            for hk, hv in (entry.get("headers") or {}).items():
+                req.add_header(str(hk), str(hv))
+            if not is_direct and self.token:
+                req.add_header("Authorization", f"Bearer {self.token}")
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if resp.status not in (200, 201, 204):
+                    raise RuntimeError(f"Blob PUT {h[:12]} failed with status {resp.status}")
+                resp.read()
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(need)))) as ex:
+            futs = [ex.submit(_put_one, h) for h in need]
+            for fut in futs:
+                fut.result()
+        return len(need)
+
+    def download_missing_blobs(self, store: Path, hashes: list[str], workers: int = 6) -> int:
+        need = list(dict.fromkeys(h for h in hashes if pp_sync.is_hex64(h) and not has_local_blob(store, h)))
+        if not need:
+            return 0
+        urls = self.presign("get", need)
+
+        def _get_one(h: str) -> None:
+            entry = urls[h]
+            target_url, is_direct = self._resolve_transfer_url(entry)
+            req = urllib.request.Request(target_url, method="GET")
+            for hk, hv in (entry.get("headers") or {}).items():
+                req.add_header(str(hk), str(hv))
+            if not is_direct and self.token:
+                req.add_header("Authorization", f"Bearer {self.token}")
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                if resp.status != 200:
+                    raise RuntimeError(f"Blob GET {h[:12]} failed with status {resp.status}")
+                data = resp.read()
+            write_local_blob(store, h, data)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(need)))) as ex:
+            futs = [ex.submit(_get_one, h) for h in need]
+            for fut in futs:
+                fut.result()
+        return len(need)
+
+    def gc(
+        self,
+        dry_run: bool = False,
+        grace_seconds: int = 86400,
+        empty_trash: bool = False,
+        retention_days: int = 0,
+        keep_commits: int = 0,
+        device: str = "pp-drive",
+    ) -> dict[str, Any]:
+        return self._api_json("POST", "/api/drive/blobs/gc", {
+            "dry_run": bool(dry_run),
+            "grace_seconds": int(grace_seconds),
+            "empty_trash": bool(empty_trash),
+            "retention_days": int(retention_days),
+            "keep_commits": int(keep_commits),
+            "device": device,
+        })
 
 
 # ============================================================================
@@ -324,8 +551,10 @@ def scan_local_changes(
     drive_dir: Path,
     store: Path,
     idx: dict[str, Any],
+    use_blobs: bool = False,
+    blob_chunk_size: int = DEFAULT_BLOB_CHUNK_SIZE,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Compare Drive/ on disk against drive-index.json; stage chunks in CAS and return manifest ops."""
+    """Compare Drive/ on disk against drive-index.json; stage chunks or 1:1 raw blobs and return manifest ops."""
     patterns = load_ignore_patterns(drive_dir)
     prev_files: dict[str, dict[str, Any]] = dict(idx.get("files") or {})
     seen: dict[str, dict[str, Any]] = {}
@@ -353,20 +582,36 @@ def scan_local_changes(
                 if old and old.get("mtime_ns") == st.st_mtime_ns and old.get("size") == st.st_size:
                     seen[rel] = old
                     continue
-                raw = fp.read_bytes()
-                dig = hashlib.sha256(raw).hexdigest()
-                if old and old.get("sha256") == dig and old.get("size") == len(raw):
+                if use_blobs:
+                    dig = file_sha256(fp)
+                    if old and old.get("sha256") == dig and old.get("size") == st.st_size:
+                        seen[rel] = {"mtime_ns": st.st_mtime_ns, "size": st.st_size, "sha256": dig}
+                        continue
+                    sz, dig2, blob_hashes = stage_file_blobs_in_store(store, fp, blob_chunk_size)
+                    ops.append({
+                        "op": "put_blob_manifest",
+                        "path": rel,
+                        "size": sz,
+                        "sha256": dig2,
+                        "chunk_size": blob_chunk_size,
+                        "blobs": blob_hashes,
+                    })
+                    seen[rel] = {"mtime_ns": st.st_mtime_ns, "size": sz, "sha256": dig2}
+                else:
+                    raw = fp.read_bytes()
+                    dig = hashlib.sha256(raw).hexdigest()
+                    if old and old.get("sha256") == dig and old.get("size") == len(raw):
+                        seen[rel] = {"mtime_ns": st.st_mtime_ns, "size": len(raw), "sha256": dig}
+                        continue
+                    chunk_hashes = stage_file_chunks_in_store(store, raw)
+                    ops.append({
+                        "op": "put_manifest",
+                        "path": rel,
+                        "size": len(raw),
+                        "sha256": dig,
+                        "chunks": chunk_hashes,
+                    })
                     seen[rel] = {"mtime_ns": st.st_mtime_ns, "size": len(raw), "sha256": dig}
-                    continue
-                chunk_hashes = stage_file_chunks_in_store(store, raw)
-                ops.append({
-                    "op": "put_manifest",
-                    "path": rel,
-                    "size": len(raw),
-                    "sha256": dig,
-                    "chunks": chunk_hashes,
-                })
-                seen[rel] = {"mtime_ns": st.st_mtime_ns, "size": len(raw), "sha256": dig}
 
     for old_rel in sorted(prev_files.keys()):
         if old_rel not in seen and not is_ignored(old_rel, patterns):
@@ -375,12 +620,52 @@ def scan_local_changes(
     return ops, seen
 
 
+def _assemble_blobs_to_file(store: Path, blobs: list[str], target: Path, expected_sha256: str) -> int:
+    """Stream raw blobs directly into target atomically, verifying full-file SHA-256."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.parent / f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}"
+    hasher = hashlib.sha256()
+    total = 0
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o666)
+    try:
+        for bh in blobs:
+            data = read_local_blob(store, bh)
+            hasher.update(data)
+            view = memoryview(data)
+            off = 0
+            while off < len(view):
+                n = os.write(fd, view[off:])
+                if n <= 0:
+                    raise OSError("short write during blob assembly")
+                off += n
+            total += len(data)
+        if expected_sha256 and hasher.hexdigest() != expected_sha256:
+            raise RuntimeError(f"Assembled file SHA-256 mismatch for {target}: expected {expected_sha256}")
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp, target)
+        return total
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def materialize_to_disk(
     store: Path,
     drive_dir: Path,
     user: str,
     idx: dict[str, Any],
     protect_untracked: bool = False,
+    blob_client: BlobClient | None = None,
 ) -> dict[str, int]:
     """Materialize the current CAS head of `data/u/<user>/drive` into Drive/ atomically and safely."""
     drive_dir.mkdir(parents=True, exist_ok=True)
@@ -391,6 +676,20 @@ def materialize_to_disk(
     new_files: dict[str, dict[str, Any]] = {}
     written = 0
     deleted = 0
+    downloaded_blobs = 0
+
+    # Prefetch any missing raw blobs in parallel before writing files
+    needed_blobs: list[str] = []
+    for item in items:
+        if item.get("kind") == "file" and item.get("storage") == "blob":
+            for bh in (item.get("blobs") or []):
+                bhs = str(bh)
+                if not has_local_blob(store, bhs):
+                    needed_blobs.append(bhs)
+    if needed_blobs:
+        if blob_client is None:
+            raise RuntimeError(f"Cannot materialize {len(needed_blobs)} external raw blob(s) without blob gateway")
+        downloaded_blobs = blob_client.download_missing_blobs(store, needed_blobs)
 
     for item in items:
         rel = str(item.get("path") or "")
@@ -429,12 +728,19 @@ def materialize_to_disk(
                         continue
 
         _ensure_parent_dirs_safe(drive_dir, target)
-        got = tcvm_drive_call(store, {"op": "get_b64", "user": user, "path": rel})
-        raw = base64.b64decode(str(got["content_b64"]).encode("ascii"))
-        pp_sync.atomic_write_bytes(target, raw)
-        st2 = target.stat()
-        new_files[rel] = {"mtime_ns": st2.st_mtime_ns, "size": len(raw), "sha256": str(got["sha256"])}
-        written += 1
+        if item.get("storage") == "blob":
+            blobs = [str(b) for b in (item.get("blobs") or [])]
+            written_sz = _assemble_blobs_to_file(store, blobs, target, want_sha)
+            st2 = target.stat()
+            new_files[rel] = {"mtime_ns": st2.st_mtime_ns, "size": written_sz, "sha256": want_sha}
+            written += 1
+        else:
+            got = tcvm_drive_call(store, {"op": "get_b64", "user": user, "path": rel})
+            raw = base64.b64decode(str(got["content_b64"]).encode("ascii"))
+            pp_sync.atomic_write_bytes(target, raw)
+            st2 = target.stat()
+            new_files[rel] = {"mtime_ns": st2.st_mtime_ns, "size": len(raw), "sha256": str(got["sha256"])}
+            written += 1
 
     # Remove previously synced files that no longer exist in the CAS tree (unless modified mid-sync)
     for old_rel in sorted(prev_files.keys()):
@@ -454,7 +760,7 @@ def materialize_to_disk(
     idx["user"] = user
     idx["files"] = new_files
     save_drive_index(store, idx)
-    return {"written": written, "deleted": deleted, "total_files": len(new_files)}
+    return {"written": written, "deleted": deleted, "total_files": len(new_files), "downloaded_blobs": downloaded_blobs}
 
 
 def pull_closure_chunks_only(store: Path, client: Any, root_name: str, start_hash: str) -> int:
@@ -493,7 +799,30 @@ def pull_closure_chunks_only(store: Path, client: Any, root_name: str, start_has
     return downloaded
 
 
-def push_root_closure(store: Path, client: Any, root_name: str, expected_prev: str | None, next_hash: str) -> tuple[bool, int, str]:
+def _collect_commit_blobs(store: Path, user: str, commit_h: str) -> list[str]:
+    man = tcvm_drive_call(store, {"op": "tree_manifest", "user": user, "commit": commit_h})
+    blobs: list[str] = []
+    for item in (man.get("items") or []):
+        if item.get("kind") == "file" and item.get("storage") == "blob":
+            for bh in (item.get("blobs") or []):
+                blobs.append(str(bh))
+    return blobs
+
+
+def push_root_closure(
+    store: Path,
+    client: Any,
+    root_name: str,
+    expected_prev: str | None,
+    next_hash: str,
+    blob_client: BlobClient | None = None,
+    user: str = "",
+) -> tuple[bool, int, int, str]:
+    uploaded_blobs = 0
+    if blob_client is not None and user:
+        blob_hashes = _collect_commit_blobs(store, user, next_hash)
+        if blob_hashes:
+            uploaded_blobs = blob_client.upload_missing_blobs(store, blob_hashes)
     closure = pp_sync.collect_local_closure(store, next_hash)
     missing = set(client.missing(closure))
     to_upload = [h for h in closure if h in missing]
@@ -504,13 +833,14 @@ def push_root_closure(store: Path, client: Any, root_name: str, expected_prev: s
             raise RuntimeError(f"Server hash mismatch: sent {h}, got {stored}")
         uploaded += 1
     ok, msg = client.advance(root_name, expected_prev, next_hash)
-    return ok, uploaded, msg
+    return ok, uploaded, uploaded_blobs, msg
 
 
 def sync_once(
     workspace: Path,
     token_arg: str = "",
     url_arg: str = "",
+    blob_url_arg: str = "",
     all_roots: bool = False,
     allow_insecure_http: bool = False,
 ) -> dict[str, Any]:
@@ -526,8 +856,19 @@ def sync_once(
     url, token = pp_sync.resolve_url_and_token(ns, state)
     client = pp_sync.SyncClient(url, token, allow_insecure_http=allow_insecure_http)
 
-    # 1. Scan local Drive/ for edits, stage TPK3 chunks locally, and commit atomically into local CAS
-    ops, seen = scan_local_changes(drive_dir, store, idx)
+    blob_base = (blob_url_arg or os.environ.get("PP_BLOB_URL") or str(state.get("blob_url") or "") or url).strip()
+    blob_client = BlobClient.probe(blob_base, token, allow_insecure_http=allow_insecure_http)
+    if blob_url_arg:
+        state["blob_url"] = blob_url_arg.strip().rstrip("/")
+
+    # 1. Scan local Drive/ for edits, stage 1:1 raw blobs (or TPK3 chunks), and commit atomically into local CAS
+    ops, seen = scan_local_changes(
+        drive_dir,
+        store,
+        idx,
+        use_blobs=(blob_client is not None),
+        blob_chunk_size=(blob_client.chunk_size if blob_client is not None else DEFAULT_BLOB_CHUNK_SIZE),
+    )
     local_ops_applied = 0
     if ops:
         apply_local_ops_batched(store, user, device, ops)
@@ -541,6 +882,7 @@ def sync_once(
     tracked: dict[str, str | None] = dict(state.get("roots") or {})
     downloaded_chunks = 0
     uploaded_chunks = 0
+    uploaded_blobs = 0
     conflicts: list[str] = []
     action = "clean"
     converged = False
@@ -568,8 +910,11 @@ def sync_once(
 
         if loc_h is not None and rem_h == base_h:
             # Fast-forward push
-            ok, up_n, _msg = push_root_closure(store, client, drive_root, base_h, loc_h)
+            ok, up_n, up_b, _msg = push_root_closure(
+                store, client, drive_root, base_h, loc_h, blob_client=blob_client, user=user
+            )
             uploaded_chunks += up_n
+            uploaded_blobs += up_b
             if ok:
                 tracked[drive_root] = loc_h
                 action = "pushed"
@@ -593,8 +938,11 @@ def sync_once(
         })
         merged_h = str(merged["commit"])
         conflicts.extend(str(c) for c in (merged.get("conflicts") or []))
-        ok, up_n, _msg = push_root_closure(store, client, drive_root, rem_h, merged_h)
+        ok, up_n, up_b, _msg = push_root_closure(
+            store, client, drive_root, rem_h, merged_h, blob_client=blob_client, user=user
+        )
         uploaded_chunks += up_n
+        uploaded_blobs += up_b
         if ok:
             tracked[drive_root] = merged_h
             action = "merged"
@@ -620,8 +968,8 @@ def sync_once(
             downloaded_chunks += int(pull_res.get("downloaded_chunks", 0))
             other_roots_updated = list(pull_res.get("updated_roots") or [])
 
-    # 4. Materialize final CAS tree to Drive/ (protecting concurrent mid-sync edits)
-    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=True)
+    # 4. Materialize final CAS tree to Drive/ (fetching missing raw blobs & protecting mid-sync edits)
+    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=True, blob_client=blob_client)
     final_head = pp_sync.read_local_root(store, drive_root) or ""
 
     return {
@@ -631,9 +979,12 @@ def sync_once(
         "device": device,
         "drive_root": drive_root,
         "head": final_head,
+        "blob_backend": blob_client.backend if blob_client is not None else "inline_cas",
         "local_ops_applied": local_ops_applied,
         "downloaded_chunks": downloaded_chunks,
         "uploaded_chunks": uploaded_chunks,
+        "downloaded_blobs": int(mat.get("downloaded_blobs", 0)),
+        "uploaded_blobs": uploaded_blobs,
         "conflicts": conflicts,
         "materialized": mat,
         "other_roots_updated": other_roots_updated,
@@ -667,10 +1018,21 @@ def cmd_init(args: argparse.Namespace) -> int:
     state = pp_sync.load_state(store)
     user = str(state.get("user") or args.user or "admin")
     device = (args.device or socket.gethostname()).strip()
+    blob_url = (getattr(args, "blob_url", "") or os.environ.get("PP_BLOB_URL") or "").strip().rstrip("/")
+    if blob_url:
+        state["blob_url"] = blob_url
+        pp_sync.save_state(store, state)
+    ns = argparse.Namespace(url=args.remote_url, token=args.token)
+    resolved_url, resolved_token = pp_sync.resolve_url_and_token(ns, state)
+    blob_client = BlobClient.probe(
+        blob_url or resolved_url,
+        resolved_token,
+        allow_insecure_http=getattr(args, "allow_insecure_http", False),
+    )
     idx = {"head": "", "user": user, "device": device, "files": {}}
     save_drive_index(store, idx)
 
-    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=False)
+    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=False, blob_client=blob_client)
     res = {
         "ok": True,
         "workspace": str(Path(args.workspace).resolve()),
@@ -678,7 +1040,9 @@ def cmd_init(args: argparse.Namespace) -> int:
         "store": str(store),
         "user": user,
         "device": device,
+        "blob_backend": blob_client.backend if blob_client is not None else "inline_cas",
         "cloned_chunks": clone_res.get("downloaded_chunks", 0),
+        "downloaded_blobs": int(mat.get("downloaded_blobs", 0)),
         "cloned_roots": clone_res.get("updated_roots", []),
         "materialized": mat,
     }
@@ -700,6 +1064,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
         Path(args.workspace),
         token_arg=args.token,
         url_arg=args.url,
+        blob_url_arg=getattr(args, "blob_url", ""),
         all_roots=args.all_roots,
         allow_insecure_http=getattr(args, "allow_insecure_http", False),
     )
@@ -708,9 +1073,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
     else:
         head12 = res["head"][:12] if res["head"] else "empty"
         print(
-            f"Drive sync [{res['action']}] head={head12} "
-            f"(local_ops={res['local_ops_applied']}, down={res['downloaded_chunks']}, up={res['uploaded_chunks']}, "
-            f"files={res['materialized']['total_files']})"
+            f"Drive sync [{res['action']}] head={head12} backend={res['blob_backend']} "
+            f"(local_ops={res['local_ops_applied']}, down={res['downloaded_chunks']}c/{res['downloaded_blobs']}b, "
+            f"up={res['uploaded_chunks']}c/{res['uploaded_blobs']}b, files={res['materialized']['total_files']})"
         )
         for c in res["conflicts"]:
             print(f"  CONFLICT COPY preserved: {c}")
@@ -728,13 +1093,15 @@ def cmd_watch(args: argparse.Namespace) -> int:
                     ws,
                     token_arg=args.token,
                     url_arg=args.url,
+                    blob_url_arg=getattr(args, "blob_url", ""),
                     all_roots=args.all_roots,
                     allow_insecure_http=getattr(args, "allow_insecure_http", False),
                 )
                 if res["action"] != "clean" or res["local_ops_applied"] > 0 or res["conflicts"]:
                     print(
                         f"[{time.strftime('%H:%M:%S')}] {res['action']} head={res['head'][:12]} "
-                        f"down={res['downloaded_chunks']} up={res['uploaded_chunks']}"
+                        f"down={res['downloaded_chunks']}c/{res['downloaded_blobs']}b "
+                        f"up={res['uploaded_chunks']}c/{res['uploaded_blobs']}b"
                     )
                     for c in res["conflicts"]:
                         print(f"  CONFLICT COPY preserved: {c}")
@@ -762,6 +1129,7 @@ def cmd_history(args: argparse.Namespace) -> int:
 def cmd_rewind(args: argparse.Namespace) -> int:
     ws = Path(args.workspace)
     drive_dir, store = workspace_paths(ws)
+    state = pp_sync.load_state(store)
     idx = load_drive_index(store)
     user = str(idx.get("user") or "admin")
     device = str(idx.get("device") or socket.gethostname())
@@ -771,13 +1139,23 @@ def cmd_rewind(args: argparse.Namespace) -> int:
         "target": args.commit,
         "device": device,
     })
-    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=False)
+    blob_client: BlobClient | None = None
+    blob_base = (getattr(args, "blob_url", "") or os.environ.get("PP_BLOB_URL") or str(state.get("blob_url") or "") or args.url or str(state.get("url") or "")).strip()
+    if blob_base:
+        try:
+            ns = argparse.Namespace(url=args.url, token=args.token)
+            _, tok = pp_sync.resolve_url_and_token(ns, state)
+            blob_client = BlobClient.probe(blob_base, tok, allow_insecure_http=getattr(args, "allow_insecure_http", False))
+        except Exception:
+            blob_client = None
+    mat = materialize_to_disk(store, drive_dir, user, idx, protect_untracked=False, blob_client=blob_client)
     sync_res = None
     if args.sync:
         sync_res = sync_once(
             ws,
             token_arg=args.token,
             url_arg=args.url,
+            blob_url_arg=getattr(args, "blob_url", ""),
             allow_insecure_http=getattr(args, "allow_insecure_http", False),
         )
     out = {"ok": True, "rewind": res, "materialized": mat, "sync": sync_res}
@@ -785,6 +1163,127 @@ def cmd_rewind(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2))
     else:
         print(f"Rewound Drive to {args.commit[:12]} -> new commit {res['commit'][:12]} ({mat['total_files']} file(s))")
+    return 0
+
+
+def gc_local_blobs(store: Path, user: str, dry_run: bool = False, grace_seconds: int = 86400) -> dict[str, Any]:
+    """Sweep unreachable raw blobs inside `<store>/blobs/`."""
+    reach = tcvm_drive_call(store, {"op": "reachable_blobs", "user": user})
+    live = {str(h) for h in (reach.get("blobs") or []) if pp_sync.is_hex64(str(h))}
+    blobs_dir = store / "blobs"
+    now = time.time()
+    grace = max(0, int(grace_seconds))
+    kept_blobs = 0
+    kept_bytes = 0
+    orphan_blobs = 0
+    orphan_bytes = 0
+    deleted_blobs = 0
+    freed_bytes = 0
+    skipped_grace = 0
+
+    if blobs_dir.is_dir():
+        for dirpath, _, filenames in os.walk(blobs_dir):
+            for fn in filenames:
+                if not pp_sync.is_hex64(fn):
+                    continue
+                fp = Path(dirpath) / fn
+                if not fp.is_file() or fp.is_symlink():
+                    continue
+                st = fp.stat()
+                if fn in live:
+                    kept_blobs += 1
+                    kept_bytes += st.st_size
+                elif grace > 0 and (now - st.st_mtime) < grace:
+                    skipped_grace += 1
+                else:
+                    orphan_blobs += 1
+                    orphan_bytes += st.st_size
+                    if not dry_run:
+                        fp.unlink()
+                        deleted_blobs += 1
+                        freed_bytes += st.st_size
+
+    return {
+        "dry_run": bool(dry_run),
+        "retained_commits": int(reach.get("commits") or 0),
+        "kept_blobs": kept_blobs,
+        "kept_bytes": kept_bytes,
+        "orphan_blobs": orphan_blobs,
+        "orphan_bytes": orphan_bytes,
+        "deleted_blobs": deleted_blobs,
+        "freed_bytes": freed_bytes,
+        "skipped_grace_blobs": skipped_grace,
+    }
+
+
+def cmd_gc(args: argparse.Namespace) -> int:
+    ws = Path(args.workspace)
+    _, store = workspace_paths(ws)
+    state = pp_sync.load_state(store)
+    idx = load_drive_index(store)
+    user = str(idx.get("user") or state.get("user") or "admin")
+    device = str(idx.get("device") or socket.gethostname())
+    drive_root = f"data/u/{user}/drive"
+
+    remote_res: dict[str, Any] | None = None
+    if not args.local_only:
+        ns = argparse.Namespace(url=args.url, token=args.token)
+        url, token = pp_sync.resolve_url_and_token(ns, state)
+        blob_base = (getattr(args, "blob_url", "") or os.environ.get("PP_BLOB_URL") or str(state.get("blob_url") or "") or url).strip()
+        blob_client = BlobClient.probe(blob_base, token, allow_insecure_http=getattr(args, "allow_insecure_http", False))
+        if blob_client is not None:
+            remote_res = blob_client.gc(
+                dry_run=args.dry_run,
+                grace_seconds=args.grace_seconds,
+                empty_trash=args.empty_trash,
+                retention_days=args.retention_days,
+                keep_commits=args.keep_commits,
+                device=device,
+            )
+            # If remote history was pruned, pull the pruned head so local store matches cleanly
+            if not args.dry_run and (remote_res.get("prune") or {}).get("pruned_commits", 0) > 0:
+                new_head = str((remote_res.get("prune") or {}).get("head") or "")
+                if pp_sync.is_hex64(new_head):
+                    client = pp_sync.SyncClient(url, token, allow_insecure_http=getattr(args, "allow_insecure_http", False))
+                    pull_closure_chunks_only(store, client, drive_root, new_head)
+                    pp_sync.write_local_root(store, drive_root, new_head)
+                    tracked = dict(state.get("roots") or {})
+                    tracked[drive_root] = new_head
+                    state["roots"] = tracked
+                    pp_sync.save_state(store, state)
+                    idx["head"] = new_head
+                    save_drive_index(store, idx)
+    else:
+        keep_n = 1 if args.empty_trash else int(args.keep_commits)
+        min_ts = 0
+        if args.retention_days > 0:
+            min_ts = max(1, int(time.time()) - int(args.retention_days) * 86400)
+        if not args.dry_run and (keep_n > 0 or min_ts > 0):
+            tcvm_drive_call(store, {
+                "op": "prune",
+                "user": user,
+                "keep_commits": keep_n,
+                "min_ts": min_ts,
+                "device": device,
+            })
+
+    local_res = gc_local_blobs(store, user, dry_run=args.dry_run, grace_seconds=args.grace_seconds)
+    out = {"ok": True, "user": user, "dry_run": bool(args.dry_run), "remote": remote_res, "local": local_res}
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        tag = "DRY-RUN" if args.dry_run else "GC"
+        if remote_res is not None:
+            print(
+                f"Remote [{tag}] ({remote_res.get('backend')}): kept={remote_res['kept_blobs']} ({remote_res['kept_bytes']} B), "
+                f"deleted={remote_res['deleted_blobs']}, freed={remote_res['freed_bytes']} B, "
+                f"grace_skipped={remote_res['skipped_grace_blobs']}"
+            )
+        print(
+            f"Local  [{tag}]: kept={local_res['kept_blobs']} ({local_res['kept_bytes']} B), "
+            f"deleted={local_res['deleted_blobs']}, freed={local_res['freed_bytes']} B, "
+            f"grace_skipped={local_res['skipped_grace_blobs']}"
+        )
     return 0
 
 
@@ -803,6 +1302,7 @@ def main() -> int:
     pi.add_argument("workspace", help="Local workspace directory (creates Drive/ and .ppstore/)")
     pi.add_argument("--user", default="", help="Username (auto-discovered from token if omitted)")
     pi.add_argument("--token", default="", help="Bearer auth token")
+    pi.add_argument("--blob-url", default="", help="Optional separate blob gateway URL (defaults to remote_url)")
     pi.add_argument("--device", default="", help="Device name for commits & conflict copies")
     pi.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
     pi.add_argument("--json", action="store_true")
@@ -811,6 +1311,7 @@ def main() -> int:
     ps = sub.add_parser("sync", help="Bidirectional Dropbox sync with automatic 3-way Merkle merge")
     ps.add_argument("workspace", help="Local workspace directory")
     ps.add_argument("--url", default="")
+    ps.add_argument("--blob-url", default="", help="Optional separate blob gateway URL")
     ps.add_argument("--token", default="")
     ps.add_argument("--all-roots", action="store_true", help="Also pull other personal OS roots (notes, pads, branch)")
     ps.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
@@ -821,6 +1322,7 @@ def main() -> int:
     pw.add_argument("workspace")
     pw.add_argument("--interval", type=float, default=2.0)
     pw.add_argument("--url", default="")
+    pw.add_argument("--blob-url", default="")
     pw.add_argument("--token", default="")
     pw.add_argument("--all-roots", action="store_true")
     pw.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
@@ -837,10 +1339,26 @@ def main() -> int:
     pr.add_argument("commit", help="Full 64-hex commit hash from `pp-drive history`")
     pr.add_argument("--sync", action="store_true", help="Push rewind commit to remote immediately")
     pr.add_argument("--url", default="")
+    pr.add_argument("--blob-url", default="")
     pr.add_argument("--token", default="")
     pr.add_argument("--allow-insecure-http", action="store_true", help="Allow http:// to non-loopback remotes")
     pr.add_argument("--json", action="store_true")
     pr.set_defaults(func=cmd_rewind)
+
+    pgc = sub.add_parser("gc", help="Prune old Drive history (empty trash / retention days) and sweep orphaned raw blobs")
+    pgc.add_argument("workspace")
+    pgc.add_argument("--empty-trash", action="store_true", help="Drop all old deleted/overwritten versions (keep only live head)")
+    pgc.add_argument("--retention-days", type=int, default=0, help="Drop commits older than N days (e.g. 30)")
+    pgc.add_argument("--keep-commits", type=int, default=0, help="Keep at most N most recent commits")
+    pgc.add_argument("--grace-seconds", type=int, default=86400, help="Skip unreferenced blobs newer than N seconds (default 86400)")
+    pgc.add_argument("--dry-run", action="store_true", help="Preview reclaimable space without deleting anything")
+    pgc.add_argument("--local-only", action="store_true", help="Only prune/GC local .ppstore/blobs without contacting remote")
+    pgc.add_argument("--url", default="")
+    pgc.add_argument("--blob-url", default="")
+    pgc.add_argument("--token", default="")
+    pgc.add_argument("--allow-insecure-http", action="store_true")
+    pgc.add_argument("--json", action="store_true")
+    pgc.set_defaults(func=cmd_gc)
 
     pv = sub.add_parser("serve", help="Run your cloned Pricklypear OS locally offline")
     pv.add_argument("workspace")

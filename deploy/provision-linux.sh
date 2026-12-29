@@ -50,7 +50,10 @@ fi
 if ! id -u pricklypear-suite >/dev/null 2>&1; then
   useradd --system --no-create-home --home-dir /var/lib/pricklypear/suite --shell /usr/sbin/nologin pricklypear-suite
 fi
-mkdir -p /var/lib/pricklypear/store /var/lib/pricklypear/plugins /var/lib/pricklypear/suite /etc/pricklypear
+if ! id -u pricklypear-blobs >/dev/null 2>&1; then
+  useradd --system --no-create-home --home-dir /var/lib/pricklypear/blobs --shell /usr/sbin/nologin pricklypear-blobs
+fi
+mkdir -p /var/lib/pricklypear/store /var/lib/pricklypear/plugins /var/lib/pricklypear/suite /var/lib/pricklypear/blobs /etc/pricklypear
 chown root:root /etc/pricklypear
 chmod 0755 /etc/pricklypear
 chown pricklypear:pricklypear /var/lib/pricklypear
@@ -59,6 +62,8 @@ chown pricklypear:pricklypear /var/lib/pricklypear/store
 chmod 2770 /var/lib/pricklypear/store
 chown pricklypear-suite:pricklypear-suite /var/lib/pricklypear/suite
 chmod 0750 /var/lib/pricklypear/suite
+chown pricklypear-blobs:pricklypear-blobs /var/lib/pricklypear/blobs
+chmod 0750 /var/lib/pricklypear/blobs
 chown root:pricklypear /var/lib/pricklypear/plugins
 chmod 0750 /var/lib/pricklypear/plugins
 
@@ -73,10 +78,12 @@ REQUIRED_FILES=(
   bin/tcvm
   bin/pp-os-ctl
   bin/pp-erde-worker-run
+  bin/pp-blobd
   bin/seed-showcase.py
   deploy/Caddyfile
   deploy/bt-demo-swarm.py
   deploy/pricklypear-os.service
+  deploy/pricklypear-blobs.service
   deploy/pricklypear-erde-worker.service
   deploy/pricklypear-erde-worker.timer
   deploy/tuna-office.service
@@ -124,8 +131,10 @@ rm -rf "$PREV_DIR"
 install -m 0755 /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
 install -m 0755 /opt/pricklypear-os/bin/pp-os-ctl /usr/local/bin/pp-os-ctl
 install -m 0755 /opt/pricklypear-os/bin/pp-erde-worker-run /usr/local/bin/pp-erde-worker-run
+install -m 0755 /opt/pricklypear-os/bin/pp-blobd /usr/local/bin/pp-blobd
 install -m 0755 /opt/pricklypear-os/bin/seed-showcase.py /usr/local/bin/pp-seed-showcase
 install -m 0644 /opt/pricklypear-os/deploy/pricklypear-os.service /etc/systemd/system/pricklypear-os.service
+install -m 0644 /opt/pricklypear-os/deploy/pricklypear-blobs.service /etc/systemd/system/pricklypear-blobs.service
 install -m 0644 /opt/pricklypear-os/deploy/pricklypear-erde-worker.service /etc/systemd/system/pricklypear-erde-worker.service
 install -m 0644 /opt/pricklypear-os/deploy/pricklypear-erde-worker.timer /etc/systemd/system/pricklypear-erde-worker.timer
 install -m 0644 /opt/pricklypear-os/deploy/tuna-office.service /etc/systemd/system/tuna-office.service
@@ -152,6 +161,28 @@ EOF
 fi
 chown pricklypear-worker:root /etc/pricklypear/llm.env
 chmod 600 /etc/pricklypear/llm.env
+
+# Drive 1:1 raw blob storage config (0600 root:root; loaded by systemd for pricklypear-blobs ONLY)
+BLOBS_ENV="/etc/pricklypear/blobs.env"
+if [[ ! -f "$BLOBS_ENV" ]]; then
+  (
+    umask 077
+    cat > "$BLOBS_ENV" <<'EOF'
+# Pricklypear Drive 1:1 Raw Blob Storage (loaded by pricklypear-blobs.service ONLY).
+# Defaults to local disk (/var/lib/pricklypear/blobs) when PP_S3_* vars are empty.
+# Uncomment and fill in for DigitalOcean Spaces (keep CDN OFF, File Listing RESTRICTED):
+# PP_BLOB_BACKEND=s3
+# PP_S3_REGION=nyc3
+# PP_S3_ENDPOINT=https://nyc3.digitaloceanspaces.com
+# PP_S3_BUCKET=my-pricklypear-drive
+# PP_S3_ACCESS_KEY=
+# PP_S3_SECRET_KEY=
+# PP_BLOB_USER_QUOTA_BYTES=0
+EOF
+  )
+fi
+chown root:root "$BLOBS_ENV"
+chmod 600 "$BLOBS_ENV"
 
 # Showcase mail credentials: generated randomly (0600 root:root; loaded via systemd EnvironmentFile)
 MAIL_ENV="/etc/pricklypear/mail.env"
@@ -200,8 +231,8 @@ runuser -u pricklypear-suite -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/v
   /usr/local/bin/pp-seed-showcase pre
 
 systemctl daemon-reload
-systemctl enable pricklypear-os pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt caddy >/dev/null
-systemctl restart pricklypear-os pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt
+systemctl enable pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt caddy >/dev/null
+systemctl restart pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt
 for _ in $(seq 1 60); do
   if curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1; then
     break
@@ -219,7 +250,8 @@ curl -fsS -o /dev/null -w "office=%{http_code} " http://127.0.0.1:18081/
 curl -fsS -o /dev/null -w "forge=%{http_code} " http://127.0.0.1:18082/health
 curl -fsS -o /dev/null -w "mail=%{http_code} " http://127.0.0.1:18083/api/health
 curl -fsS -o /dev/null -w "music=%{http_code} " http://127.0.0.1:18084/
-curl -fsS -o /dev/null -w "bt=%{http_code}\n" http://127.0.0.1:18085/api/health
-ls -la /etc/pricklypear/vault.key /etc/pricklypear/vault.pub /etc/pricklypear/llm.env /etc/pricklypear/mail.env
-systemctl is-active pricklypear-os pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
+curl -fsS -o /dev/null -w "bt=%{http_code} " http://127.0.0.1:18085/api/health
+curl -fsS -o /dev/null -w "blobs=%{http_code}\n" http://127.0.0.1:18086/api/drive/blobs/health
+ls -la /etc/pricklypear/vault.key /etc/pricklypear/vault.pub /etc/pricklypear/llm.env /etc/pricklypear/mail.env /etc/pricklypear/blobs.env
+systemctl is-active pricklypear-os pricklypear-blobs pricklypear-erde-worker.timer tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
 echo "==> Pricklypear OS v0.7.0 + Filmstrip Batch 1 (6-App Showcase) + Universal Feedback Drawer is live!"

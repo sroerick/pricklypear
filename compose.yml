@@ -79,6 +79,57 @@ services:
     mem_limit: 512m
 
   # -------------------------------------------------------------------------
+  # Capability-Separated 1:1 Raw Blob Gateway (DigitalOcean Spaces / S3 / Local)
+  # Holds ONLY S3/Spaces credentials or /blobs volume; NEVER sees vault.key.
+  # -------------------------------------------------------------------------
+  pricklypear-blobs:
+    image: ${PP_IMAGE_BLOBS:-ghcr.io/sroerick/pricklypear:blobs}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: blobs
+    platform: linux/amd64
+    restart: unless-stopped
+    networks:
+      - core-net
+    ports:
+      - "${PP_BIND_ADDR:-127.0.0.1}:${PP_BLOB_PORT:-18086}:18086"
+    depends_on:
+      pricklypear:
+        condition: service_healthy
+    environment:
+      PP_CORE_URL: "http://pricklypear:18080"
+      PP_BLOB_BIND: "0.0.0.0"
+      PP_BLOB_PORT: "18086"
+      PP_BLOB_DIR: "/blobs"
+      PP_BLOB_BACKEND: "${PP_BLOB_BACKEND:-auto}"
+      PP_BLOB_CHUNK_SIZE: "${PP_BLOB_CHUNK_SIZE:-4194304}"
+      PP_BLOB_PRESIGN_TTL: "${PP_BLOB_PRESIGN_TTL:-900}"
+      PP_BLOB_USER_QUOTA_BYTES: "${PP_BLOB_USER_QUOTA_BYTES:-0}"
+      PP_S3_ENDPOINT: "${PP_S3_ENDPOINT:-}"
+      PP_S3_PUBLIC_ENDPOINT: "${PP_S3_PUBLIC_ENDPOINT:-}"
+      PP_S3_REGION: "${PP_S3_REGION:-}"
+      PP_S3_BUCKET: "${PP_S3_BUCKET:-}"
+      PP_S3_ACCESS_KEY: "${PP_S3_ACCESS_KEY:-}"
+      PP_S3_SECRET_KEY: "${PP_S3_SECRET_KEY:-}"
+      PP_S3_PREFIX: "${PP_S3_PREFIX:-}"
+      PP_S3_FORCE_PATH_STYLE: "${PP_S3_FORCE_PATH_STYLE:-}"
+    volumes:
+      - pricklypear-blobs:/blobs
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18086/api/drive/blobs/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
   # Opt-in Automatic HTTPS Reverse Proxy (--profile tls)
   # -------------------------------------------------------------------------
   caddy:
@@ -226,6 +277,7 @@ networks:
 
 volumes:
   pricklypear-data:
+  pricklypear-blobs:
   pricklypear-vault:
   suite-office:
   suite-forge:

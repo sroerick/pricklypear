@@ -25,6 +25,8 @@ import "core/json" [
 -- ============================================================================
 
 def pp_drive_chunk_size = 4096
+def pp_drive_max_blob_chunk_size = 67108864
+def pp_drive_max_blob_chunks = 65536
 def pp_drive_clock_root = "os/clock_ns"
 def pp_drive_max_depth = 64
 def pp_drive_max_entries = 50000
@@ -533,12 +535,107 @@ def store_read_file manifest_h =
       (match store_read_chunks chunks with
        | <"ok" | raw> -> <"ok" | raw, sz, digest, mime>
        | <"err" | e> -> <"err" | e>)
+  | <true, <"pp_drive_file_blob" | _, _, _, _, _>> -> <"err" | "external_blob">
   | _ -> <"err" | "not_a_file">
 
-def store_file_sha256 manifest_h =
+def store_read_manifest manifest_h =
   match prim("store.get", manifest_h) with
-  | <true, <"pp_drive_file" | _, digest, _, _>> -> digest
-  | _ -> ""
+  | <true, <"pp_drive_file" | sz, digest, mime, chunks>> ->
+      <"ok" | "inline", sz, digest, mime, pp_drive_chunk_size, chunks>
+  | <true, <"pp_drive_file_blob" | sz, digest, mime, csz, blobs>> ->
+      <"ok" | "blob", sz, digest, mime, csz, blobs>
+  | _ -> <"err" | "not_a_file">
+
+def store_file_meta manifest_h =
+  match prim("store.get", manifest_h) with
+  | <true, <"pp_drive_file" | _, digest, _, _>> -> <digest, "inline", pp_drive_chunk_size, []>
+  | <true, <"pp_drive_file_blob" | _, digest, _, csz, blobs>> -> <digest, "blob", csz, blobs>
+  | _ -> <"", "inline", pp_drive_chunk_size, []>
+
+def rec hset_mem key node =
+  match node with
+  | <> -> false
+  | <k, l, r> ->
+      let c = bytes_cmp key k in
+      cond
+      | c == 0 -> true
+      | c < 0 -> hset_mem key l
+      | _ -> hset_mem key r
+  | _ -> false
+
+def rec hset_add key node =
+  match node with
+  | <> -> <key, <>, <>>
+  | <k, l, r> ->
+      let c = bytes_cmp key k in
+      cond
+      | c == 0 -> node
+      | c < 0 -> <k, hset_add key l, r>
+      | _ -> <k, l, hset_add key r>
+  | _ -> node
+
+def rec hset_to_list node acc =
+  match node with
+  | <> -> acc
+  | <k, l, r> -> hset_to_list l (k :: hset_to_list r acc)
+  | _ -> acc
+
+def add_blob_list xs bset =
+  let rec go ys s =
+    match ys with
+    | [] -> s
+    | b :: tl -> go tl (hset_add b s)
+  in
+  go xs bset
+
+def rec collect_dir_blobs dir_h depth dset bset =
+  cond
+  | depth > pp_drive_max_depth -> <dset, bset>
+  | not (pp_drive_is_hex64 dir_h) -> <dset, bset>
+  | hset_mem dir_h dset -> <dset, bset>
+  | _ ->
+      let dset1 = hset_add dir_h dset in
+      let entries = load_dir_entries dir_h in
+      let rec walk xs ds bs =
+        match xs with
+        | [] -> <ds, bs>
+        | e :: tl ->
+            if entry_kind e == "dir" then
+              let <ds2, bs2> = collect_dir_blobs (entry_hash e) (depth + 1) ds bs in
+              walk tl ds2 bs2
+            else
+              let <_, stg, _, blobs> = store_file_meta (entry_hash e) in
+              let bs2 = if stg == "blob" then add_blob_list blobs bs else bs in
+              walk tl ds bs2
+      in
+      walk entries dset1 bset
+
+def expected_blob_count sz csz =
+  if sz == 0 then 0 else (sz + csz - 1) / csz
+
+def validate_blob_hashes blobs expected_cnt =
+  let rec go xs acc cnt =
+    match xs with
+    | [] ->
+        if cnt == expected_cnt then <"ok" | list_rev acc>
+        else <"err" | "blob_count_mismatch">
+    | h :: tl ->
+        cond
+        | cnt >= expected_cnt -> <"err" | "blob_count_mismatch">
+        | not (pp_drive_is_hex64 h) -> <"err" | "invalid_blob_hash">
+        | _ -> go tl (h :: acc) (cnt + 1)
+  in
+  go blobs [] 0
+
+def validate_blob_manifest sz digest csz blobs =
+  cond
+  | sz < 0 -> <"err" | "invalid_size">
+  | not (pp_drive_is_hex64 digest) -> <"err" | "invalid_sha256">
+  | csz <= 0 || csz > pp_drive_max_blob_chunk_size -> <"err" | "invalid_chunk_size">
+  | _ ->
+      let want = expected_blob_count sz csz in
+      if want > pp_drive_max_blob_chunks then <"err" | "too_many_blobs">
+      else validate_blob_hashes blobs want
 
 -- ============================================================================
 -- 4. Recursive Merkle Directory Mutations & Queries
@@ -615,13 +712,13 @@ def rec dir_flatten_rec prefix dir_h depth count acc =
           | _ ->
               let full = join_rel prefix nm in
               if entry_kind e == "dir" then
-                let a1 = <full, "dir", entry_hash e, 0, entry_mtime e, "inode/directory", ""> :: cur_acc in
+                let a1 = <full, "dir", entry_hash e, 0, entry_mtime e, "inode/directory", "", "inline", 0, []> :: cur_acc in
                 (match dir_flatten_rec full (entry_hash e) (depth + 1) (cur_cnt + 1) a1 with
                  | <"err" | err> -> <"err" | err>
                  | <"ok" | a2, c2> -> walk tl c2 a2)
               else
-                let sha = store_file_sha256 (entry_hash e) in
-                let a1 = <full, "file", entry_hash e, entry_size e, entry_mtime e, entry_mime e, sha> :: cur_acc in
+                let <sha, stg, csz, blobs> = store_file_meta (entry_hash e) in
+                let a1 = <full, "file", entry_hash e, entry_size e, entry_mtime e, entry_mime e, sha, stg, csz, blobs> :: cur_acc in
                 walk tl (cur_cnt + 1) a1
     in
     walk entries count acc
@@ -713,6 +810,23 @@ export def pp_drive_put_file_b64 user rel_path b64_str mime_opt device message =
   | <"err" | _> -> <"err" | "invalid_base64">
   | <"ok" | raw> -> pp_drive_put_file user rel_path raw mime_opt device message
 
+export def pp_drive_put_blob_manifest user rel_path sz raw_sha256 mime_opt chunk_size blobs device message =
+  let? segs = pp_drive_split_path rel_path in
+  if segs == [] then <"err" | "empty_path">
+  else
+    let fname = last_seg segs "file" in
+    let mime = sanitize_mime mime_opt (pp_drive_guess_mime fname) in
+    let dig = bytes_trim raw_sha256 in
+    let? valid_blobs = validate_blob_manifest sz dig chunk_size blobs in
+    let manifest_h = prim("store.put", <"pp_drive_file_blob" | sz, dig, mime, chunk_size, valid_blobs>) in
+    let dev = str_or_default device "web" in
+    let msg = str_or_default message ("put " ++ bytes_join "/" segs) in
+    match cas_commit_user user dev msg (fn dir_h ts ->
+      let leaf = <"pp_drive_entry" | fname, "file", manifest_h, sz, ts, mime> in
+      dir_put_entry_segs dir_h segs leaf ts) with
+    | <"err" | e> -> <"err" | e>
+    | <"ok" | commit_h, _dir_h, ts> -> <"ok" | commit_h, manifest_h, sz, dig, mime, ts>
+
 def mkdir_mutate segs dname empty_h dir_h ts =
   match dir_lookup_segs dir_h segs with
   | <"ok" | existing> ->
@@ -753,6 +867,23 @@ export def pp_drive_get_file user rel_path commit_opt =
           if entry_kind entry != "file" then <"err" | "is_a_directory">
           else store_read_file (entry_hash entry)
 
+export def pp_drive_get_file_manifest user rel_path commit_opt =
+  let? segs = pp_drive_split_path rel_path in
+  if segs == [] then <"err" | "is_a_directory">
+  else
+    match resolve_user_commit user commit_opt with
+    | <"err" | e> -> <"err" | e>
+    | <"ok" | head_h, dir_h> ->
+        if dir_h == "" then <"err" | "not_found">
+        else
+          let? entry = dir_lookup_segs dir_h segs in
+          if entry_kind entry != "file" then <"err" | "is_a_directory">
+          else
+            match store_read_manifest (entry_hash entry) with
+            | <"err" | e> -> <"err" | e>
+            | <"ok" | stg, sz, dig, mm, csz, blobs> ->
+                <"ok" | head_h, bytes_join "/" segs, entry_hash entry, stg, sz, dig, mm, csz, blobs>
+
 export def pp_drive_list_dir user rel_path commit_opt =
   let? segs = pp_drive_split_path rel_path in
   match resolve_user_commit user commit_opt with
@@ -792,6 +923,105 @@ export def pp_drive_rewind user target_commit_h device =
         let dev = str_or_default device "web" in
         let short_h = bytes_slice target_commit_h 0 12 in
         cas_commit_user user dev ("rewind to " ++ short_h) (fn _cur_dir _ts -> <"ok" | target_dir_h>)
+
+-- Prune commit history past retention policy (keep_commits >= 1 and/or ts >= min_ts).
+-- Always retains the live head commit so current files are never affected.
+-- Truncating prev_hash on the oldest retained commit ensures Rewind never points to GC'd blobs.
+def collect_chain_from head_h max_walk =
+  let rec go cur left acc =
+    if cur == "" || left <= 0 then list_rev acc
+    else
+      match load_commit cur with
+      | <"some" | prev_h, ts, dev, msg, dir_h> ->
+          go prev_h (left - 1) (<cur, prev_h, ts, dev, msg, dir_h> :: acc)
+      | _ -> list_rev acc
+  in
+  go head_h max_walk []
+
+def select_retained_commits chain keep_commits min_ts =
+  let rec go xs idx acc =
+    match xs with
+    | [] -> list_rev acc
+    | c :: tl ->
+        match c with
+        | <_h, _prev, ts, _dev, _msg, _dh> ->
+            let must_keep = idx == 0 in
+            let within_cnt = keep_commits <= 0 || idx < keep_commits in
+            let within_age = min_ts <= 0 || ts >= min_ts in
+            if must_keep || (within_cnt && within_age) then
+              go tl (idx + 1) (c :: acc)
+            else
+              list_rev acc
+        | _ -> list_rev acc
+  in
+  go chain 0 []
+
+def relink_retained_chain kept_newest_first =
+  let oldest_first = list_rev kept_newest_first in
+  let rec go xs prev_h =
+    match xs with
+    | [] -> prev_h
+    | c :: tl ->
+        match c with
+        | <_old_h, _, ts, dev, msg, dir_h> ->
+            let nh = prim("store.put", <"pp_drive_commit" | prev_h, ts, dev, msg, dir_h>) in
+            go tl nh
+        | _ -> prev_h
+  in
+  go oldest_first ""
+
+export def pp_drive_prune_history user keep_commits min_ts device =
+  let root = pp_drive_root_for user in
+  let rec retry n =
+    if n <= 0 then <"err" | "cas_conflict">
+    else
+      let prev_opt = prim("store.get_root", root) in
+      match prev_opt with
+      | <true, head_h> ->
+          let chain = collect_chain_from head_h pp_drive_max_ancestry in
+          let total = list_len chain in
+          if total == 0 then <"ok" | head_h, 0, 0>
+          else
+            let kept = select_retained_commits chain keep_commits min_ts in
+            let kept_n = list_len kept in
+            let pruned_n = total - kept_n in
+            if pruned_n <= 0 then <"ok" | head_h, 0, kept_n>
+            else
+              let new_head =
+                if kept_n == 1 then
+                  match kept with
+                  | <_, _, _old_ts, _old_dev, _old_msg, dir_h> :: _ ->
+                      let ts = next_ts <> in
+                      let dev = str_or_default device "gc" in
+                      prim("store.put", <"pp_drive_commit" | "", ts, dev, "empty trash (history squashed)", dir_h>)
+                  | _ -> head_h
+                else relink_retained_chain kept
+              in
+              if prim("store.cas_root", root, prev_opt, new_head) then
+                <"ok" | new_head, pruned_n, kept_n>
+              else retry (n - 1)
+      | _ -> <"ok" | "", 0, 0>
+  in
+  retry 8
+
+export def pp_drive_reachable_blobs user max_commits =
+  let lim = if max_commits <= 0 || max_commits > pp_drive_max_ancestry then pp_drive_max_ancestry else max_commits in
+  match load_user_head user with
+  | <"none" |> -> <"ok" | "", 0, []>
+  | <"some" | head_h, _, _, _, _, _> ->
+      let chain = collect_chain_from head_h lim in
+      let rec walk xs dset bset =
+        match xs with
+        | [] -> hset_to_list bset []
+        | c :: tl ->
+            match c with
+            | <_, _, _, _, _, dir_h> ->
+                let <d2, b2> = collect_dir_blobs dir_h 0 dset bset in
+                walk tl d2 b2
+            | _ -> walk tl dset bset
+      in
+      let blobs = walk chain <> <> in
+      <"ok" | head_h, list_len chain, blobs>
 
 def dir_of_commit ch =
   match load_commit ch with
@@ -869,18 +1099,57 @@ export def pp_drive_history_json user limit =
     <"commits", jarr (list_map commit_to_json items)>
   ]
 
+export def pp_drive_reachable_blobs_json user max_commits =
+  match pp_drive_reachable_blobs user max_commits with
+  | <"err" | e> -> jobj [<"ok", jbool false>; <"error", jstr e>]
+  | <"ok" | head_h, commit_cnt, blobs> ->
+      jobj [
+        <"ok", jbool true>;
+        <"user", jstr user>;
+        <"root", jstr (pp_drive_root_for user)>;
+        <"head", jstr head_h>;
+        <"commits", jint commit_cnt>;
+        <"blob_count", jint (list_len blobs)>;
+        <"blobs", jarr (list_map jstr blobs)>
+      ]
+
+export def pp_drive_manifest_json user rel_path commit_opt =
+  match pp_drive_get_file_manifest user rel_path commit_opt with
+  | <"err" | e> -> jobj [<"ok", jbool false>; <"error", jstr e>]
+  | <"ok" | head_h, norm_p, mh, stg, sz, dig, mm, csz, blobs> ->
+      jobj [
+        <"ok", jbool true>;
+        <"root", jstr (pp_drive_root_for user)>;
+        <"head", jstr head_h>;
+        <"path", jstr norm_p>;
+        <"manifest", jstr mh>;
+        <"storage", jstr stg>;
+        <"size", jint sz>;
+        <"sha256", jstr dig>;
+        <"mime", jstr mm>;
+        <"chunk_size", jint csz>;
+        <"blobs", jarr (list_map jstr blobs)>
+      ]
+
 def manifest_item_to_json item =
   match item with
-  | <p, k, h, sz, mt, mm, sha> ->
-      jobj [
+  | <p, k, h, sz, mt, mm, sha, stg, csz, blobs> ->
+      let base_fields = [
         <"path", jstr p>;
         <"kind", jstr k>;
         <"hash", jstr h>;
         <"size", jint sz>;
         <"mtime", jint mt>;
         <"mime", jstr mm>;
-        <"sha256", jstr sha>
-      ]
+        <"sha256", jstr sha>;
+        <"storage", jstr stg>
+      ] in
+      if stg == "blob" then
+        jobj (list_append base_fields [
+          <"chunk_size", jint csz>;
+          <"blobs", jarr (list_map jstr blobs)>
+        ])
+      else jobj base_fields
   | _ -> jobj []
 
 def tree_manifest_json user commit_opt =
@@ -933,6 +1202,29 @@ def stage_put_manifest op segs =
       let mh = prim("store.put", <"pp_drive_file" | sz, digest, mime, chunks>) in
       <"ok" | <"put", segs, fname, mh, sz, mime>>
 
+def extract_json_str_list js =
+  let rec go xs acc =
+    match xs with
+    | [] -> <"ok" | list_rev acc>
+    | j :: tl ->
+        (match json_as_str j with
+         | <"some" | s> -> go tl (s :: acc)
+         | _ -> <"err" | "invalid_blob_hash">)
+  in
+  go js []
+
+def stage_put_blob_manifest op segs =
+  let fname = last_seg segs "file" in
+  let mime = sanitize_mime (jstr_or "mime" op "") (pp_drive_guess_mime fname) in
+  let sz = jint_or "size" op (-1) in
+  let digest = bytes_trim (jstr_or "sha256" op "") in
+  let csz = jint_or "chunk_size" op 4194304 in
+  let blob_js = match jget_arr "blobs" op with | <"some" | xs> -> xs | _ -> [] in
+  let? raw_blobs = extract_json_str_list blob_js in
+  let? valid_blobs = validate_blob_manifest sz digest csz raw_blobs in
+  let mh = prim("store.put", <"pp_drive_file_blob" | sz, digest, mime, csz, valid_blobs>) in
+  <"ok" | <"put", segs, fname, mh, sz, mime>>
+
 def stage_one_op op =
   let action = jstr_or "op" op "" in
   let rel = jstr_or "path" op "" in
@@ -950,6 +1242,7 @@ def stage_one_op op =
              let <mh, sz, _dig> = store_write_file raw mime in
              <"ok" | <"put", segs, fname, mh, sz, mime>>)
     | "put_manifest" -> stage_put_manifest op segs
+    | "put_blob_manifest" -> stage_put_blob_manifest op segs
     | "delete" -> <"ok" | <"del", segs>>
     | "mkdir" -> <"ok" | <"mkdir", segs, last_seg segs "dir", store_empty_dir <>>>
     | _ -> <"err" | "unknown_batch_op">
@@ -1008,6 +1301,23 @@ export def pp_drive_cli_call json_arg =
       match op with
       | "list" -> json_encode (pp_drive_list_json user path commit_opt)
       | "tree_manifest" -> json_encode (tree_manifest_json user commit_opt)
+      | "get_manifest" -> json_encode (pp_drive_manifest_json user path commit_opt)
+      | "put_blob_manifest" ->
+          let sz = jint_or "size" doc (-1) in
+          let dig = jstr_or "sha256" doc "" in
+          let mime = jstr_or "mime" doc "" in
+          let csz = jint_or "chunk_size" doc 4194304 in
+          let blob_js = match jget_arr "blobs" doc with | <"some" | xs> -> xs | _ -> [] in
+          (match extract_json_str_list blob_js with
+           | <"err" | e> -> cli_err e
+           | <"ok" | blobs> ->
+               (match pp_drive_put_blob_manifest user path sz dig mime csz blobs device message with
+                | <"ok" | ch, mh, s2, d2, mm, ts> ->
+                    json_encode (jobj [
+                      <"ok", jbool true>; <"commit", jstr ch>; <"manifest", jstr mh>;
+                      <"size", jint s2>; <"sha256", jstr d2>; <"mime", jstr mm>; <"ts", jint ts>
+                    ])
+                | <"err" | e> -> cli_err e))
       | "put_b64" ->
           let b64 = strip_b64_ws (jstr_or "content_b64" doc "") in
           let mime = jstr_or "mime" doc "" in
@@ -1032,6 +1342,19 @@ export def pp_drive_cli_call json_arg =
       | "delete" -> cli_commit_res (pp_drive_delete user path device message)
       | "mkdir" -> cli_commit_res (pp_drive_mkdir user path device message)
       | "history" -> json_encode (pp_drive_history_json user (jint_or "limit" doc 30))
+      | "reachable_blobs" -> json_encode (pp_drive_reachable_blobs_json user (jint_or "max_commits" doc pp_drive_max_ancestry))
+      | "prune" ->
+          let keep_n = jint_or "keep_commits" doc 0 in
+          let min_ts = jint_or "min_ts" doc 0 in
+          (match pp_drive_prune_history user keep_n min_ts device with
+           | <"ok" | nh, pruned_n, kept_n> ->
+               json_encode (jobj [
+                 <"ok", jbool true>;
+                 <"head", jstr nh>;
+                 <"pruned_commits", jint pruned_n>;
+                 <"kept_commits", jint kept_n>
+               ])
+           | <"err" | e> -> cli_err e)
       | "rewind" -> cli_commit_res (pp_drive_rewind user (jstr_or "target" doc "") device)
       | "merge_3way" ->
           let base_h = jstr_or "base" doc "" in
@@ -1137,9 +1460,51 @@ spec pp_drive_norm_path
   accept "pure 3-way merge terminates and merges trailing names and empty base/local cleanly" =
     test_merge_trailing_and_empty <>
 
+def test_store_blob_manifests _ =
+  let b1 = bytes_sha256 "chunk-one" in
+  let b2 = bytes_sha256 "chunk-two" in
+  let fsha = bytes_sha256 "chunk-onechunk-two" in
+  let ok_put = match pp_drive_put_blob_manifest "alice" "video/clip.mp4" 5000000 fsha "video/mp4" 4194304 [b1; b2] "laptop" "upload clip" with
+    | <"ok" | _ch, _mh, sz, dig, mm, _ts> -> sz == 5000000 && dig == fsha && mm == "video/mp4"
+    | _ -> false
+  in
+  let ok_ext = pp_drive_get_file "alice" "video/clip.mp4" "" == <"err" | "external_blob"> in
+  let ok_man = match pp_drive_get_file_manifest "alice" "video/clip.mp4" "" with
+    | <"ok" | _, p, _, stg, sz, dig, mm, csz, bs> ->
+        p == "video/clip.mp4" && stg == "blob" && sz == 5000000 && dig == fsha && mm == "video/mp4" && csz == 4194304 && list_len bs == 2
+    | _ -> false
+  in
+  let ok_bad_cnt = pp_drive_put_blob_manifest "alice" "video/bad.mp4" 5000000 fsha "" 4194304 [b1] "laptop" "bad" == <"err" | "blob_count_mismatch"> in
+  let ok_bad_hex = pp_drive_put_blob_manifest "alice" "video/bad2.mp4" 10 fsha "" 4194304 ["not-hex"] "laptop" "bad" == <"err" | "invalid_blob_hash"> in
+  let ok_empty = match pp_drive_put_blob_manifest "alice" "video/empty.bin" 0 (bytes_sha256 "") "" 4194304 [] "laptop" "empty" with
+    | <"ok" | _, _, sz, _, _, _> -> sz == 0
+    | _ -> false
+  in
+  let ok_del = match pp_drive_delete "alice" "video/clip.mp4" "laptop" "delete clip" with
+    | <"ok" | _, _, _> -> true
+    | _ -> false
+  in
+  -- Before prune: clip.mp4's blobs b1,b2 are still reachable in history (for Rewind)
+  let ok_reach_before = match pp_drive_reachable_blobs "alice" 100 with
+    | <"ok" | _, cc, bs> -> cc >= 3 && list_len bs == 2
+    | _ -> false
+  in
+  -- After squash (keep_commits=1): deleted clip.mp4's blobs are no longer reachable!
+  let ok_prune = match pp_drive_prune_history "alice" 1 0 "gc" with
+    | <"ok" | _, pruned, kept> -> pruned >= 2 && kept == 1
+    | _ -> false
+  in
+  let ok_reach_after = match pp_drive_reachable_blobs "alice" 100 with
+    | <"ok" | _, cc, bs> -> cc == 1 && list_len bs == 0
+    | _ -> false
+  in
+  ok_put && ok_ext && ok_man && ok_bad_cnt && ok_bad_hex && ok_empty && ok_del && ok_reach_before && ok_prune && ok_reach_after
+
 spec pp_drive_list_dir
-  "Store-backed Drive listing, MIME sanitization, parent_is_file protection, and cross-tenant commit isolation."
+  "Store-backed Drive listing, MIME sanitization, parent_is_file protection, blob manifests, and cross-tenant commit isolation."
   status implemented
   caps [store]
   accept [store] "lists non-empty Drive, blocks cross-tenant commit IDOR, rejects parent_is_file, and sanitizes MIME" =
     test_store_list_and_idor <>
+  accept [store] "stores and validates 1:1 external blob manifests cleanly" =
+    test_store_blob_manifests <>

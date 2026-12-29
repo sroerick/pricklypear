@@ -1,0 +1,50 @@
+[Unit]
+Description=Pricklypear Drive 1:1 Raw Blob Gateway (DigitalOcean Spaces / S3 / Local)
+After=network-online.target pricklypear-os.service
+Wants=network-online.target pricklypear-os.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=pricklypear-blobs
+Group=pricklypear-blobs
+UMask=0027
+WorkingDirectory=/var/lib/pricklypear/blobs
+Environment=PP_CORE_URL=http://127.0.0.1:18080
+Environment=PP_BLOB_BIND=127.0.0.1
+Environment=PP_BLOB_PORT=18086
+Environment=PP_BLOB_DIR=/var/lib/pricklypear/blobs
+Environment=PP_BLOB_BACKEND=auto
+EnvironmentFile=-/etc/pricklypear/blobs.env
+ExecStart=/usr/bin/python3 /usr/local/bin/pp-blobd
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=65536
+TasksMax=128
+MemoryMax=256M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+ReadWritePaths=/var/lib/pricklypear/blobs
+InaccessiblePaths=/etc/pricklypear /var/lib/pricklypear/store /var/lib/pricklypear/suite
+
+[Install]
+WantedBy=multi-user.target

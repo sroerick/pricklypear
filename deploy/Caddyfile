@@ -1,8 +1,5 @@
 (pp_app_routes) {
 	encode gzip zstd
-	request_body {
-		max_size 25MB
-	}
 	request_header -X-Pricklypear-User
 	request_header -X-Pricklypear-Admin
 	@shutdown path_regexp shutdown (?i)^/(_?shutdown)(/|$)
@@ -142,8 +139,20 @@
 		}
 	}
 
+	# --- Drive 1:1 Raw Blob Gateway (DigitalOcean Spaces / S3 / Local) ---
+	@drive_blobs path /api/drive/blobs/*
+	handle @drive_blobs {
+		reverse_proxy 127.0.0.1:18086 {
+			header_up X-Real-IP {remote_host}
+			flush_interval -1
+		}
+	}
+
 	# --- Default: Pricklypear OS (Filmstrip, Finance, Habitat, Feedback, Erde, RPC) ---
 	handle {
+		request_body {
+			max_size 25MB
+		}
 		reverse_proxy 127.0.0.1:18080 {
 			header_up X-Real-IP {remote_host}
 		}

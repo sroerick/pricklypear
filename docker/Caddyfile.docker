@@ -1,8 +1,5 @@
 (pp_security) {
 	encode gzip zstd
-	request_body {
-		max_size 25MB
-	}
 	request_header -X-Pricklypear-User
 	request_header -X-Pricklypear-Admin
 	@shutdown path_regexp shutdown (?i)^/(_?shutdown)(/|$)
@@ -31,8 +28,20 @@
 
 {$PP_CADDY_SITE::80} {
 	import pp_security
-	reverse_proxy pricklypear:18080 {
-		header_up X-Real-IP {remote_host}
+	@drive_blobs path /api/drive/blobs/*
+	handle @drive_blobs {
+		reverse_proxy pricklypear-blobs:18086 {
+			header_up X-Real-IP {remote_host}
+			flush_interval -1
+		}
+	}
+	handle {
+		request_body {
+			max_size 25MB
+		}
+		reverse_proxy pricklypear:18080 {
+			header_up X-Real-IP {remote_host}
+		}
 	}
 }
 

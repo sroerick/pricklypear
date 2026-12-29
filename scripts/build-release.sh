@@ -34,10 +34,11 @@ TCVM_BIN="$(pick_file "$TUNA_NATIVE/bin/tcvm" "$VENDOR/bin/tcvm")"
 install -m 0755 "$TCVM_BIN" "$STAGE/bin/tcvm"
 install -m 0755 "$ROOT/deploy/pp-os-ctl" "$STAGE/bin/pp-os-ctl"
 install -m 0755 "$ROOT/deploy/pp-erde-worker-run" "$STAGE/bin/pp-erde-worker-run"
+install -m 0755 "$ROOT/deploy/pp-blobd" "$STAGE/bin/pp-blobd"
 install -m 0755 "$ROOT/deploy/seed-showcase.py" "$STAGE/bin/seed-showcase.py"
 
 echo "==> Packaging deploy configs and systemd units..."
-for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-erde-worker.service pricklypear-erde-worker.timer \
+for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-blobs.service pricklypear-erde-worker.service pricklypear-erde-worker.timer \
          tuna-office.service tuna-git.service tuna-maild.service tuna-music.service tuna-bt.service tuna-bt-demo.service; do
   install -m 0644 "$ROOT/deploy/$f" "$STAGE/deploy/$f"
 done

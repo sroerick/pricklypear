@@ -359,6 +359,7 @@ def extract_node_step self_h t rest visited found acc =
 export def pp_cas_sync_extract_refs root_tree =
   match root_tree with
   | <"pp_drive_chunk" | _> -> []
+  | <"pp_drive_file_blob" | _, _, _, _, _> -> []
   | <"pp_blob" | _, _> -> []
   | _ ->
       let self_h = prim("tree.hash", root_tree) in

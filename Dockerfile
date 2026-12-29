@@ -84,7 +84,40 @@ WORKDIR /data
 ENTRYPOINT ["/usr/local/bin/entrypoint-worker.sh"]
 
 # ---------------------------------------------------------------------------
-# 3. Opt-In Showcase Apps Container (Office, Forge, Mail, Music, BitTorrent)
+# 3. Capability-Separated 1:1 Raw Blob Gateway (DigitalOcean Spaces / S3 / Local)
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS blobs
+LABEL org.opencontainers.image.title="Pricklypear OS Blob Gateway" \
+      org.opencontainers.image.description="Capability-separated 1:1 raw blob sidecar (DigitalOcean Spaces / S3 / R2 / B2 / Local)" \
+      org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
+
+RUN apk add --no-cache ca-certificates curl python3 \
+ && addgroup -g 1002 pricklypear-blobs \
+ && adduser -D -u 1002 -G pricklypear-blobs -h /blobs -s /sbin/nologin pricklypear-blobs \
+ && mkdir -p /blobs \
+ && chown -R pricklypear-blobs:pricklypear-blobs /blobs
+
+COPY --from=extract /opt/pricklypear-os/bin/pp-blobd /usr/local/bin/pp-blobd
+RUN chmod 0755 /usr/local/bin/pp-blobd
+
+ENV PP_CORE_URL=http://pricklypear:18080 \
+    PP_BLOB_BIND=0.0.0.0 \
+    PP_BLOB_PORT=18086 \
+    PP_BLOB_DIR=/blobs \
+    PP_BLOB_BACKEND=auto
+
+EXPOSE 18086
+VOLUME ["/blobs"]
+USER pricklypear-blobs:pricklypear-blobs
+WORKDIR /blobs
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
+  CMD curl -fsS http://127.0.0.1:${PP_BLOB_PORT}/api/drive/blobs/health >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/bin/python3", "/usr/local/bin/pp-blobd"]
+
+# ---------------------------------------------------------------------------
+# 4. Opt-In Showcase Apps Container (Office, Forge, Mail, Music, BitTorrent)
 # ---------------------------------------------------------------------------
 FROM alpine:3.21 AS showcase
 LABEL org.opencontainers.image.title="Pricklypear OS Showcase Suite" \

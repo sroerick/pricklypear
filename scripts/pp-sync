@@ -297,15 +297,35 @@ def verify_and_inspect_tpk3(raw: bytes) -> tuple[str, list[str]]:
                 break
             shift += 1
             cur = ref_b[cur]
-        if ok and _is_hex_lower_byte(acc):
+        if ok:
             byte_val[nid] = acc
+
+    # O(1) short-circuit for leaf chunks & external blob manifests (whose hex64s are raw blob hashes, not CAS objects)
+    if tags[root_id] == 2:
+        tag_cur = ref_a[root_id]
+        tag_buf = bytearray()
+        while tag_cur != 0 and len(tag_buf) < 32:
+            if tags[tag_cur] != 2:
+                tag_buf.clear()
+                break
+            bv = byte_val[ref_a[tag_cur]]
+            if bv < 0:
+                tag_buf.clear()
+                break
+            tag_buf.append(bv)
+            tag_cur = ref_b[tag_cur]
+        if tag_cur == 0 and bytes(tag_buf) in (b"pp_drive_chunk", b"pp_drive_file_blob", b"pp_blob"):
+            return actual.hex(), []
 
     # Extract 64-byte lowercase-hex byte strings (Fork(b0, Fork(b1, ... Leaf)))
     self_hex = actual.hex()
     refs_set: set[str] = set()
     refs_out: list[str] = []
     for nid in range(1, ncount + 1):
-        if tags[nid] != 2 or byte_val[ref_a[nid]] < 0:
+        if tags[nid] != 2:
+            continue
+        first_bv = byte_val[ref_a[nid]]
+        if first_bv < 0 or not _is_hex_lower_byte(first_bv):
             continue
         cur = nid
         chars = bytearray()
@@ -313,7 +333,7 @@ def verify_and_inspect_tpk3(raw: bytes) -> tuple[str, list[str]]:
             if tags[cur] != 2:
                 break
             bv = byte_val[ref_a[cur]]
-            if bv < 0:
+            if bv < 0 or not _is_hex_lower_byte(bv):
                 break
             chars.append(bv)
             cur = ref_b[cur]
@@ -963,6 +983,26 @@ def cmd_graduate(args: argparse.Namespace) -> int:
             write_local_root(dest_store, rname, h)
             kept_roots.append(rname)
 
+    # Copy verified 1:1 raw Drive blobs if present in `<src_store>/blobs/`
+    copied_blobs = 0
+    src_blobs_dir = src_store / "blobs"
+    dest_blobs_dir = out_dir / "blobs"
+    if src_blobs_dir.is_dir():
+        for dirpath, _, filenames in os.walk(src_blobs_dir):
+            for fn in sorted(filenames):
+                if not is_hex64(fn):
+                    continue
+                src_f = Path(dirpath) / fn
+                if not src_f.is_file() or src_f.is_symlink():
+                    continue
+                raw_b = src_f.read_bytes()
+                if hashlib.sha256(raw_b).hexdigest() != fn:
+                    raise RuntimeError(f"Corrupt local raw blob {fn} in {src_f}")
+                dst_f = dest_blobs_dir / "u" / user / "blobs" / fn[:2] / fn
+                if not dst_f.exists():
+                    atomic_write_bytes(dst_f, raw_b, mode=0o640)
+                    copied_blobs += 1
+
     # Ensure OS image (`system/main`) is present in the graduated store.
     if read_local_root(dest_store, "system/main") is None:
         subprocess.run(
@@ -1009,6 +1049,13 @@ def cmd_graduate(args: argparse.Namespace) -> int:
         f"PP_ADMIN_PASS={password}\n"
         f"PP_PORT={port}\n"
         + (f"PP_DOMAIN={domain}\n" if domain else "# PP_DOMAIN=me.example.com\n")
+        + "# Optional DigitalOcean Spaces / S3 / R2 / B2 backend for 1:1 Drive blobs:\n"
+        + "# PP_BLOB_BACKEND=s3\n"
+        + "# PP_S3_REGION=nyc3\n"
+        + "# PP_S3_ENDPOINT=https://nyc3.digitaloceanspaces.com\n"
+        + "# PP_S3_BUCKET=my-pricklypear-drive\n"
+        + "# PP_S3_ACCESS_KEY=\n"
+        + "# PP_S3_SECRET_KEY=\n"
     )
     atomic_write_bytes(out_dir / ".env", env_text.encode("utf-8"), mode=0o600)
 
@@ -1026,6 +1073,23 @@ services:
       PP_ADMIN_USER: "${{PP_ADMIN_USER:-{user}}}"
       PP_ADMIN_PASS: "${{PP_ADMIN_PASS}}"
       PP_DOMAIN: "${{PP_DOMAIN:-}}"
+
+  pricklypear-blobs:
+    image: ghcr.io/sroerick/pricklypear:blobs
+    restart: unless-stopped
+    volumes:
+      - ./blobs:/blobs
+    environment:
+      PP_CORE_URL: "http://pricklypear:18080"
+      PP_BLOB_BACKEND: "${{PP_BLOB_BACKEND:-auto}}"
+      PP_BLOB_DIR: "/blobs"
+      PP_S3_ENDPOINT: "${{PP_S3_ENDPOINT:-}}"
+      PP_S3_REGION: "${{PP_S3_REGION:-}}"
+      PP_S3_BUCKET: "${{PP_S3_BUCKET:-}}"
+      PP_S3_ACCESS_KEY: "${{PP_S3_ACCESS_KEY:-}}"
+      PP_S3_SECRET_KEY: "${{PP_S3_SECRET_KEY:-}}"
+    depends_on:
+      - pricklypear
 
   erde-worker:
     image: ghcr.io/sroerick/pricklypear:worker
@@ -1087,8 +1151,10 @@ Credentials are saved (mode 0600) in `admin.credentials`.
         "user": user,
         "out_dir": str(out_dir),
         "store": str(dest_store),
+        "blobs_dir": str(dest_blobs_dir),
         "kept_roots": kept_roots,
         "copied_chunks": len(copied_chunks),
+        "copied_blobs": copied_blobs,
         "credentials": str(creds_path),
         "vault_key": str(vault_key),
         "domain": domain,
@@ -1101,6 +1167,8 @@ Credentials are saved (mode 0600) in `admin.credentials`.
         print(f"Graduated sovereign Pricklypear OS for '{user}' -> {out_dir}")
         print(f"  roots:       {len(kept_roots)} ({', '.join(kept_roots)})")
         print(f"  chunks:      {len(copied_chunks)} verified Merkle chunks")
+        if copied_blobs:
+            print(f"  raw blobs:   {copied_blobs} verified 1:1 raw blobs")
         print(f"  credentials: {creds_path} (0600)")
         print(f"  vault key:   {vault_key} (0600, fresh X25519 keypair)")
         if repointed:

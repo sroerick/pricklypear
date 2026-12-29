@@ -22,7 +22,7 @@ import "core/std" [
 ]
 import "core/json" [
   json_parse, json_encode, json_get, json_as_str, json_as_arr,
-  jobj, jstr, jint, jbool, jnull, jarr, jget_str, jget_int, jget_bool
+  jobj, jstr, jint, jbool, jnull, jarr, jget_str, jget_int, jget_bool, jget_arr
 ]
 import "pkg/tcvm_pricklypear" [
   tcvm_pricklypear_boot,
@@ -100,14 +100,18 @@ import "pkg/pp_drive" [
   pp_drive_norm_path,
   pp_drive_put_file,
   pp_drive_put_file_b64,
+  pp_drive_put_blob_manifest,
   pp_drive_mkdir,
   pp_drive_delete,
   pp_drive_get_file,
   pp_drive_list_dir,
   pp_drive_history,
   pp_drive_rewind,
+  pp_drive_prune_history,
   pp_drive_list_json,
-  pp_drive_history_json
+  pp_drive_history_json,
+  pp_drive_manifest_json,
+  pp_drive_reachable_blobs_json
 ]
 import "pkg/pp_htmx" [
   pp_htmx_version,
@@ -4097,6 +4101,20 @@ def pp_os_drive_url_enc s =
 def pp_os_drive_js =
   bytes_join "\n" [
     "(function(){";
+    "  function csrfHeaders(extra){";
+    "    var h = Object.assign({}, extra || {});";
+    "    var cm = document.querySelector('meta[name=\"pp-csrf\"]');";
+    "    if (cm && cm.content) h['X-CSRF-Token'] = cm.content;";
+    "    return h;";
+    "  }";
+    "  function uploadLegacy(file, rel){";
+    "    var r = new FileReader();";
+    "    r.onload = function(){";
+    "      var b64 = String(r.result || '').split(',')[1] || '';";
+    "      fetch('/api/drive/file', {method: 'POST', credentials: 'same-origin', headers: csrfHeaders({'Content-Type': 'application/json'}), body: JSON.stringify({path: rel, content_b64: b64, mime: file.type || '', device: 'web'})}).then(function(){ window.location.reload(); });";
+    "    };";
+    "    r.readAsDataURL(file);";
+    "  }";
     "  document.addEventListener('change', function(e){";
     "    var fi = e.target;";
     "    if (!fi || fi.id !== 'pp-drive-file') return;";
@@ -4110,19 +4128,22 @@ def pp_os_drive_js =
     "    var fn = document.getElementById('pp-drive-fname');";
     "    if (!fi || !fi.files || !fi.files[0]) return;";
     "    e.preventDefault();";
-    "    var file = fi.files[0], r = new FileReader();";
-    "    r.onload = function(){";
-    "      var b64 = String(r.result || '').split(',')[1] || '';";
-    "      var dirEl = f.querySelector('input[name=dir]');";
-    "      var dir = dirEl ? dirEl.value : '';";
-    "      var name = (fn && fn.value) || file.name;";
-    "      var rel = dir ? (dir + '/' + name) : name;";
-    "      var hdrs = {'Content-Type': 'application/json'};";
-    "      var cm = document.querySelector('meta[name=\"pp-csrf\"]');";
-    "      if (cm && cm.content) hdrs['X-CSRF-Token'] = cm.content;";
-    "      fetch('/api/drive/file', {method: 'POST', credentials: 'same-origin', headers: hdrs, body: JSON.stringify({path: rel, content_b64: b64, mime: file.type || '', device: 'web'})}).then(function(){ window.location.reload(); });";
-    "    };";
-    "    r.readAsDataURL(file);";
+    "    var file = fi.files[0];";
+    "    var dirEl = f.querySelector('input[name=dir]');";
+    "    var dir = dirEl ? dirEl.value : '';";
+    "    var name = (fn && fn.value) || file.name;";
+    "    var rel = dir ? (dir + '/' + name) : name;";
+    "    fetch('/api/drive/blobs/config', {credentials: 'same-origin'}).then(function(res){";
+    "      if (!res.ok) throw new Error('no_blobs');";
+    "      return res.json();";
+    "    }).then(function(cfg){";
+    "      if (!cfg || !cfg.ok) throw new Error('no_blobs');";
+    "      var u = '/api/drive/blobs/upload-file?path=' + encodeURIComponent(rel) + '&mime=' + encodeURIComponent(file.type || '') + '&device=web';";
+    "      return fetch(u, {method: 'POST', credentials: 'same-origin', headers: csrfHeaders({'Content-Type': 'application/octet-stream'}), body: file}).then(function(r){";
+    "        if (!r.ok) throw new Error('blob_upload_failed');";
+    "        window.location.reload();";
+    "      });";
+    "    }).catch(function(){ uploadLegacy(file, rel); });";
     "  });";
     "})();"
   ]
@@ -4132,6 +4153,19 @@ def pp_os_drive_parent path =
   match list_rev parts with
   | [] -> ""
   | _ :: rest -> bytes_join "/" (list_rev rest)
+
+def pp_os_bump_drive_clock _ =
+  let now_ns = prim("host.now_ns", <>) in
+  let prev = prim("store.get_root", "os/clock_ns") in
+  let cur = match prev with
+    | <true, h> -> (match prim("store.get", h) with | <true, v> -> v | _ -> 0)
+    | _ -> 0
+  in
+  if now_ns > cur then
+    let h = prim("store.put", now_ns) in
+    let _ = prim("store.cas_root", "os/clock_ns", prev, h) in
+    now_ns / 1000000000
+  else cur / 1000000000
 
 def pp_os_drive_render_pane req ident norm_cur notice_html =
   let host = pp_os_req_host req in
@@ -4218,7 +4252,12 @@ def pp_os_drive_render_pane req ident norm_cur notice_html =
   ++ "</div>"
   ++ "<h2>Files &amp; Folders</h2>"
   ++ "<table><thead><tr><th>Name</th><th>Type</th><th>Size</th><th>CAS Hash</th><th>Action</th></tr></thead><tbody id=\"drive-entries-tbody\">" ++ entries_html ++ "</tbody></table>"
+  ++ "<div style=\"display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap\">"
   ++ "<h2>Dropbox Rewind · Commit History</h2>"
+  ++ "<form method=\"post\" action=\"/drive/empty-trash\" hx-post=\"/drive/empty-trash\" hx-target=\"#drive-pane\" class=\"pp-inline-form\">"
+  ++ "<input type=\"hidden\" name=\"return_path\" value=\"" ++ pp_os_html_esc norm_cur ++ "\">"
+  ++ "<button type=\"submit\" class=\"pp-btn-ghost\" title=\"Drop old deleted/overwritten versions so GC can reclaim storage\">Empty Trash (Drop Old Versions)</button></form>"
+  ++ "</div>"
   ++ "<table><thead><tr><th>Commit</th><th>Device</th><th>Message</th><th>Timestamp</th><th>Restore</th></tr></thead><tbody>" ++ hist_rows ++ "</tbody></table>"
   ++ "</div>"
 
@@ -4289,6 +4328,56 @@ def pp_os_handle_drive_form_rewind req ident =
     if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_drive_render_pane req ident norm_ret "")
     else tcvm_pricklypear_resp_redirect (if norm_ret == "" then "/drive" else "/drive?path=" ++ pp_os_drive_url_enc norm_ret)
 
+def pp_os_handle_drive_form_empty_trash req ident =
+  if ident.id == "" then tcvm_pricklypear_resp_redirect "/login"
+  else
+    let _ = pp_os_bump_drive_clock <> in
+    let form = pp_os_parse_form req.body in
+    let ret = bytes_trim (pp_os_form_get form "return_path") in
+    let norm_ret = match pp_drive_norm_path ret with | <"ok" | p> -> p | _ -> "" in
+    let notice = match pp_drive_prune_history ident.name 1 0 "web" with
+      | <"ok" | _, pruned, _> ->
+          "<p class=\"ok\">Emptied trash: dropped " ++ int_to_bytes pruned ++ " old version(s). Unreferenced blobs are ready for GC.</p>"
+      | <"err" | e> ->
+          "<p class=\"err\">Empty trash failed: " ++ pp_os_html_esc e ++ "</p>"
+    in
+    if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_drive_render_pane req ident norm_ret notice)
+    else tcvm_pricklypear_resp_html 200 (pp_os_page_at "/drive" "Pricklypear Drive" ident (pp_os_drive_render_pane req ident norm_ret notice ++ "<script src=\"/static/drive.js\" defer></script>"))
+
+def pp_os_handle_api_drive_reachable_blobs req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let lim = match bytes_to_int (pp_os_query_get req.query "max_commits") with | <"some" | n> when n > 0 -> clamp 1 4096 n | _ -> 4096 in
+    tcvm_pricklypear_resp_json 200 (json_encode (pp_drive_reachable_blobs_json ident.name lim))
+
+def pp_os_handle_api_drive_prune req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let now_sec = pp_os_bump_drive_clock <> in
+    match json_parse req.body with
+    | <"err" | _> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let keep_n = match jget_int "keep_commits" doc with | <"some" | n> -> n | _ -> 0 in
+        let ret_days = match jget_int "retention_days" doc with | <"some" | n> -> n | _ -> 0 in
+        let min_ts_raw = match jget_int "min_ts" doc with | <"some" | n> -> n | _ -> 0 in
+        let min_ts =
+          if min_ts_raw > 0 then min_ts_raw
+          else if ret_days > 0 then
+            let cutoff = now_sec - (ret_days * 86400) in
+            if cutoff > 0 then cutoff else 1
+          else 0
+        in
+        let dev = pp_os_str_or "device" doc "gc" in
+        (match pp_drive_prune_history ident.name keep_n min_ts dev with
+         | <"ok" | nh, pruned_n, kept_n> ->
+             tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+               <"ok", jbool true>;
+               <"head", jstr nh>;
+               <"pruned_commits", jint pruned_n>;
+               <"kept_commits", jint kept_n>
+             ]))
+         | <"err" | e> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])))
+
 def pp_os_handle_api_drive_list req ident =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
   else
@@ -4313,8 +4402,57 @@ def pp_os_handle_api_drive_get_file req ident =
         ] in
         let hdrs = if is_raster then base_hdrs else <"Content-Disposition", "attachment"> :: base_hdrs in
         tcvm_pricklypear_resp_new 200 hdrs raw
+    | <"err" | "external_blob"> ->
+        let qs = "path=" ++ pp_os_drive_url_enc p ++ (if c == "" then "" else "&commit=" ++ pp_os_drive_url_enc c) in
+        tcvm_pricklypear_resp_redirect ("/api/drive/blobs/download?" ++ qs)
     | <"err" | "not_found"> -> tcvm_pricklypear_resp_json 404 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "not_found">]))
     | <"err" | e> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+
+def pp_os_drive_json_strs js =
+  let rec go xs acc =
+    match xs with
+    | [] -> <"ok" | list_rev acc>
+    | j :: tl ->
+        (match json_as_str j with
+         | <"some" | s> -> go tl (s :: acc)
+         | _ -> <"err" | "invalid_blob_hash">)
+  in
+  go js []
+
+def pp_os_handle_api_drive_get_manifest req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let p = percent_decode (pp_os_query_get req.query "path") in
+    let c = percent_decode (pp_os_query_get req.query "commit") in
+    let res = pp_drive_manifest_json ident.name p c in
+    let ok = match json_get "ok" res with | <"some" | <"jbool" | true>> -> true | _ -> false in
+    tcvm_pricklypear_resp_json (if ok then 200 else 404) (json_encode res)
+
+def pp_os_handle_api_drive_put_manifest req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    let _ = pp_os_bump_drive_clock <> in
+    match json_parse req.body with
+    | <"err" | _> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let rel = pp_os_str_or "path" doc "" in
+        let sz = match jget_int "size" doc with | <"some" | n> -> n | _ -> (-1) in
+        let sha = pp_os_str_or "sha256" doc "" in
+        let mime = pp_os_str_or "mime" doc "" in
+        let csz = match jget_int "chunk_size" doc with | <"some" | n> -> n | _ -> 4194304 in
+        let dev = pp_os_str_or "device" doc "api" in
+        let msg = pp_os_str_or "message" doc "" in
+        let blob_js = match jget_arr "blobs" doc with | <"some" | xs> -> xs | _ -> [] in
+        (match pp_os_drive_json_strs blob_js with
+         | <"err" | e> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+         | <"ok" | blobs> ->
+             (match pp_drive_put_blob_manifest ident.name rel sz sha mime csz blobs dev msg with
+              | <"ok" | ch, mh, s2, dig, mm, ts> ->
+                  tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                    <"ok", jbool true>; <"commit", jstr ch>; <"manifest", jstr mh>;
+                    <"size", jint s2>; <"sha256", jstr dig>; <"mime", jstr mm>; <"ts", jint ts>
+                  ]))
+              | <"err" | e> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))))
 
 def pp_os_handle_api_drive_put_file req ident =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
@@ -4804,12 +4942,18 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_drive_form_delete req ident
   | path == "/drive/rewind" && meth == "POST" ->
       pp_os_handle_drive_form_rewind req ident
+  | path == "/drive/empty-trash" && meth == "POST" ->
+      pp_os_handle_drive_form_empty_trash req ident
   | path == "/api/drive/list" && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_api_drive_list req ident
   | path == "/api/drive/file" && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_api_drive_get_file req ident
   | path == "/api/drive/file" && meth == "POST" ->
       pp_os_handle_api_drive_put_file req ident
+  | path == "/api/drive/manifest" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_drive_get_manifest req ident
+  | path == "/api/drive/manifest" && meth == "POST" ->
+      pp_os_handle_api_drive_put_manifest req ident
   | path == "/api/drive/mkdir" && meth == "POST" ->
       pp_os_handle_api_drive_mkdir req ident
   | path == "/api/drive/delete" && meth == "POST" ->
@@ -4818,6 +4962,10 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_api_drive_history req ident
   | path == "/api/drive/rewind" && meth == "POST" ->
       pp_os_handle_api_drive_rewind req ident
+  | path == "/api/drive/prune" && meth == "POST" ->
+      pp_os_handle_api_drive_prune req ident
+  | path == "/api/drive/reachable-blobs" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_drive_reachable_blobs req ident
   | path == "/erde" && (meth == "GET" || meth == "HEAD") ->
       tcvm_pricklypear_resp_html 200 (pp_os_render_erde_page ident "")
   | path == "/erde/post" && meth == "POST" ->
