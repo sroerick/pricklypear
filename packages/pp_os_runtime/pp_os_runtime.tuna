@@ -793,30 +793,274 @@ def pp_os_step_with_caps ident fuel fn_val arg_val =
 
 -- ============================================================================
 -- 4. Real In-VM Compiler (ML + Auto-Lisp Expr & Program Modes) + CAS Live Defs
+--    with read-only core/std, core/json & system/main lexical bindings, plus
+--    admin-only staged/promoted hot-patch namespace (`os/live_patch/*`).
 -- ============================================================================
 
-def pp_os_compile_expr src =
+def pp_os_is_ident_start c =
+  (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+
+def pp_os_is_ident_char c =
+  pp_os_is_ident_start c || (c >= 48 && c <= 57)
+
+def pp_os_is_ws c =
+  c == 32 || c == 9 || c == 13 || c == 10
+
+def pp_os_is_tuna_kw w =
+  match w with
+  | "def" | "export" | "rec" | "let" | "in" | "match" | "with" | "when"
+  | "fn" | "if" | "then" | "else" | "cond" | "prim" | "true" | "false"
+  | "not" | "import" | "as" | "spec" | "caps" | "accept" | "status" | "_" -> true
+  | _ -> false
+
+def pp_os_repl_extra_binding name =
+  match name with
+  | "json_parse" -> <"some" | json_parse>
+  | "json_encode" -> <"some" | json_encode>
+  | "json_get" -> <"some" | json_get>
+  | "json_as_str" -> <"some" | json_as_str>
+  | "json_as_arr" -> <"some" | json_as_arr>
+  | "jobj" -> <"some" | jobj>
+  | "jstr" -> <"some" | jstr>
+  | "jint" -> <"some" | jint>
+  | "jbool" -> <"some" | jbool>
+  | "jnull" -> <"some" | jnull>
+  | "jarr" -> <"some" | jarr>
+  | "jget_str" -> <"some" | jget_str>
+  | "jget_int" -> <"some" | jget_int>
+  | "jget_bool" -> <"some" | jget_bool>
+  | "jget_arr" -> <"some" | jget_arr>
+  | "pp_os_html_esc" -> <"some" | pp_os_html_esc>
+  | "pp_os_short12" -> <"some" | pp_os_short12>
+  | _ -> <"none" |>
+
+def pp_os_resolve_repl_binding name =
+  match pp_os_repl_extra_binding name with
+  | <"some" | v> -> <"some" | v>
+  | _ ->
+      if bytes_starts_with "pp_os_vault_" name || pp_os_def_blocked name then <"none" |>
+      else
+        match prim("image.resolve", name) with
+        | <true, v> -> <"some" | v>
+        | _ -> <"none" |>
+
+def pp_os_skip_str_lit s i n =
+  let rec go k =
+    if k >= n then n
+    else
+      let c = bytes_at s k in
+      if c == 92 then go (k + 2)
+      else if c == 34 then k + 1
+      else go (k + 1)
+  in
+  go i
+
+def pp_os_skip_line_comment s i n =
+  let rec go k =
+    if k >= n then n
+    else if bytes_at s k == 10 then k + 1
+    else go (k + 1)
+  in
+  go i
+
+def pp_os_scan_ident_end s i n =
+  let rec go k =
+    if k < n && pp_os_is_ident_char (bytes_at s k) then go (k + 1)
+    else k
+  in
+  go i
+
+def pp_os_scan_idents src =
+  let n = bytes_len src in
+  let rec go i acc =
+    if i >= n then list_rev acc
+    else
+      let c = bytes_at src i in
+      if c == 34 then go (pp_os_skip_str_lit src (i + 1) n) acc
+      else if c == 45 && i + 1 < n && bytes_at src (i + 1) == 45 then
+        go (pp_os_skip_line_comment src (i + 2) n) acc
+      else if c == 35 || c == 46 then
+        let j = pp_os_scan_ident_end src (i + 1) n in
+        go j acc
+      else if pp_os_is_ident_start c then
+        let j = pp_os_scan_ident_end src (i + 1) n in
+        let w = bytes_slice src i (j - i) in
+        let acc2 =
+          if pp_os_is_tuna_kw w || list_mem w acc then acc
+          else w :: acc
+        in
+        go j acc2
+      else go (i + 1) acc
+  in
+  go 0 []
+
+def pp_os_collect_bindings src exclude_names =
+  let ids = pp_os_scan_idents src in
+  let rec go xs acc cnt =
+    match xs with
+    | [] -> list_rev acc
+    | _ when cnt >= 64 -> list_rev acc
+    | nm :: rest ->
+        if list_mem nm exclude_names then go rest acc cnt
+        else
+          match pp_os_resolve_repl_binding nm with
+          | <"some" | v> -> go rest (<nm, v> :: acc) (cnt + 1)
+          | _ -> go rest acc cnt
+  in
+  go ids [] 0
+
+def pp_os_strip_imports src =
+  let n = bytes_len src in
+  let rec skip_ws_and_comments i =
+    if i >= n then n
+    else
+      let c = bytes_at src i in
+      if pp_os_is_ws c then skip_ws_and_comments (i + 1)
+      else if c == 45 && i + 1 < n && bytes_at src (i + 1) == 45 then
+        skip_ws_and_comments (pp_os_skip_line_comment src (i + 2) n)
+      else i
+  in
+  let rec skip_brackets i =
+    if i >= n then n
+    else
+      let c = bytes_at src i in
+      if c == 93 then i + 1
+      else if c == 34 then skip_brackets (pp_os_skip_str_lit src (i + 1) n)
+      else skip_brackets (i + 1)
+  in
+  let rec go i stripped =
+    let j = skip_ws_and_comments i in
+    if j + 7 <= n && bytes_slice src j 7 == "import " then
+      let k1 = skip_ws_and_comments (j + 7) in
+      let k2 =
+        if k1 < n && bytes_at src k1 == 34 then pp_os_skip_str_lit src (k1 + 1) n
+        else k1
+      in
+      let k3 = skip_ws_and_comments k2 in
+      let k4 =
+        if k3 < n && bytes_at src k3 == 91 then skip_brackets (k3 + 1)
+        else k3
+      in
+      go k4 true
+    else <stripped, bytes_slice_from src j>
+  in
+  go 0 false
+
+def pp_os_first_ident s =
+  let n = bytes_len s in
+  let rec skip i =
+    if i < n && pp_os_is_ws (bytes_at s i) then skip (i + 1) else i
+  in
+  let st = skip 0 in
+  if st < n && pp_os_is_ident_start (bytes_at s st) then
+    let en = pp_os_scan_ident_end s (st + 1) n in
+    bytes_slice s st (en - st)
+  else ""
+
+def pp_os_rewrite_program_defs src =
+  let lines = bytes_split "\n" src in
+  let rec go xs started dnames chunks =
+    match xs with
+    | [] ->
+        if dnames == [] then <"none" |>
+        else
+          let names_rev = list_rev dnames in
+          let pairs = list_map (fn d -> "<\"" ++ d ++ "\", " ++ d ++ ">") names_rev in
+          let tail = " in\n[" ++ bytes_join "; " pairs ++ "]" in
+          <"ok" | names_rev, bytes_join "\n" (list_rev (tail :: chunks))>
+    | line :: rest ->
+        let hdr =
+          if bytes_starts_with "export def rec " line then <"some" | true, bytes_slice_from line 15>
+          else if bytes_starts_with "export def " line then <"some" | false, bytes_slice_from line 11>
+          else if bytes_starts_with "def rec " line then <"some" | true, bytes_slice_from line 8>
+          else if bytes_starts_with "def " line then <"some" | false, bytes_slice_from line 4>
+          else <"none" |>
+        in
+        (match hdr with
+         | <"some" | is_rec, after> ->
+             let dn = pp_os_first_ident after in
+             if dn == "" then go rest started dnames (line :: chunks)
+             else
+               let kw = if is_rec then "let rec " else "let " in
+               let rewritten = kw ++ after in
+               let chunks2 = if started then rewritten :: " in" :: chunks else rewritten :: chunks in
+               go rest true (dn :: dnames) chunks2
+         | _ ->
+             go rest started dnames (line :: chunks))
+  in
+  go lines false [] []
+
+def pp_os_build_env_wrapper bindings body_expr fallback_expr =
+  let rec build_pat xs idx =
+    match xs with
+    | [] -> "<>"
+    | _ :: rest -> "<__b" ++ int_to_bytes idx ++ ", " ++ build_pat rest (idx + 1) ++ ">"
+  in
+  let rec build_lets xs idx acc =
+    match xs with
+    | [] -> bytes_join "\n" (list_rev acc)
+    | <nm, _> :: rest ->
+        let line = "let " ++ nm ++ " = __b" ++ int_to_bytes idx ++ " in" in
+        build_lets rest (idx + 1) (line :: acc)
+  in
+  let rec build_val xs =
+    match xs with
+    | [] -> <>
+    | <_, v> :: rest -> <v, build_val rest>
+  in
+  let pat = build_pat bindings 0 in
+  let lets = build_lets bindings 0 [] in
+  let wrapped =
+    "fn __pp_env -> match __pp_env with\n| " ++ pat ++ " ->\n"
+    ++ (if lets == "" then "" else lets ++ "\n")
+    ++ body_expr ++ "\n| _ -> " ++ fallback_expr
+  in
+  <wrapped, build_val bindings>
+
+def pp_os_eval_bound_wrapper ident fuel wrapped env_val =
+  match prim("tuna.compile", "expr", wrapped) with
+  | <false, err> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err>
+  | <true, outer_thunk> ->
+      (match pp_os_step_with_caps ident fuel outer_thunk <> with
+       | <"err" | reason, _> -> <"err" | "bind_error:" ++ reason>
+       | <"ok" | binder_fn, _> ->
+           (match pp_os_step_with_caps ident fuel binder_fn env_val with
+            | <"ok" | res, _> -> <"ok" | res>
+            | <"err" | reason, _> -> <"err" | "bind_error:" ++ reason>))
+  | _ -> <"err" | "compile_error">
+
+def pp_os_compile_expr ident src =
   let trimmed = bytes_trim src in
   if bytes_len trimmed == 0 then <"err" | "empty_source">
   else if bytes_len trimmed > pp_os_max_src then <"err" | "source_too_large">
-  else
+  else if bytes_starts_with "(" trimmed then
     match prim("tuna.compile", "expr", trimmed) with
     | <true, thunk> -> <"ok" | thunk, "ml">
-    | <false, err1> ->
-        if bytes_starts_with "(" trimmed then
-          let wrapped = "(export def _eval (_) " ++ trimmed ++ ")" in
-          (match prim("tuna.compile", "program", wrapped) with
-           | <true, defs> ->
-               (match kv_get "_eval" defs with
-                | <"some" | thunk> -> <"ok" | thunk, "lisp">
-                | _ -> <"err" | "lisp_compile_no_entry">)
-           | <false, err2> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err2>
-           | _ -> <"err" | "compile_error">)
-        else <"err" | "compile_error:" ++ pp_os_fmt_val 5 err1>
+    | <false, _> ->
+        let wrapped = "(export def _eval (_) " ++ trimmed ++ ")" in
+        (match prim("tuna.compile", "program", wrapped) with
+         | <true, defs> ->
+             (match kv_get "_eval" defs with
+              | <"some" | thunk> -> <"ok" | thunk, "lisp">
+              | _ -> <"err" | "lisp_compile_no_entry">)
+         | <false, err2> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err2>
+         | _ -> <"err" | "compile_error">)
     | _ -> <"err" | "compile_error">
+  else
+    let bindings = pp_os_collect_bindings trimmed [] in
+    if bindings == [] then
+      match prim("tuna.compile", "expr", trimmed) with
+      | <true, thunk> -> <"ok" | thunk, "ml">
+      | <false, err1> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err1>
+      | _ -> <"err" | "compile_error">
+    else
+      let <wrapped, env_val> = pp_os_build_env_wrapper bindings ("(fn _ -> (" ++ trimmed ++ "))") "(fn _ -> <>)" in
+      match pp_os_eval_bound_wrapper ident pp_os_default_fuel wrapped env_val with
+      | <"ok" | thunk> -> <"ok" | thunk, "ml">
+      | <"err" | r> -> <"err" | r>
 
 def pp_os_eval_live ident branch_str src fuel persist =
-  match pp_os_compile_expr src with
+  match pp_os_compile_expr ident src with
   | <"err" | reason> -> <"err" | reason>
   | <"ok" | thunk, syntax_mode> ->
       (match pp_os_step_with_caps ident fuel thunk <> with
@@ -841,10 +1085,14 @@ def pp_os_live_index_root user = "live/" ++ user ++ "/index"
 def pp_os_live_def_root user name = "live/" ++ user ++ "/def/" ++ name
 def pp_os_live_src_root user name = "live/" ++ user ++ "/src/" ++ name
 def pp_os_live_override_root asset = "os/live_override/" ++ asset
+def pp_os_live_patch_index_root = "os/live_patch/index"
+def pp_os_live_patch_src_root name = "os/live_patch/src/" ++ name
+def pp_os_live_patch_val_root name = "os/live_patch/val/" ++ name
 
 def pp_os_override_asset_for_def dname =
   match dname with
   | "pp_os_filmstrip_showcase_js" -> "filmstrip.js"
+  | "pp_os_filmstrip_showcase_css" -> "filmstrip.css"
   | "pp_os_notes_js" -> "notes.js"
   | "pp_os_studio_js" -> "studio.js"
   | "pp_os_drive_js" -> "drive.js"
@@ -855,7 +1103,7 @@ def pp_os_override_asset_for_def dname =
   | _ -> ""
 
 def pp_os_known_override_assets =
-  ["filmstrip.js"; "notes.js"; "studio.js"; "drive.js"; "packages.js"; "feedback.js"; "theme.js"; "theme.css"]
+  ["filmstrip.js"; "filmstrip.css"; "notes.js"; "studio.js"; "drive.js"; "packages.js"; "feedback.js"; "theme.js"; "theme.css"]
 
 def pp_os_live_override_get asset =
   match pp_os_store_load (pp_os_live_override_root asset) with
@@ -925,53 +1173,191 @@ def pp_os_live_read_src user name =
        | <"some" | h, <"live_def" | _, src, _>> -> <"ok" | h, src>
        | _ -> <"err" | "not_found">)
 
-def pp_os_compile_program ident src =
+def pp_os_compile_defs_raw ident src =
   let trimmed = bytes_trim src in
   if bytes_len trimmed == 0 then <"err" | "empty_source">
   else if bytes_len trimmed > pp_os_max_src then <"err" | "source_too_large">
-  else
+  else if bytes_starts_with "(" trimmed then
     match prim("tuna.compile", "program", trimmed) with
+    | <true, defs> -> <"ok" | trimmed, defs>
     | <false, err> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err>
-    | <true, defs> ->
-        let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") defs in
-        let rec save_defs xs saved drops =
-          match xs with
-          | [] -> <"ok" | list_rev saved, drops>
-          | <dname, fn_val> :: rest ->
-              let _ = pp_os_store_save (pp_os_live_src_root ident.name dname) (<"live_src" | dname, trimmed>) in
-              let _ = pp_os_maybe_apply_live_override ident dname fn_val in
-              let rec_obj = <"live_def" | dname, trimmed, fn_val> in
-              (match pp_os_store_save (pp_os_live_def_root ident.name dname) rec_obj with
-               | <"ok" | dh> ->
-                   let drops2 =
-                     if pp_os_ends_with "_view" dname && bytes_len dname > 5 then
-                       let base = bytes_slice dname 0 (bytes_len dname - 5) in
-                       if not (list_mem base dnames) then
-                         let _ = pp_os_tombstone_live_def ident.name base in
-                         base :: drops
-                       else drops
-                     else if not (pp_os_ends_with "_init" dname) && not (pp_os_ends_with "_update" dname) && not (pp_os_ends_with "_view" dname) then
-                       if not (list_mem (dname ++ "_view") dnames) then
-                         let _ = pp_os_tombstone_live_def ident.name (dname ++ "_view") in
-                         (dname ++ "_view") :: drops
-                       else drops
-                     else drops
-                   in
-                   save_defs rest (<dname, dh> :: saved) drops2
-               | <"err" | tag> -> <"err" | tag>)
-          | _ :: rest -> save_defs rest saved drops
-        in
-        (match save_defs defs [] [] with
-         | <"err" | tag> -> <"err" | tag>
-         | <"ok" | saved, drops> ->
-             let merge_idx = fn idx ->
-               let idx1 = list_fold (fn acc d -> kv_del d acc) idx drops in
-               list_fold (fn acc kv -> match kv with | <dn, dh> -> kv_set dn dh acc | _ -> acc) idx1 saved
-             in
-             (match pp_os_store_update (pp_os_live_index_root ident.name) [] merge_idx with
-              | <"ok" | idx_h, _> -> <"ok" | idx_h, saved>
-              | <"err" | tag> -> <"err" | tag>))
     | _ -> <"err" | "compile_error">
+  else
+    let <had_imports, clean_src> = pp_os_strip_imports trimmed in
+    match pp_os_rewrite_program_defs clean_src with
+    | <"ok" | dnames, lets_body> ->
+        let bindings = pp_os_collect_bindings clean_src dnames in
+        if not had_imports && bindings == [] then
+          match prim("tuna.compile", "program", trimmed) with
+          | <true, defs> -> <"ok" | trimmed, defs>
+          | <false, err> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err>
+          | _ -> <"err" | "compile_error">
+        else
+          let <wrapped, env_val> = pp_os_build_env_wrapper bindings lets_body "[]" in
+          (match pp_os_eval_bound_wrapper ident pp_os_max_fuel wrapped env_val with
+           | <"ok" | defs> -> <"ok" | trimmed, defs>
+           | <"err" | r> -> <"err" | r>)
+    | _ ->
+        match prim("tuna.compile", "program", trimmed) with
+        | <true, defs> -> <"ok" | trimmed, defs>
+        | <false, err> -> <"err" | "compile_error:" ++ pp_os_fmt_val 5 err>
+        | _ -> <"err" | "compile_error">
+
+def pp_os_live_patch_list _ =
+  match pp_os_store_load pp_os_live_patch_index_root with
+  | <"some" | _h, entries> -> entries
+  | _ -> []
+
+def pp_os_live_patch_read_src dname =
+  match pp_os_store_load (pp_os_live_patch_src_root dname) with
+  | <"some" | h, <"live_patch_src" | _, src>> ->
+      let st =
+        match kv_get dname (pp_os_live_patch_list <>) with
+        | <"some" | rec_p> -> rec_p.status
+        | _ -> "staged"
+      in
+      <"ok" | h, st, src>
+  | _ -> <"err" | "not_found">
+
+def pp_os_stage_patch ident src preview note =
+  if not ident.is_admin then <"err" | "forbidden">
+  else
+    match pp_os_compile_defs_raw ident src with
+    | <"err" | r> -> <"err" | r>
+    | <"ok" | trimmed, defs> ->
+        let rec save_all xs acc =
+          match xs with
+          | [] -> <"ok" | list_rev acc>
+          | <dname, fn_val> :: rest ->
+              (match pp_os_store_save (pp_os_live_patch_src_root dname) (<"live_patch_src" | dname, trimmed>) with
+               | <"err" | e> -> <"err" | e>
+               | <"ok" | sh> ->
+                   let _ = pp_os_store_save (pp_os_live_patch_val_root dname) (<"live_patch_val" | dname, fn_val>) in
+                   let asset = pp_os_override_asset_for_def dname in
+                   let applied =
+                     if preview && asset != "" then pp_os_maybe_apply_live_override ident dname fn_val
+                     else ""
+                   in
+                   let rec_p = {
+                     name = dname; hash = sh; status = "staged"; asset = asset;
+                     author = ident.name; note = note; preview_applied = applied != ""
+                   } in
+                   save_all rest (<dname, rec_p> :: acc))
+          | _ :: rest -> save_all rest acc
+        in
+        (match save_all defs [] with
+         | <"err" | e> -> <"err" | e>
+         | <"ok" | saved> ->
+             let merge_idx = fn idx ->
+               list_fold (fn acc kv -> match kv with | <dn, rp> -> kv_set dn rp acc | _ -> acc) idx saved
+             in
+             (match pp_os_store_update pp_os_live_patch_index_root [] merge_idx with
+              | <"ok" | idx_h, _> -> <"ok" | idx_h, saved>
+              | <"err" | e> -> <"err" | e>))
+
+def pp_os_promote_patch ident dname note =
+  if not ident.is_admin then <"err" | "forbidden">
+  else
+    let dn = bytes_trim dname in
+    if dn == "" then <"err" | "missing_def">
+    else
+      let entries = pp_os_live_patch_list <> in
+      match kv_get dn entries with
+      | <"none" |> -> <"err" | "patch_not_found">
+      | <"some" | rp> ->
+          let applied =
+            if rp.asset == "" then ""
+            else
+              match pp_os_store_load (pp_os_live_patch_val_root dn) with
+              | <"some" | _h, <"live_patch_val" | _, fn_val>> ->
+                  pp_os_maybe_apply_live_override ident dn fn_val
+              | _ -> ""
+          in
+          let next_note = if bytes_trim note != "" then bytes_trim note else rp.note in
+          let updated = {
+            name = rp.name; hash = rp.hash; status = "promoted"; asset = rp.asset;
+            author = rp.author; note = next_note; preview_applied = (applied != "" || rp.preview_applied)
+          } in
+          (match pp_os_store_update pp_os_live_patch_index_root [] (fn idx -> kv_set dn updated idx) with
+           | <"ok" | _idx_h, _> -> <"ok" | updated, applied != "">
+           | <"err" | e> -> <"err" | e>)
+
+def pp_os_clear_patch ident target =
+  if not ident.is_admin then <"err" | "forbidden">
+  else
+    let t = bytes_trim target in
+    let entries = pp_os_live_patch_list <> in
+    let tomb_one = fn dn rp ->
+      let _ = pp_os_store_save (pp_os_live_patch_src_root dn) (<"deleted" |>) in
+      let _ = pp_os_store_save (pp_os_live_patch_val_root dn) (<"deleted" |>) in
+      if rp.asset != "" then
+        let _ = pp_os_live_override_clear rp.asset in <>
+      else <>
+    in
+    if t == "*" || t == "all" then
+      let rec go xs =
+        match xs with
+        | [] -> <>
+        | <dn, rp> :: rest ->
+            let _ = tomb_one dn rp in
+            go rest
+        | _ :: rest -> go rest
+      in
+      let _ = go entries in
+      (match pp_os_store_save pp_os_live_patch_index_root [] with
+       | <"ok" | _> -> <"ok" | "all">
+       | err -> err)
+    else
+      match kv_get t entries with
+      | <"none" |> -> <"err" | "patch_not_found">
+      | <"some" | rp> ->
+          let _ = tomb_one t rp in
+          (match pp_os_store_update pp_os_live_patch_index_root [] (fn idx -> kv_del t idx) with
+           | <"ok" | _, _> -> <"ok" | t>
+           | <"err" | e> -> <"err" | e>)
+
+def pp_os_compile_program ident src =
+  match pp_os_compile_defs_raw ident src with
+  | <"err" | r> -> <"err" | r>
+  | <"ok" | trimmed, defs> ->
+      let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") defs in
+      let rec save_defs xs saved drops =
+        match xs with
+        | [] -> <"ok" | list_rev saved, drops>
+        | <dname, fn_val> :: rest ->
+            let _ = pp_os_store_save (pp_os_live_src_root ident.name dname) (<"live_src" | dname, trimmed>) in
+            let _ = pp_os_maybe_apply_live_override ident dname fn_val in
+            let rec_obj = <"live_def" | dname, trimmed, fn_val> in
+            (match pp_os_store_save (pp_os_live_def_root ident.name dname) rec_obj with
+             | <"ok" | dh> ->
+                 let drops2 =
+                   if pp_os_ends_with "_view" dname && bytes_len dname > 5 then
+                     let base = bytes_slice dname 0 (bytes_len dname - 5) in
+                     if not (list_mem base dnames) then
+                       let _ = pp_os_tombstone_live_def ident.name base in
+                       base :: drops
+                     else drops
+                   else if not (pp_os_ends_with "_init" dname) && not (pp_os_ends_with "_update" dname) && not (pp_os_ends_with "_view" dname) then
+                     if not (list_mem (dname ++ "_view") dnames) then
+                       let _ = pp_os_tombstone_live_def ident.name (dname ++ "_view") in
+                       (dname ++ "_view") :: drops
+                     else drops
+                   else drops
+                 in
+                 save_defs rest (<dname, dh> :: saved) drops2
+             | <"err" | tag> -> <"err" | tag>)
+        | _ :: rest -> save_defs rest saved drops
+      in
+      (match save_defs defs [] [] with
+       | <"err" | tag> -> <"err" | tag>
+       | <"ok" | saved, drops> ->
+           let merge_idx = fn idx ->
+             let idx1 = list_fold (fn acc d -> kv_del d acc) idx drops in
+             list_fold (fn acc kv -> match kv with | <dn, dh> -> kv_set dn dh acc | _ -> acc) idx1 saved
+           in
+           (match pp_os_store_update (pp_os_live_index_root ident.name) [] merge_idx with
+            | <"ok" | idx_h, _> -> <"ok" | idx_h, saved>
+            | <"err" | tag> -> <"err" | tag>))
 
 def pp_os_invoke_image_def ident def_name arg_raw arg_mode fuel =
   if bytes_starts_with "pp_os_vault_" def_name then <"err" | "capability_denied:vault_export", []>
@@ -981,7 +1367,7 @@ def pp_os_invoke_image_def ident def_name arg_raw arg_mode fuel =
     | <true, fn_val> ->
         let arg_res =
           if arg_mode == "expr" then
-            (match pp_os_compile_expr arg_raw with
+            (match pp_os_compile_expr ident arg_raw with
              | <"ok" | thunk, _> ->
                  (match pp_os_step_with_caps ident fuel thunk <> with
                   | <"ok" | v, _> -> <"ok" | v>
@@ -1111,7 +1497,7 @@ def pp_os_theme_js =
     "})();"
   ]
 
-def pp_os_theme_select_html =
+export def pp_os_theme_select_html =
   "<select class=\"pp-theme-sel\" data-pp-theme-select aria-label=\"System theme\" title=\"System theme\">"
   ++ "<option value=\"dark\">Dark</option>"
   ++ "<option value=\"midnight\">Midnight</option>"
@@ -1119,7 +1505,7 @@ def pp_os_theme_select_html =
   ++ "<option value=\"light\">Light</option>"
   ++ "</select>"
 
-def pp_os_style =
+export def pp_os_style =
   "<style>"
   ++ pp_os_theme_css
   ++ "*,*::before,*::after{box-sizing:border-box}"
@@ -1202,7 +1588,7 @@ def pp_os_htmx_scripts =
   ++ "<script src=\"/static/hx-multipart.js\" defer></script>"
   ++ "<script src=\"/static/hx-optimistic.js\" defer></script>"
 
-def pp_os_nav_link active_path href label =
+export def pp_os_nav_link active_path href label =
   let is_cur = active_path == href in
   let cls = if is_cur then "nav-link is-active" else "nav-link" in
   let aria = if is_cur then " aria-current=\"page\"" else "" in
@@ -2239,14 +2625,46 @@ def pp_os_handle_api_compile req ident =
   else
     let form = pp_os_parse_form req.body in
     let from_form = pp_os_form_get form "src" in
-    let src =
-      if from_form != "" then from_form
+    let <src, is_patch, preview, note> =
+      if from_form != "" then <from_form, false, true, "">
       else
         match json_parse req.body with
-        | <"ok" | doc> -> pp_os_str_or "src" doc req.body
-        | _ -> req.body
+        | <"ok" | doc> ->
+            let s = pp_os_str_or "src" doc req.body in
+            let pm = pp_os_str_or "mode" doc "" == "patch" || (match jget_bool "patch" doc with | <"some" | b> -> b | _ -> false) in
+            let pv = match jget_bool "preview" doc with | <"some" | b> -> b | _ -> true in
+            let nt = pp_os_str_or "note" doc "" in
+            <s, pm, pv, nt>
+        | _ -> <req.body, false, true, "">
     in
-    match pp_os_compile_program ident src with
+    if is_patch then
+      if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" true false
+      else
+        match pp_os_stage_patch ident src preview note with
+        | <"err" | reason> ->
+            tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr reason>]))
+        | <"ok" | idx_h, saved> ->
+            let mk_p = fn kv ->
+              match kv with
+              | <dname, rp> ->
+                  jobj [
+                    <"def", jstr dname>;
+                    <"hash", jstr rp.hash>;
+                    <"status", jstr rp.status>;
+                    <"asset", jstr rp.asset>;
+                    <"preview_applied", jbool rp.preview_applied>;
+                    <"src_url", jstr ("/api/live/patch/" ++ dname)>
+                  ]
+              | _ -> jobj []
+            in
+            tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+              <"ok", jbool true>;
+              <"mode", jstr "patch">;
+              <"index_hash", jstr idx_h>;
+              <"defs", jarr (list_map mk_p saved)>
+            ]))
+    else
+      match pp_os_compile_program ident src with
     | <"err" | reason> ->
         if from_form != "" then
           tcvm_pricklypear_resp_html 400
@@ -3847,7 +4265,7 @@ def pp_os_parse_app_def_json slug_hint raw_json src_branch =
                  order = ord; kind = kind; checklist = cl; source_branch = src_branch
                }>)
 
-def pp_os_default_main_apps =
+export def pp_os_default_main_apps =
   [
     { slug = "notes"; name = "Notes"; subtitle = "Roam Outliner & CAS Markdown"; url = "/notes"; desktop = "Workspace"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "drive"; name = "Drive"; subtitle = "CAS Files & Sync"; url = "/drive"; desktop = "Workspace"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" };
@@ -6020,9 +6438,8 @@ def pp_os_filmstrip_showcase_js =
     "})();"
   ]
 
-def pp_os_filmstrip_showcase_css =
-  "<style>"
-  ++ "html,body{overscroll-behavior-x:none;overscroll-behavior:none}"
+export def pp_os_filmstrip_showcase_css =
+  "html,body{overscroll-behavior-x:none;overscroll-behavior:none}"
   ++ "body{padding:0;height:100vh;display:flex;flex-direction:column;overflow:hidden;background:var(--pp-bg-deep);color:var(--pp-text)}"
   ++ ".fs-topbar{height:40px;flex:0 0 40px;display:flex;align-items:center;gap:.5rem;padding:0 .65rem;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);font-size:.82rem}"
   ++ ".fs-brand{font-weight:700;color:var(--pp-ok);white-space:nowrap;text-decoration:none}"
@@ -6130,7 +6547,6 @@ def pp_os_filmstrip_showcase_css =
   ++ ".fs-pal-s{color:var(--pp-muted);font-size:.75rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-left:auto}"
   ++ ".fs-pal-item.is-sel .fs-pal-s,.fs-pal-item:hover .fs-pal-s{color:#dbeafe}"
   ++ "@media (max-width:960px){#fs-os-rail{width:48px;flex:0 0 48px}.fs-pane[data-width=half],.fs-pane[data-width=third]{width:92%;min-width:92%}#fs-review-panel{position:fixed;right:0;top:40px;bottom:0;z-index:99980;box-shadow:-12px 0 32px rgba(0,0,0,.6)}}"
-  ++ "</style>"
 
 def pp_os_render_filmstrip_shell req ident prefer_showcase =
   let _ = pp_os_ensure_system_main_seeded <> in
@@ -6226,7 +6642,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
   ++ "<link rel=\"icon\" href=\"/favicon.ico\" type=\"image/svg+xml\">"
   ++ "<title>Filmstrip (" ++ pp_os_html_esc branch_str ++ ") — Pricklypear OS</title>"
-  ++ pp_os_style ++ pp_os_filmstrip_showcase_css ++ "</head><body>"
+  ++ pp_os_style ++ "<link rel=\"stylesheet\" href=\"/static/filmstrip.css\"></head><body>"
   ++ "<header class=\"fs-topbar\" role=\"banner\">"
   ++ "<button type=\"button\" id=\"fs-toggle-rail\" class=\"pp-btn-ghost\" title=\"Toggle Left OS Rail (Alt+R)\">☰</button>"
   ++ "<a class=\"fs-brand\" href=\"/os\">Pricklypear OS</a>"
@@ -7529,6 +7945,82 @@ def pp_os_rpc_dispatch id_val method params ident =
         (match pp_os_live_override_clear asset with
          | <"ok" | cleared> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"cleared", jstr cleared>])
          | <"err" | e> -> pp_os_rpc_err id_val (-32602) e)
+  | "live.stage" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else if not ident.is_admin then pp_os_rpc_err id_val (-32003) "forbidden"
+      else
+        let src = pp_os_str_or "src" params "" in
+        let preview = match jget_bool "preview" params with | <"some" | b> -> b | _ -> true in
+        let note = pp_os_str_or "note" params "" in
+        (match pp_os_stage_patch ident src preview note with
+         | <"ok" | idx_h, saved> ->
+             let mk = fn kv ->
+               match kv with
+               | <d, rp> ->
+                   jobj [
+                     <"def", jstr d>;
+                     <"hash", jstr rp.hash>;
+                     <"status", jstr rp.status>;
+                     <"asset", jstr rp.asset>;
+                     <"preview_applied", jbool rp.preview_applied>;
+                     <"src_url", jstr ("/api/live/patch/" ++ d)>
+                   ]
+               | _ -> jobj []
+             in
+             pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"index_hash", jstr idx_h>; <"defs", jarr (list_map mk saved)>])
+         | <"err" | e> -> pp_os_rpc_err id_val (-32000) e)
+  | "live.patches" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else if not ident.is_admin then pp_os_rpc_err id_val (-32003) "forbidden"
+      else
+        let entries = pp_os_live_patch_list <> in
+        let mk = fn kv ->
+          match kv with
+          | <d, rp> ->
+              let ov_on =
+                if rp.asset == "" then false
+                else match pp_os_live_override_get rp.asset with | <"some" | _> -> true | _ -> false
+              in
+              jobj [
+                <"def", jstr d>;
+                <"hash", jstr rp.hash>;
+                <"status", jstr rp.status>;
+                <"asset", jstr rp.asset>;
+                <"author", jstr rp.author>;
+                <"note", jstr rp.note>;
+                <"override_active", jbool ov_on>;
+                <"src_url", jstr ("/api/live/patch/" ++ d)>
+              ]
+          | _ -> jobj []
+        in
+        pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"patches", jarr (list_map mk entries)>])
+  | "live.promote" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else if not ident.is_admin then pp_os_rpc_err id_val (-32003) "forbidden"
+      else
+        let dname = pp_os_str_or "def" params "" in
+        let note = pp_os_str_or "note" params "" in
+        (match pp_os_promote_patch ident dname note with
+         | <"ok" | rp, applied> ->
+             pp_os_rpc_ok id_val (jobj [
+               <"ok", jbool true>;
+               <"def", jstr rp.name>;
+               <"hash", jstr rp.hash>;
+               <"status", jstr rp.status>;
+               <"asset", jstr rp.asset>;
+               <"override_applied", jbool applied>;
+               <"src_url", jstr ("/api/live/patch/" ++ rp.name)>;
+               <"next_step", jstr ("pp-factory-release pull-live " ++ rp.name)>
+             ])
+         | <"err" | e> -> pp_os_rpc_err id_val (-32602) e)
+  | "live.clear_patch" ->
+      if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
+      else if not ident.is_admin then pp_os_rpc_err id_val (-32003) "forbidden"
+      else
+        let target = pp_os_str_or "def" params "*" in
+        (match pp_os_clear_patch ident target with
+         | <"ok" | cleared> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"cleared", jstr cleared>])
+         | <"err" | e> -> pp_os_rpc_err id_val (-32602) e)
   | "erde.thread" ->
       if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
       else pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
@@ -8246,6 +8738,24 @@ def pp_os_handle_api_live_src req ident path =
           ] src
       | _ -> tcvm_pricklypear_resp_text 404 "not_found"
 
+def pp_os_handle_api_live_patch_src req ident path =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" true false
+  else
+    let dname = bytes_trim (bytes_slice_from path 16) in
+    if dname == "" || bytes_contains dname "/" || bytes_contains dname ".." then
+      tcvm_pricklypear_resp_text 400 "invalid_def_name"
+    else
+      match pp_os_live_patch_read_src dname with
+      | <"ok" | h, st, src> ->
+          tcvm_pricklypear_resp_new 200 [
+            <"Content-Type", "text/plain; charset=utf-8">;
+            <"Cache-Control", "no-store">;
+            <"X-PP-CAS-Hash", h>;
+            <"X-PP-Patch-Status", st>
+          ] src
+      | _ -> tcvm_pricklypear_resp_text 404 "not_found"
+
 def pp_os_try_static req =
   let meth = req.method in
   let path = req.path in
@@ -8268,6 +8778,8 @@ def pp_os_try_static req =
         <"some" | pp_os_with_cors req (pp_os_static_serve "feedback.js" "application/javascript; charset=utf-8" "300" pp_os_feedback_widget_js)>
     | path == "/static/filmstrip.js" ->
         <"some" | pp_os_static_serve "filmstrip.js" "application/javascript; charset=utf-8" "300" pp_os_filmstrip_showcase_js>
+    | path == "/static/filmstrip.css" ->
+        <"some" | pp_os_static_serve "filmstrip.css" "text/css; charset=utf-8" "300" pp_os_filmstrip_showcase_css>
     | path == "/static/studio.js" ->
         <"some" | pp_os_static_serve "studio.js" "application/javascript; charset=utf-8" "300" pp_os_studio_js>
     | path == "/static/packages.js" ->
@@ -8501,6 +9013,8 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_api_compile req ident
   | bytes_starts_with "/api/live/src/" path && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_api_live_src req ident path
+  | bytes_starts_with "/api/live/patch/" path && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_live_patch_src req ident path
   | path == "/api/call" && meth == "POST" ->
       pp_os_handle_api_call req ident
   | path == "/profile" && (meth == "GET" || meth == "HEAD") ->

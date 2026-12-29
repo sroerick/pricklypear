@@ -416,9 +416,86 @@ def run_all_tests() -> None:
             assert new_meta["git_sha"] != base_sha
             print("PASS 7: checkpoint bundled 2 fixes -> deployed & refreshed CAS base_sha")
 
-            # 8. Fast raw REPL source clone (/api/live/src/<def>) + zero-restart admin static live override
+            # 8. REPL stdlib/image bindings + /static/filmstrip.css + admin patch stage/promote/clear + pull-live splicer
             orig_fs_js = urllib.request.urlopen(f"{base_url}/static/filmstrip.js", timeout=10).read().decode("utf-8")
-            repl_override_src = 'export def pp_os_filmstrip_showcase_js = "/* live-repl-override-ok */\\nconsole.log(1);"'
+            orig_fs_css = urllib.request.urlopen(f"{base_url}/static/filmstrip.css", timeout=10).read().decode("utf-8")
+            assert ".fs-pane" in orig_fs_css and "<style>" not in orig_fs_css, "filmstrip.css should be raw CSS"
+
+            # 8a. REPL eval uses core/std (`bytes_join`) + pure pp_os helper (`pp_os_html_esc`) with ZERO shims
+            ev_res = client.rpc("tuna.eval", {"expr": 'bytes_join "|" [pp_os_html_esc "<b>a</b>"; bytes_trim "  hi  "]'})
+            assert ev_res["value"] == "&lt;b&gt;a&lt;/b&gt;|hi", f"unexpected eval result: {ev_res}"
+
+            # 8b. Admin stage patch (`live.stage`) compiles with `import` + `bytes_join` + no `export` and does NOT pollute `live/admin`
+            live_before = client.rpc("live.list", {})["defs"]
+            css_patch_src = (
+                'import "core/std" [bytes_join]\n\n'
+                'def pp_os_filmstrip_showcase_css =\n'
+                '  bytes_join "\\n" [\n'
+                '    "/* live-css-patch-ok */";\n'
+                '    ".fs-pane{border-color:#7ee787}"\n'
+                '  ]'
+            )
+            st_res = client.rpc("live.stage", {"src": css_patch_src, "preview": False, "note": "green pane border test"})
+            assert st_res["ok"] is True and st_res["defs"][0]["def"] == "pp_os_filmstrip_showcase_css"
+            assert st_res["defs"][0]["status"] == "staged" and st_res["defs"][0]["preview_applied"] is False
+
+            # `live/admin` must remain completely unpolluted
+            live_after = client.rpc("live.list", {})["defs"]
+            assert [d["def"] for d in live_after] == [d["def"] for d in live_before], f"live/admin polluted: {live_after}"
+
+            # Because preview=False, /static/filmstrip.css is still untouched before promote
+            assert urllib.request.urlopen(f"{base_url}/static/filmstrip.css", timeout=10).read().decode("utf-8") == orig_fs_css
+
+            # Explicit admin `live.promote` activates the override (still never mutating system/main directly)
+            pr_res = client.rpc("live.promote", {"def": "pp_os_filmstrip_showcase_css", "note": "approved for pull-live"})
+            assert pr_res["ok"] is True and pr_res["status"] == "promoted" and pr_res["override_applied"] is True
+            with urllib.request.urlopen(f"{base_url}/static/filmstrip.css", timeout=10) as fr_css:
+                overridden_css = fr_css.read().decode("utf-8")
+                assert "live-css-patch-ok" in overridden_css and ".fs-pane{border-color:#7ee787}" in overridden_css
+                assert fr_css.headers.get("X-PP-Live-Override") == "1"
+
+            patches = client.rpc("live.patches", {})["patches"]
+            p_css = next(p for p in patches if p["def"] == "pp_os_filmstrip_showcase_css")
+            assert p_css["status"] == "promoted" and p_css["override_active"] is True
+
+            # Raw /api/live/patch/<def> returns exact unescaped source + status header
+            preq = urllib.request.Request(f"{base_url}/api/live/patch/pp_os_filmstrip_showcase_css", headers={"Authorization": f"Bearer {admin_tok}"})
+            with urllib.request.urlopen(preq, timeout=10) as pr:
+                assert pr.read().decode("utf-8") == css_patch_src
+                assert pr.headers.get("X-PP-Patch-Status") == "promoted"
+                assert len(pr.headers.get("X-PP-CAS-Hash", "")) == 64
+
+            # 8c. `pp-factory-release pull-live` clones, strips `import`, preserves target's `export` modifier, splices cleanly, and clears
+            dummy_tuna = Path(tmp) / "dummy_runtime.tuna"
+            dummy_tuna.write_text(
+                'def keep_top = "top"\n\n'
+                'export def pp_os_filmstrip_showcase_css =\n'
+                '  "old css"\n\n'
+                'def keep_bottom = "bottom"\n',
+                encoding="utf-8",
+            )
+            pull_res = rel_mod.cmd_pull_live(
+                client,
+                def_name="pp_os_filmstrip_showcase_css",
+                target_file=str(dummy_tuna),
+                repo_dir=repo_dir,
+                source="patch",
+                clear=True,
+                verify=False,
+            )
+            assert pull_res["ok"] is True and pull_res["changed"] is True and pull_res["cleared"] == "pp_os_filmstrip_showcase_css"
+            spliced = dummy_tuna.read_text(encoding="utf-8")
+            assert "import " not in spliced
+            assert 'export def pp_os_filmstrip_showcase_css =\n  bytes_join' in spliced
+            assert 'def keep_top = "top"' in spliced and 'def keep_bottom = "bottom"' in spliced
+
+            # Clearing patch restored original /static/filmstrip.css and removed patch from index
+            with urllib.request.urlopen(f"{base_url}/static/filmstrip.css", timeout=10) as fr_css2:
+                assert fr_css2.read().decode("utf-8") == orig_fs_css and fr_css2.headers.get("X-PP-Live-Override") is None
+            assert client.rpc("live.patches", {})["patches"] == []
+
+            # 8d. Legacy /api/compile + /api/live/src/<user>/<def> + /static/filmstrip.js override still works with `bytes_join`
+            repl_override_src = 'export def pp_os_filmstrip_showcase_js =\n  bytes_join "\\n" ["/* live-repl-override-ok */"; "console.log(1);"]'
             creq = urllib.request.Request(
                 f"{base_url}/api/compile",
                 data=json.dumps({"src": repl_override_src}).encode("utf-8"),
@@ -428,29 +505,22 @@ def run_all_tests() -> None:
             cres = json.loads(urllib.request.urlopen(creq, timeout=20).read().decode("utf-8"))
             assert cres["ok"] is True
 
-            # Raw source endpoint returns exact unescaped Tuna source in <1s
             sreq = urllib.request.Request(f"{base_url}/api/live/src/admin/pp_os_filmstrip_showcase_js", headers={"Authorization": f"Bearer {admin_tok}"})
             with urllib.request.urlopen(sreq, timeout=10) as sr:
-                raw_src = sr.read().decode("utf-8")
-                assert raw_src == repl_override_src, f"raw src mismatch: {raw_src!r}"
+                assert sr.read().decode("utf-8") == repl_override_src
                 assert len(sr.headers.get("X-PP-CAS-Hash", "")) == 64
 
-            # /static/filmstrip.js immediately serves the admin REPL override with X-PP-Live-Override: 1
             with urllib.request.urlopen(f"{base_url}/static/filmstrip.js", timeout=10) as fr:
                 overridden_js = fr.read().decode("utf-8")
-                assert "live-repl-override-ok" in overridden_js
-                assert fr.headers.get("X-PP-Live-Override") == "1"
+                assert "live-repl-override-ok" in overridden_js and fr.headers.get("X-PP-Live-Override") == "1"
 
             ovs = client.rpc("live.overrides", {})
-            assert "filmstrip.js" in ovs["active"], ovs
-
-            # Clearing override immediately restores original booted .tpack JS
+            assert "filmstrip.js" in ovs["active"] and "filmstrip.css" in ovs["supported"], ovs
             clr = client.rpc("live.clear_override", {"asset": "filmstrip.js"})
             assert clr["cleared"] == "filmstrip.js"
             with urllib.request.urlopen(f"{base_url}/static/filmstrip.js", timeout=10) as fr2:
-                restored_js = fr2.read().decode("utf-8")
-                assert restored_js == orig_fs_js and fr2.headers.get("X-PP-Live-Override") is None
-            print("PASS 8: live REPL raw source clone (/api/live/src/*) + zero-restart admin static override & clear verified")
+                assert fr2.read().decode("utf-8") == orig_fs_js and fr2.headers.get("X-PP-Live-Override") is None
+            print("PASS 8: REPL stdlib/image bindings + filmstrip.css static override + stage/promote/clear + pull-live splicer verified")
 
             # 9. Local dev-box Chromium CDP staging & screenshot -> CAS blob upload
             if CDP_REVIEW_MJS.is_file() and Path(CHROMIUM_BIN).exists():
