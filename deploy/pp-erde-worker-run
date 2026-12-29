@@ -107,6 +107,7 @@ OPTIONAL_TRUSTED_PACKAGES: dict[str, str] = {
 
 WORKER_OPTIONAL_PKG_NAMES = frozenset({
     "core/json",
+    "pkg/pp_bugs",
     "pkg/tcvm_pp_notes",
     "pkg/tcvm_pp_onetree",
 })

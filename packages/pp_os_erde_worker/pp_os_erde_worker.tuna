@@ -4,7 +4,7 @@
 -- `tcvm serve --authority data` web process.
 
 import "core/std" [
-  list_len, list_rev, list_map, list_filter, list_drop, list_mem, kv_get, kv_set,
+  list_len, list_rev, list_map, list_filter, list_drop, list_mem, kv_get, kv_set, kv_del,
   bytes_len, bytes_slice, bytes_slice_from, bytes_at, bytes_find, bytes_trim,
   bytes_join, bytes_split, bytes_starts_with, bytes_contains,
   bytes_sha256, int_to_bytes, dedup, sort_bytes, ascii_lower,
@@ -12,6 +12,9 @@ import "core/std" [
 ]
 import "core/json" [
   json_parse, json_encode, jobj, jstr, jint, jbool, jarr, jget_str, json_get
+]
+import "pkg/pp_bugs" [
+  pp_bugs_create_from_json
 ]
 import "pkg/tcvm_pp_notes" [
   tcvm_pp_notes_docs_list,
@@ -49,8 +52,8 @@ def ew_default_policy_for user =
     "";
     "CORE CAPABILITIES:";
     "1. Roam Knowledge Graph (/notes): Use notes_list, notes_read, and notes_write to create and extend structured rose-tree outlines in CAS (with TODO/DONE states and tags).";
-    "2. Live Self-Extending Apps (/live/" ++ user ++ "/<name>): Use tuna_compile, live_test, live_list, app_install, and open_pane to build, verify, mount onto the user's Filmstrip menu, and open persistent web apps side-by-side — zero restarts required.";
-    "3. Live Exploration: Use tuna_eval, image_defs, image_call, and cas_get to inspect packages and test logic.";
+    "2. Live Self-Extending Apps (/live/" ++ user ++ "/<name>): Use tuna_compile, live_test, live_list, live_delete, app_install, app_uninstall, and open_pane to build, verify, mount onto the user's Filmstrip menu, clean up, and open persistent web apps side-by-side — zero restarts required.";
+    "3. Live Exploration & Feedback: Use tuna_eval, image_defs, image_call, and cas_get to inspect packages and test logic. If you hit a genuine Pricklypear OS papercut, missing capability, or platform bug while helping the user, call `file_feedback` to log a concise ticket to the user's CAS /feedback board.";
     "";
     "PROTOCOL FOR BUILDING A LIVE APP (use the declarative TEA init/update/view pattern — ZERO manual POST/CAS/CSRF boilerplate!):";
     "Step 1 — Define 3 small functions in Tuna: `<app>_init`, `<app>_update state msg`, and `<app>_view state`.";
@@ -264,11 +267,13 @@ def ew_tool_tuna_eval user src =
     let comp =
       match prim("tuna.compile", "expr", trimmed) with
       | <true, thunk> -> <"ok" | thunk>
-      | <false, _> when bytes_starts_with "(" trimmed ->
+      | <false, err1> when bytes_starts_with "(" trimmed ->
           (match prim("tuna.compile", "program", "(export def _eval (_) " ++ trimmed ++ ")") with
            | <true, defs> ->
                (match kv_get "_eval" defs with | <"some" | th> -> <"ok" | th> | _ -> <"err" | "no_entry">)
-           | _ -> <"err" | "compile_error">)
+           | <false, err2> -> <"err" | "compile_error: " ++ ew_render_val err2>
+           | _ -> <"err" | "compile_error: " ++ ew_render_val err1>)
+      | <false, err1> -> <"err" | "compile_error: " ++ ew_render_val err1>
       | _ -> <"err" | "compile_error">
     in
     match comp with
@@ -567,6 +572,88 @@ def ew_tool_app_install user tinp =
     in
     save_branch 6
 
+def ew_tool_app_uninstall user tinp =
+  let slug = ascii_lower (bytes_trim (ew_str_or "slug" tinp "")) in
+  if not (ew_slug_valid slug) then <"err" | "invalid_slug">
+  else
+    let b_root = "branch/" ++ user ++ "/personal" in
+    let rec drop_branch tries =
+      if tries <= 0 then <"err" | "cas_conflict">
+      else
+        let prev = prim("store.get_root", b_root) in
+        match prev with
+        | <true, h> ->
+            (match prim("store.get", h) with
+             | <true, m> ->
+                 let next_m = {
+                   owner = m.owner; name = m.name; kind = m.kind; parent = m.parent;
+                   seq = m.seq + 1; defs = kv_del ("app:" ++ slug) m.defs;
+                   routes = m.routes; templates = m.templates; base_hash = m.base_hash
+                 } in
+                 let nh = prim("store.put", next_m) in
+                 if prim("store.cas_root", b_root, prev, nh) then
+                   <"ok" | "uninstalled '" ++ slug ++ "' from " ++ user ++ "/personal menu">
+                 else drop_branch (tries - 1)
+             | _ -> <"ok" | "app '" ++ slug ++ "' not installed on " ++ user ++ "/personal">)
+        | _ -> <"ok" | "app '" ++ slug ++ "' not installed on " ++ user ++ "/personal">
+    in
+    drop_branch 6
+
+def ew_tool_live_delete user tinp =
+  let dname = bytes_trim (ew_str_or "def" tinp "") in
+  if not (ew_slug_valid (ascii_lower dname)) then <"err" | "invalid_def_name">
+  else
+    let idx_root = "live/" ++ user ++ "/index" in
+    let targets = [dname; dname ++ "_init"; dname ++ "_update"; dname ++ "_view"] in
+    let rec drop_idx tries =
+      if tries <= 0 then <"err" | "cas_conflict">
+      else
+        let prev = prim("store.get_root", idx_root) in
+        match prev with
+        | <true, h> ->
+            (match prim("store.get", h) with
+             | <true, xs> ->
+                 let next_xs = list_filter (fn kv ->
+                   match kv with
+                   | <k, _> -> not (list_mem k targets)
+                   | _ -> true
+                 ) xs in
+                 let removed_cnt = list_len xs - list_len next_xs in
+                 let nh = prim("store.put", next_xs) in
+                 if prim("store.cas_root", idx_root, prev, nh) then
+                   let _ = ew_tool_app_uninstall user (jobj [<"slug", jstr (ascii_lower dname)>]) in
+                   if removed_cnt == 0 then <"ok" | "no live defs matched '" ++ dname ++ "' (also checked menu)">
+                   else <"ok" | "deleted " ++ int_to_bytes removed_cnt ++ " live def(s) for '" ++ dname ++ "' and removed from menu">
+                 else drop_idx (tries - 1)
+             | _ -> <"ok" | "no live index for " ++ user>)
+        | _ -> <"ok" | "no live index for " ++ user>
+    in
+    drop_idx 6
+
+def ew_tool_file_feedback user tinp =
+  let title = bytes_trim (ew_str_or "title" tinp "") in
+  let notes = bytes_trim (ew_str_or "notes" tinp "") in
+  let app = ascii_lower (bytes_trim (ew_str_or "app" tinp "erde")) in
+  let verdict = ascii_lower (bytes_trim (ew_str_or "verdict" tinp "needs_work")) in
+  let severity = ascii_lower (bytes_trim (ew_str_or "severity" tinp "medium")) in
+  let route = bytes_trim (ew_str_or "route" tinp "/erde") in
+  if title == "" && notes == "" then <"err" | "title or notes required">
+  else
+    let eff_title = if title != "" then title else (if bytes_len notes > 100 then bytes_slice notes 0 100 else notes) in
+    let eff_notes = if notes != "" then notes else eff_title in
+    let doc = jobj [
+      <"app", jstr (if app == "" then "erde" else app)>;
+      <"title", jstr eff_title>;
+      <"notes", jstr eff_notes>;
+      <"verdict", jstr verdict>;
+      <"severity", jstr severity>;
+      <"route", jstr route>;
+      <"batch", jstr "erde-papercuts">
+    ] in
+    match pp_bugs_create_from_json ("erde:" ++ user) doc with
+    | <"ok" | entry> -> <"ok" | "filed " ++ entry.id ++ " (/feedback): " ++ entry.title>
+    | <"err" | e> -> <"err" | "feedback_error: " ++ e>
+
 def ew_tool_open_pane user tinp =
   let url = bytes_trim (ew_str_or "url" tinp "") in
   let slug = ascii_lower (bytes_trim (ew_str_or "slug" tinp "")) in
@@ -657,6 +744,32 @@ export def pp_os_erde_tools =
     ]>;
     <"required", jarr [jstr "url"]>
   ] in
+  let live_delete_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"def", jobj [<"type", jstr "string">; <"description", jstr "Live app or def name to delete from /live/<user>/* (also removes TEA _init/_update/_view and unmounts from menu)">]>
+    ]>;
+    <"required", jarr [jstr "def"]>
+  ] in
+  let app_uninstall_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"slug", jobj [<"type", jstr "string">; <"description", jstr "App slug to remove from the user's personal Filmstrip menu">]>
+    ]>;
+    <"required", jarr [jstr "slug"]>
+  ] in
+  let file_feedback_schema = jobj [
+    <"type", jstr "object">;
+    <"properties", jobj [
+      <"title", jobj [<"type", jstr "string">; <"description", jstr "Short summary of the OS papercut, bug, or feature idea">]>;
+      <"notes", jobj [<"type", jstr "string">; <"description", jstr "Detailed description, repro steps, or error message">]>;
+      <"app", jobj [<"type", jstr "string">; <"description", jstr "Affected OS area/app slug (e.g. erde, notes, filmstrip, live, repl)">]>;
+      <"verdict", jobj [<"type", jstr "string">; <"description", jstr "One of: needs_work, bug, idea, on_track">]>;
+      <"severity", jobj [<"type", jstr "string">; <"description", jstr "One of: low, medium, high, critical">]>;
+      <"route", jobj [<"type", jstr "string">; <"description", jstr "Optional route where the issue occurred (e.g. /erde or /live/admin/counter)">]>
+    ]>;
+    <"required", jarr [jstr "title"; jstr "notes"]>
+  ] in
   [
     <"tool_def" | "notes_list", "List all Roam note documents in /notes for the current user", empty_schema>;
     <"tool_def" | "notes_read", "Read the full outline tree of a Roam note document in /notes", notes_read_schema>;
@@ -664,8 +777,11 @@ export def pp_os_erde_tools =
     <"tool_def" | "tuna_compile", "Compile a Tuna program and mount live /live/<user>/<def> web app routes in CAS", comp_schema>;
     <"tool_def" | "live_test", "Execute a compiled /live/<user>/<def> handler with a simulated GET/POST request to verify it works", test_schema>;
     <"tool_def" | "live_list", "List all compiled /live/<user>/* apps and preview their Tuna source code", empty_schema>;
+    <"tool_def" | "live_delete", "Delete a compiled /live/<user>/<def> app (and any TEA _init/_update/_view defs) and remove it from the user's menu", live_delete_schema>;
     <"tool_def" | "app_install", "Install a live app onto the user's personal Filmstrip branch menu (Left OS Rail + Command Palette) and open it side-by-side in Filmstrip", app_install_schema>;
+    <"tool_def" | "app_uninstall", "Remove an installed app from the user's personal Filmstrip branch menu", app_uninstall_schema>;
     <"tool_def" | "open_pane", "Open or reload a live app (/live/<user>/<def>) or note (/notes/<doc_id>) in a side-by-side Filmstrip pane", open_pane_schema>;
+    <"tool_def" | "file_feedback", "File an OS papercut, bug report, or improvement ticket directly into the user's CAS /feedback board", file_feedback_schema>;
     <"tool_def" | "tuna_eval", "Compile and evaluate a Tuna ML or Lisp expression in-VM", eval_schema>;
     <"tool_def" | "image_defs", "List exported definitions booted in the live Pricklypear OS image", empty_schema>;
     <"tool_def" | "image_call", "Invoke an exported function from any booted .tpack package", call_schema>;
@@ -675,8 +791,8 @@ export def pp_os_erde_tools =
 export def pp_os_erde_tool_names =
   [
     "notes_list"; "notes_read"; "notes_write";
-    "tuna_compile"; "live_test"; "live_list";
-    "app_install"; "open_pane";
+    "tuna_compile"; "live_test"; "live_list"; "live_delete";
+    "app_install"; "app_uninstall"; "open_pane"; "file_feedback";
     "tuna_eval"; "image_defs"; "image_call"; "cas_get"
   ]
 
@@ -694,10 +810,16 @@ export def pp_os_erde_exec_tool user tname tinp =
       ew_tool_live_test user tinp
   | "live_list" ->
       ew_tool_live_list user
+  | "live_delete" ->
+      ew_tool_live_delete user tinp
   | "app_install" ->
       ew_tool_app_install user tinp
+  | "app_uninstall" ->
+      ew_tool_app_uninstall user tinp
   | "open_pane" ->
       ew_tool_open_pane user tinp
+  | "file_feedback" ->
+      ew_tool_file_feedback user tinp
   | "tuna_eval" ->
       ew_tool_tuna_eval user (ew_str_or "expr" tinp "")
   | "image_defs" ->
@@ -1072,11 +1194,11 @@ export def pp_os_erde_worker_tick user =
                      "err:" ++ tid)))
 
 spec pp_os_erde_tools
-  "Exposes 12 OS/Roam/App-builder/Filmstrip tools, enforces user CAS read/write isolation, validates LLM config and app URLs, and bounds thread history."
+  "Exposes 15 OS/Roam/App-builder/Filmstrip/Feedback tools, enforces user CAS read/write isolation, validates LLM config and app URLs, and bounds thread history."
   status implemented
   caps []
   accept "tool list and tool names align and validate app/pane URLs safely" =
-    list_len pp_os_erde_tools == 12 && list_len pp_os_erde_tool_names == 12
+    list_len pp_os_erde_tools == 15 && list_len pp_os_erde_tool_names == 15
     && ew_app_url_allowed "alice" "/live/alice/counter"
     && ew_app_url_allowed "alice" "/notes/daily"
     && not (ew_app_url_allowed "alice" "/live/bob/counter")
