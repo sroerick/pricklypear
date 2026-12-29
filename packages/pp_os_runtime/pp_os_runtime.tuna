@@ -6398,7 +6398,8 @@ def pp_os_filmstrip_showcase_js =
     "  });";
     "  if (!desktops.length) desktops.push({ id: 'desk-workspace', name: 'Workspace', batchId: 'desk-workspace', apps: [], panes: [], focusSlug: '' });";
     "  var curDeskIdx = 0;";
-    "  var railCollapsed = false;";
+    "  var lastNarrow = window.innerWidth <= 960;";
+    "  var railCollapsed = lastNarrow;";
     "  var panelOpen = hasReview;";
     "  var palOpen = false;";
     "  var palSel = 0;";
@@ -6779,6 +6780,7 @@ def pp_os_filmstrip_showcase_js =
     "  function openPalette(){ if (!palWrap) return; palOpen = true; palSel = 0; palInput.value = ''; renderPalette(); setTimeout(function(){ palInput.focus(); }, 10); }";
     "  function renderAll(scrollToFocus){ renderRail(); renderTopTabs(); renderStage(scrollToFocus); renderPanel(); }";
     "  var railBtn = document.getElementById('fs-toggle-rail'); if (railBtn) railBtn.onclick = function(){ railCollapsed = !railCollapsed; renderRail(); };";
+    "  window.addEventListener('resize', function(){ var n = window.innerWidth <= 960; if (n !== lastNarrow) { lastNarrow = n; railCollapsed = n; renderRail(); } });";
     "  var panelBtn = document.getElementById('fs-toggle-panel'); if (panelBtn) panelBtn.onclick = function(){ panelOpen = !panelOpen; renderPanel(); };";
     "  var horseBtn = document.getElementById('fs-toggle-horse'); if (horseBtn) horseBtn.onclick = toggleHorse;";
     "  var railHorse = document.getElementById('fs-rail-horse'); if (railHorse) railHorse.onclick = toggleHorse;";
@@ -6909,9 +6911,10 @@ def pp_os_filmstrip_showcase_js =
   ]
 
 export def pp_os_filmstrip_showcase_css =
-  "html,body{overscroll-behavior-x:none;overscroll-behavior:none}"
-  ++ "body{padding:0;height:100vh;display:flex;flex-direction:column;overflow:hidden;background:var(--pp-bg-deep);color:var(--pp-text)}"
-  ++ ".fs-topbar{height:40px;flex:0 0 40px;display:flex;align-items:center;gap:.5rem;padding:0 .65rem;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);font-size:.82rem}"
+  "html{height:100%;width:100%;max-width:100%;overflow:hidden;overscroll-behavior:none}"
+  ++ "body{position:fixed;inset:0;margin:0;padding:0;width:100%;height:100%;max-width:100%;max-height:100%;display:flex;flex-direction:column;overflow:hidden;overscroll-behavior:none;background:var(--pp-bg-deep);color:var(--pp-text)}"
+  ++ ".fs-topbar{width:100%;max-width:100%;min-width:0;overflow:hidden;height:40px;flex:0 0 40px;display:flex;align-items:center;gap:.45rem;padding:0 .6rem;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);font-size:.82rem}"
+  ++ "#fs-top-desk{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1 1 auto}"
   ++ ".fs-brand{font-weight:700;color:var(--pp-ok);white-space:nowrap;text-decoration:none}"
   ++ ".fs-pal-trigger{background:var(--pp-bg);color:var(--pp-muted);border:1px solid var(--pp-border);border-radius:6px;padding:.22rem .6rem;font-size:.78rem;cursor:pointer;white-space:nowrap;font-family:inherit}"
   ++ ".fs-pal-trigger:hover{border-color:var(--pp-accent);color:var(--pp-text)}"
@@ -6924,12 +6927,14 @@ export def pp_os_filmstrip_showcase_css =
   ++ ".fs-num{opacity:.65;font-size:.7rem}"
   ++ ".fs-dot{font-size:.76rem}.dot-ok{color:var(--pp-ok)}.dot-warn{color:var(--pp-warn)}.dot-bug{color:var(--pp-err)}.dot-idea{color:var(--pp-accent)}.dot-none{color:var(--pp-muted)}"
   ++ ".fs-cnt{background:rgba(0,0,0,.35);border-radius:999px;padding:0 .35rem;font-size:.68rem}"
-  ++ ".fs-top-right{display:flex;gap:.35rem;align-items:center;flex:0 0 auto}"
+  ++ ".fs-top-right{display:flex;gap:.3rem;align-items:center;flex:0 1 auto;min-width:0;overflow-x:auto;scrollbar-width:none;white-space:nowrap}"
+  ++ ".fs-top-right::-webkit-scrollbar{display:none}"
+  ++ ".fs-top-right>*{flex:0 0 auto;white-space:nowrap}"
   ++ ".fs-top-right a.pp-btn-ghost{text-decoration:none}"
   ++ ".fs-top-right button.is-active{background:var(--pp-accent-bg);border-color:var(--pp-accent);color:#fff}"
-  ++ ".fs-branch-select{width:auto;margin:0;padding:.18rem .45rem;font-size:.76rem;background:var(--pp-bg);color:var(--pp-ok);border:1px solid var(--pp-border);border-radius:6px}"
-  ++ ".fs-shell{flex:1 1 auto;min-height:0;display:flex;overflow:hidden}"
-  ++ "#fs-os-rail{width:220px;flex:0 0 220px;display:flex;flex-direction:column;background:var(--pp-surface);border-right:1px solid var(--pp-border);padding:.55rem;gap:.65rem;overflow-y:auto;transition:width .15s ease}"
+  ++ ".fs-branch-select{width:auto;max-width:160px;overflow:hidden;text-overflow:ellipsis;margin:0;padding:.18rem .45rem;font-size:.76rem;background:var(--pp-bg);color:var(--pp-ok);border:1px solid var(--pp-border);border-radius:6px}"
+  ++ ".fs-shell{width:100%;max-width:100%;flex:1 1 auto;min-width:0;min-height:0;display:flex;overflow:hidden}"
+  ++ "#fs-os-rail{width:220px;flex:0 0 220px;min-height:0;max-height:100%;display:flex;flex-direction:column;background:var(--pp-surface);border-right:1px solid var(--pp-border);padding:.55rem;gap:.65rem;overflow-x:hidden;overflow-y:auto;transition:width .15s ease}"
   ++ "#fs-os-rail.is-collapsed{width:48px;flex:0 0 48px;padding:.45rem .35rem}"
   ++ "#fs-os-rail.is-collapsed .fs-rlbl,#fs-os-rail.is-collapsed .fs-rcnt,#fs-os-rail.is-collapsed .fs-rail-hdr span,#fs-os-rail.is-collapsed .fs-rail-x,#fs-os-rail.is-collapsed .fs-wchip,#fs-os-rail.is-collapsed .fs-rail-empty{display:none}"
   ++ ".fs-rail-sec{display:flex;flex-direction:column;gap:.25rem}"
@@ -6960,9 +6965,9 @@ export def pp_os_filmstrip_showcase_css =
   ++ ".fs-rail-x:hover{color:var(--pp-err)}"
   ++ ".fs-rail-empty{font-size:.74rem;color:var(--pp-muted);padding:.2rem .4rem;font-style:italic}"
   ++ ".fs-rail-foot{margin-top:auto;padding-top:.5rem;border-top:1px solid var(--pp-border);display:flex;flex-direction:column;gap:.25rem}"
-  ++ "#fs-stage{flex:1 1 auto;min-width:0;display:flex;gap:8px;padding:8px;overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:none;overscroll-behavior:none;scroll-behavior:smooth;scroll-snap-type:x proximity}"
+  ++ "#fs-stage{flex:1 1 auto;min-width:0;min-height:0;max-height:100%;display:flex;gap:8px;padding:8px;overflow-x:auto;overflow-y:hidden;overscroll-behavior:none;scroll-behavior:smooth;scroll-snap-type:x proximity}"
   ++ "#fs-empty-desk{flex:1 1 auto;display:none;flex-direction:column;align-items:center;justify-content:center;color:var(--pp-muted);gap:.6rem;border:1px dashed var(--pp-border);border-radius:10px}"
-  ++ ".fs-pane{flex:1 0 auto;height:100%;display:flex;flex-direction:column;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;overflow:hidden;scroll-snap-align:start;transition:width .16s ease,flex-basis .16s ease}"
+  ++ ".fs-pane{flex:1 0 auto;height:100%;min-height:0;max-height:100%;display:flex;flex-direction:column;background:var(--pp-surface);border:1px solid var(--pp-border);border-radius:8px;overflow:hidden;scroll-snap-align:start;transition:width .16s ease,flex-basis .16s ease}"
   ++ ".fs-pane[data-width=full]{flex:0 0 100%;width:100%;min-width:100%}"
   ++ ".fs-pane[data-width=half]{flex:1 0 calc(50% - 4px);min-width:360px}"
   ++ ".fs-pane[data-width=third]{flex:1 0 calc(33.33% - 6px);min-width:300px}"
@@ -6986,7 +6991,7 @@ export def pp_os_filmstrip_showcase_css =
   ++ ".fs-ibtn{display:inline-flex;align-items:center;justify-content:center;background:transparent;color:var(--pp-muted);border:1px solid transparent;border-radius:4px;padding:.14rem .32rem;font-size:.76rem;cursor:pointer;text-decoration:none;line-height:1.2}"
   ++ ".fs-ibtn:hover{background:var(--pp-surface-2);color:#fff;text-decoration:none}"
   ++ ".fs-ibtn.is-active{color:var(--pp-warn);border-color:var(--pp-border)}"
-  ++ ".fs-frame{flex:1 1 auto;width:100%;height:100%;border:0;background:var(--pp-bg)}"
+  ++ ".fs-frame{flex:1 1 auto;min-height:0;width:100%;height:100%;border:0;background:var(--pp-bg)}"
   ++ "#fs-review-panel{width:330px;flex:0 0 330px;display:flex;flex-direction:column;background:var(--pp-surface);border-left:1px solid var(--pp-border);padding:.65rem;overflow-y:auto;gap:.55rem}"
   ++ ".fs-rv-head{display:flex;justify-content:space-between;align-items:center;gap:.45rem}"
   ++ ".fs-rv-head h1{font-size:1rem;margin:0}"
@@ -7016,7 +7021,9 @@ export def pp_os_filmstrip_showcase_css =
   ++ ".fs-pal-l{font-weight:600;flex:0 0 auto}"
   ++ ".fs-pal-s{color:var(--pp-muted);font-size:.75rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-left:auto}"
   ++ ".fs-pal-item.is-sel .fs-pal-s,.fs-pal-item:hover .fs-pal-s{color:#dbeafe}"
-  ++ "@media (max-width:960px){#fs-os-rail{width:48px;flex:0 0 48px}.fs-pane[data-width=half],.fs-pane[data-width=third]{width:92%;min-width:92%}#fs-review-panel{position:fixed;right:0;top:40px;bottom:0;z-index:99980;box-shadow:-12px 0 32px rgba(0,0,0,.6)}}"
+  ++ "@media (max-width:1080px){#fs-top-desk{display:none}.fs-topbar{gap:.3rem;padding:0 .45rem}.fs-branch-select{max-width:120px}.fs-top-right .pp-btn-ghost,.fs-top-right .pp-theme-sel{padding:.18rem .42rem!important;font-size:.75rem!important}}"
+  ++ "@media (max-width:960px){#fs-os-rail:not(.is-collapsed){position:fixed;left:0;top:40px;bottom:0;width:236px;flex:0 0 236px;z-index:99975;box-shadow:12px 0 32px rgba(0,0,0,.6)}.fs-pane[data-width=half],.fs-pane[data-width=third]{flex:0 0 100%;width:100%;min-width:100%}#fs-review-panel{position:fixed;right:0;top:40px;bottom:0;z-index:99980;box-shadow:-12px 0 32px rgba(0,0,0,.6)}}"
+  ++ "@media (max-width:760px){.fs-brand{display:none}.fs-branch-select{max-width:96px}}"
 
 def pp_os_render_filmstrip_shell req ident prefer_showcase =
   let _ = pp_os_ensure_system_main_seeded <> in
@@ -7112,7 +7119,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
   ++ "<link rel=\"icon\" href=\"/favicon.ico\" type=\"image/svg+xml\">"
   ++ "<title>Filmstrip (" ++ pp_os_html_esc branch_str ++ ") — Pricklypear OS</title>"
-  ++ pp_os_style ++ "<link rel=\"stylesheet\" href=\"/static/filmstrip.css\"></head><body>"
+  ++ pp_os_style ++ "<link rel=\"stylesheet\" href=\"/static/filmstrip.css?v=2\"></head><body>"
   ++ "<header class=\"fs-topbar\" role=\"banner\">"
   ++ "<button type=\"button\" id=\"fs-toggle-rail\" class=\"pp-btn-ghost\" title=\"Toggle Left OS Rail (Alt+R)\">☰</button>"
   ++ "<a class=\"fs-brand\" href=\"/\">Pricklypear OS</a>"
@@ -7146,7 +7153,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ "</div>"
   ++ "<script id=\"fs-shell-data\" type=\"application/json\">" ++ safe_payload ++ "</script>"
   ++ "<script src=\"/static/theme.js\" defer></script>"
-  ++ "<script src=\"/static/filmstrip.js\" defer></script>"
+  ++ "<script src=\"/static/filmstrip.js?v=2\" defer></script>"
   ++ (if fb_widget_on then pp_os_feedback_script_tag "shell" else "")
   ++ "</body></html>"
 
