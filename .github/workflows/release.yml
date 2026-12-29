@@ -102,17 +102,19 @@ jobs:
           chmod +x scripts/build-release.sh
           TUNA_NATIVE=/tmp/tuna-sdk ./scripts/build-release.sh
 
-      - name: Build web, worker, and showcase container targets
+      - name: Build web, worker, blobs, and showcase container targets
         run: |
           docker build --platform linux/amd64 --target web -t pricklypear-web:test .
           docker build --platform linux/amd64 --target worker -t pricklypear-worker:test .
+          docker build --platform linux/amd64 --target blobs -t pricklypear-blobs:test .
           docker build --platform linux/amd64 --target showcase -t pricklypear-showcase:test .
 
-      - name: Smoke test containerized Pi+Roam Studio, X25519 vault, Erde notes & showcase
+      - name: Smoke test containerized Pi+Roam Studio, X25519 vault, blobs, Erde notes & showcase
         run: |
           docker network create pp-test-net
           docker volume create pp-test-data
           docker volume create pp-test-vault
+          docker volume create pp-test-blobs
           docker volume create pp-test-suite
 
           docker run -d --name pp-web --network pp-test-net \
@@ -129,6 +131,7 @@ jobs:
           curl -fsS http://127.0.0.1:18080/ | grep -q "Welcome to Pricklypear"
           curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/ | grep -q "fs-shell-data"
           curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/studio | grep -q "What do you want to create?"
+          curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/api/branches | grep -q '"system/main"'
 
           docker run -d --name pp-worker --network pp-test-net \
             -v pp-test-data:/data \
@@ -147,13 +150,26 @@ jobs:
           curl -fsS -H "Authorization: Bearer ci-tok-123" -H "Content-Type: application/json" \
             -d "{\"slot\":\"openai\",\"provider\":\"openai\",\"api_key\":\"${secret}\"}" \
             http://127.0.0.1:18080/api/profile/keys | grep -q "USER:openai"
-          unsealed="$(docker exec pp-worker python3 /usr/local/bin/pp-erde-worker-run --unseal-test admin openai)"
+          unsealed="$(docker exec -e PP_ALLOW_UNSEAL_TEST=1 pp-worker python3 /usr/local/bin/pp-erde-worker-run --unseal-test admin openai)"
           test "$unsealed" = "$secret"
 
           # Verify cross-container Erde notes_write -> web /notes
           docker exec pp-worker /usr/local/bin/tcvm call /data/store --authority worker pp_os_erde_exec_tool_json \
             '{"user":"admin","tool":"notes_write","input":{"doc_id":"ci-note","title":"CI Roam Note"}}' | grep -q '"ok":true'
           curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/notes/ci-note | grep -q "CI Roam Note"
+
+          # Verify capability-separated 1:1 raw blob gateway container
+          docker run -d --name pp-blobs --network pp-test-net \
+            -p 127.0.0.1:18086:18086 \
+            -e PP_CORE_URL=http://pp-web:18080 \
+            -v pp-test-blobs:/blobs \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            pricklypear-blobs:test
+          for i in $(seq 1 20); do
+            curl -fsS http://127.0.0.1:18086/api/drive/blobs/health >/dev/null 2>&1 && break
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18086/api/drive/blobs/health | grep -q '"ok":true'
 
           # Verify opt-in showcase office container
           docker run -d --name pp-office --network pp-test-net \
@@ -167,8 +183,8 @@ jobs:
           done
           curl -fsS -o /dev/null http://127.0.0.1:18081/
 
-          docker rm -f pp-web pp-worker pp-office
-          docker volume rm pp-test-data pp-test-vault pp-test-suite
+          docker rm -f pp-web pp-worker pp-blobs pp-office
+          docker volume rm pp-test-data pp-test-vault pp-test-blobs pp-test-suite
           docker network rm pp-test-net
 
       - name: Log in to GHCR
@@ -196,6 +212,7 @@ jobs:
           for pair in \
             "web:${TAG}" "web:latest" \
             "worker:worker-${TAG}" "worker:worker" \
+            "blobs:blobs-${TAG}" "blobs:blobs" \
             "showcase:showcase-${TAG}" "showcase:showcase"
           do
             target="${pair%%:*}"
