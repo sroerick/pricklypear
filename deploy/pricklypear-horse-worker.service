@@ -1,5 +1,5 @@
 [Unit]
-Description=Pricklypear OS Erde Worker (Isolated X25519 Unsealer + Live hx-multipart Streamer)
+Description=Pricklypear OS Horse Worker (Isolated X25519 Unsealer + Live hx-multipart Streamer)
 After=network-online.target pricklypear-os.service
 Wants=network-online.target pricklypear-os.service
 StartLimitIntervalSec=60
@@ -14,7 +14,7 @@ WorkingDirectory=/var/lib/pricklypear
 Environment=PP_WORKER_BIND=127.0.0.1
 Environment=PP_WORKER_PORT=18087
 Environment=PP_WORKER_INTERVAL=5
-ExecStart=/usr/local/bin/pp-erde-worker-run --serve
+ExecStart=/usr/local/bin/pp-horse-worker-run --serve
 Restart=on-failure
 RestartSec=2s
 TasksMax=128

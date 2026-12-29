@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
 TUNA_NATIVE="${TUNA_NATIVE:-$REPO_ROOT/tuna-native}"
 TPACK_REPOS="${TPACK_REPOS:-$REPO_ROOT/tpack-repos}"
-ERDE_BUNDLES="$TPACK_REPOS/tcvm-erde/bundles"
+HORSE_BUNDLES="$TPACK_REPOS/tcvm-horse/bundles"
 
 TCVM="$TUNA_NATIVE/bin/tcvm"
 SEED="$TUNA_NATIVE/seed"
@@ -15,10 +15,10 @@ usage() {
   cat <<'EOF'
 Usage: pricklypear-os <command> [args...]
 
-Minimal Pricklypear OS Distribution: VM + Compiler + Kernel + Filmstrip + Erde + X25519 Sealed Profile Vault.
+Minimal Pricklypear OS Distribution: VM + Compiler + Kernel + Filmstrip + Horse + X25519 Sealed Profile Vault.
 
 Commands:
-  build                                 Pack & verify tcvm_crypto_aead, pp_os_runtime, pp_os_erde_worker, pp_app_inspector
+  build                                 Pack & verify tcvm_crypto_aead, pp_os_runtime, pp_os_horse_worker, pp_app_inspector
   boot <store_dir> [extra.tpack...]     Boot minimal CAS image (+ optional extra .tpacks)
   init-vault <store_dir> <key_file>     Generate X25519 keypair and publish ONLY public key into CAS
   seed-admin <store_dir> <user> <pass> [token]
@@ -39,8 +39,8 @@ Commands:
                                         Uninstall (or tombstone) an app on a branch
   app <store_dir> promote <slug> <src_branch> [dst_branch]
                                         Promote an installed app from src_branch to dst_branch (default: system/main)
-  erde-tick <store_dir> [user]          Run one capability-separated Erde worker tick (--authority worker)
-  test                                  Run full minimal-OS + Erde + sealed profile vault + opt-in install tests
+  horse-tick <store_dir> [user]          Run one capability-separated Horse worker tick (--authority worker)
+  test                                  Run full minimal-OS + Horse + sealed profile vault + opt-in install tests
 EOF
 }
 
@@ -88,8 +88,8 @@ cmd_build() {
     --dep "$LIBS/core_std.tpack" \
     --dep "$LIBS/core_bytes.tpack" \
     --dep "$LIBS/core_json.tpack" \
-    --dep "$ERDE_BUNDLES/tcvm_erde_schedule.tpack" \
-    --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
+    --dep "$HORSE_BUNDLES/tcvm_horse_schedule.tpack" \
+    --dep "$HORSE_BUNDLES/tcvm_horse_thread.tpack" \
     --dep "$ROOT/bundles/pp_bugs.tpack" \
     pkg/pp_factory 0.1.0 \
     "$ROOT/packages/pp_factory/pp_factory.tuna" \
@@ -131,7 +131,7 @@ cmd_build() {
     --dep "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" \
     --dep "$TPACK_REPOS/tcvm-pp-onetree/bundles/tcvm_pp_onetree.tpack" \
     --dep "$TPACK_REPOS/tcvm-pp-notes/bundles/tcvm_pp_notes.tpack" \
-    --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
+    --dep "$HORSE_BUNDLES/tcvm_horse_thread.tpack" \
     --dep "$ROOT/bundles/tcvm_crypto_aead.tpack" \
     --dep "$ROOT/bundles/pp_cas_sync.tpack" \
     --dep "$ROOT/bundles/pp_bugs.tpack" \
@@ -150,15 +150,15 @@ cmd_build() {
     --dep "$LIBS/core_json.tpack" \
     --dep "$TPACK_REPOS/tcvm-pp-onetree/bundles/tcvm_pp_onetree.tpack" \
     --dep "$TPACK_REPOS/tcvm-pp-notes/bundles/tcvm_pp_notes.tpack" \
-    --dep "$ERDE_BUNDLES/tcvm_erde_thread.tpack" \
-    --dep "$ERDE_BUNDLES/tcvm_erde_runner.tpack" \
+    --dep "$HORSE_BUNDLES/tcvm_horse_thread.tpack" \
+    --dep "$HORSE_BUNDLES/tcvm_horse_runner.tpack" \
     --dep "$ROOT/bundles/pp_bugs.tpack" \
     --dep "$ROOT/bundles/pp_docs.tpack" \
-    pkg/pp_os_erde_worker 0.11.0 \
-    "$ROOT/packages/pp_os_erde_worker/pp_os_erde_worker.tuna" \
-    "$ROOT/bundles/pp_os_erde_worker.tpack" \
-    > "$ROOT/bundles/pp_os_erde_worker.manifest"
-  "$TCVM" verify "$ROOT/bundles/pp_os_erde_worker.tpack"
+    pkg/pp_os_horse_worker 0.11.0 \
+    "$ROOT/packages/pp_os_horse_worker/pp_os_horse_worker.tuna" \
+    "$ROOT/bundles/pp_os_horse_worker.tpack" \
+    > "$ROOT/bundles/pp_os_horse_worker.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_os_horse_worker.tpack"
 }
 
 minimal_base_tpacks() {
@@ -178,15 +178,15 @@ minimal_base_tpacks() {
     "$ROOT/bundles/pp_docs.tpack"
     "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack"
     "$ROOT/bundles/pp_os_runtime.tpack"
-    "$ERDE_BUNDLES/core_journal.tpack"
-    "$ERDE_BUNDLES/core_grants.tpack"
-    "$ERDE_BUNDLES/tcvm_erde_prompt.tpack"
-    "$ERDE_BUNDLES/tcvm_erde_turn.tpack"
-    "$ERDE_BUNDLES/tcvm_erde_park.tpack"
-    "$ERDE_BUNDLES/tcvm_erde_schedule.tpack"
-    "$ERDE_BUNDLES/tcvm_erde_thread.tpack"
-    "$ERDE_BUNDLES/tcvm_erde_runner.tpack"
-    "$ROOT/bundles/pp_os_erde_worker.tpack"
+    "$HORSE_BUNDLES/core_journal.tpack"
+    "$HORSE_BUNDLES/core_grants.tpack"
+    "$HORSE_BUNDLES/tcvm_horse_prompt.tpack"
+    "$HORSE_BUNDLES/tcvm_horse_turn.tpack"
+    "$HORSE_BUNDLES/tcvm_horse_park.tpack"
+    "$HORSE_BUNDLES/tcvm_horse_schedule.tpack"
+    "$HORSE_BUNDLES/tcvm_horse_thread.tpack"
+    "$HORSE_BUNDLES/tcvm_horse_runner.tpack"
+    "$ROOT/bundles/pp_os_horse_worker.tpack"
   )
   printf '%s\n' "${list[@]}"
 }
@@ -223,7 +223,7 @@ cmd_init_vault() {
   local key_file="${2:?missing key_file}"
   local pub_file="${key_file%.key}.pub"
   env PP_TCVM_BIN="$TCVM" PP_STORE_DIR="$store" \
-    python3 "$ROOT/deploy/pp-erde-worker-run" --init-vault "$key_file" "$pub_file"
+    python3 "$ROOT/deploy/pp-horse-worker-run" --init-vault "$key_file" "$pub_file"
 }
 
 cmd_seed_admin() {
@@ -321,10 +321,10 @@ cmd_app() {
   esac
 }
 
-cmd_erde_tick() {
+cmd_horse_tick() {
   local store="${1:?missing store_dir}"
   local user="${2:-admin}"
-  "$TCVM" call "$store" --authority worker pp_os_erde_worker_tick "$user"
+  "$TCVM" call "$store" --authority worker pp_os_horse_worker_tick "$user"
 }
 
 cmd_set_mothership() {
@@ -351,7 +351,7 @@ case "${1:-help}" in
   install-pkg) shift; cmd_install_pkg "$@" ;;
   branch)      shift; cmd_branch "$@" ;;
   app)         shift; cmd_app "$@" ;;
-  erde-tick)   shift; cmd_erde_tick "$@" ;;
+  horse-tick)   shift; cmd_horse_tick "$@" ;;
   test)        shift; exec python3 "$ROOT/scripts/test_pricklypear_os.py" "$@" ;;
   *)           usage ;;
 esac

@@ -29,13 +29,13 @@
 
 {$PP_CADDY_SITE::80} {
 	import pp_security
-	@erde_stream path /erde/stream
-	handle @erde_stream {
+	@horse_stream path /horse/stream /erde/stream
+	handle @horse_stream {
 		forward_auth pricklypear:18080 {
 			uri /api/auth/check
 			copy_headers X-Pricklypear-User X-Pricklypear-Admin
 		}
-		reverse_proxy erde-worker:18087 {
+		reverse_proxy horse-worker:18087 {
 			header_up X-Real-IP {remote_host}
 			flush_interval -1
 		}

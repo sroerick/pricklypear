@@ -1,4 +1,4 @@
--- pkg/pp_os_erde_worker: Capability-separated Erde agent worker for Pricklypear OS.
+-- pkg/pp_os_horse_worker: Capability-separated Horse agent worker for Pricklypear OS.
 -- Runs ONLY under `tcvm call <store> --authority worker` (caps [store, http, compile, image]),
 -- keeping outbound LLM HTTP calls and `$VAULT` API keys strictly isolated from the public
 -- `tcvm serve --authority data` web process.
@@ -37,25 +37,25 @@ import "pkg/tcvm_pp_notes" [
   tcvm_pp_notes_node_tags,
   tcvm_pp_notes_node_kids
 ]
-import "pkg/tcvm_erde_thread" [
-  erde_thread_load,
-  erde_thread_list_pending,
-  erde_thread_claim_next,
-  erde_thread_get_llm_cfg,
-  erde_thread_get_policy,
-  erde_thread_set_status,
-  erde_thread_append_trace,
-  erde_thread_complete,
-  erde_thread_fail
+import "pkg/tcvm_horse_thread" [
+  horse_thread_load,
+  horse_thread_list_pending,
+  horse_thread_claim_next,
+  horse_thread_get_llm_cfg,
+  horse_thread_get_policy,
+  horse_thread_set_status,
+  horse_thread_append_trace,
+  horse_thread_complete,
+  horse_thread_fail
 ]
-import "pkg/tcvm_erde_runner" [
-  erde_run_turn_live,
-  erde_make_tool_grants
+import "pkg/tcvm_horse_runner" [
+  horse_run_turn_live,
+  horse_make_tool_grants
 ]
 
 def ew_default_policy_for user =
   bytes_join "\n" [
-    "You are Erde, the self-extending AI agent inside Pricklypear OS — a self-hosted Pi + Roam workspace running on Barry Jay's Tree Calculus VM (tcvm).";
+    "You are Horse, the self-extending AI agent inside Pricklypear OS — a self-hosted Pi + Roam workspace running on Barry Jay's Tree Calculus VM (tcvm).";
     "You are acting for user: " ++ user ++ ".";
     "";
     "CORE CAPABILITIES:";
@@ -762,24 +762,24 @@ def ew_tool_live_delete user tinp =
 def ew_tool_file_feedback user tinp =
   let title = bytes_trim (ew_str_or "title" tinp "") in
   let notes = bytes_trim (ew_str_or "notes" tinp "") in
-  let app = ascii_lower (bytes_trim (ew_str_or "app" tinp "erde")) in
+  let app = ascii_lower (bytes_trim (ew_str_or "app" tinp "horse")) in
   let verdict = ascii_lower (bytes_trim (ew_str_or "verdict" tinp "needs_work")) in
   let severity = ascii_lower (bytes_trim (ew_str_or "severity" tinp "medium")) in
-  let route = bytes_trim (ew_str_or "route" tinp "/erde") in
+  let route = bytes_trim (ew_str_or "route" tinp "/horse") in
   if title == "" && notes == "" then <"err" | "title or notes required">
   else
     let eff_title = if title != "" then title else (if bytes_len notes > 100 then bytes_slice notes 0 100 else notes) in
     let eff_notes = if notes != "" then notes else eff_title in
     let doc = jobj [
-      <"app", jstr (if app == "" then "erde" else app)>;
+      <"app", jstr (if app == "" then "horse" else app)>;
       <"title", jstr eff_title>;
       <"notes", jstr eff_notes>;
       <"verdict", jstr verdict>;
       <"severity", jstr severity>;
       <"route", jstr route>;
-      <"batch", jstr "erde-papercuts">
+      <"batch", jstr "horse-papercuts">
     ] in
-    match pp_bugs_create_from_json ("erde:" ++ user) doc with
+    match pp_bugs_create_from_json ("horse:" ++ user) doc with
     | <"ok" | entry> -> <"ok" | "filed " ++ entry.id ++ " (/feedback): " ++ entry.title>
     | <"err" | e> -> <"err" | "feedback_error: " ++ e>
 
@@ -875,7 +875,7 @@ def ew_tool_image_browse user tinp =
     let pkg_lines = list_map (fn pm -> match pm with | <"pkg_meta" | p, sm, cnt> -> "  " ++ p ++ " (" ++ int_to_bytes cnt ++ " defs) — " ++ sm | _ -> "") pp_docs_packages in
     <"ok" | "BUILT-IN DOCS:\n" ++ bytes_join "\n" doc_lines ++ "\n\nBOOTED PACKAGES (use image_browse(package=...) or image_browse(def=...)):\n" ++ bytes_join "\n" pkg_lines>
 
-export def pp_os_erde_tools =
+export def pp_os_horse_tools =
   let empty_schema = jobj [<"type", jstr "object">; <"properties", jobj []>] in
   let call_schema = jobj [
     <"type", jstr "object">;
@@ -977,10 +977,10 @@ export def pp_os_erde_tools =
     <"properties", jobj [
       <"title", jobj [<"type", jstr "string">; <"description", jstr "Short summary of the OS papercut, bug, or feature idea">]>;
       <"notes", jobj [<"type", jstr "string">; <"description", jstr "Detailed description, repro steps, or error message">]>;
-      <"app", jobj [<"type", jstr "string">; <"description", jstr "Affected OS area/app slug (e.g. erde, notes, filmstrip, live, repl)">]>;
+      <"app", jobj [<"type", jstr "string">; <"description", jstr "Affected OS area/app slug (e.g. horse, notes, filmstrip, live, repl)">]>;
       <"verdict", jobj [<"type", jstr "string">; <"description", jstr "One of: needs_work, bug, idea, on_track">]>;
       <"severity", jobj [<"type", jstr "string">; <"description", jstr "One of: low, medium, high, critical">]>;
-      <"route", jobj [<"type", jstr "string">; <"description", jstr "Optional route where the issue occurred (e.g. /erde or /live/admin/counter)">]>
+      <"route", jobj [<"type", jstr "string">; <"description", jstr "Optional route where the issue occurred (e.g. /horse or /live/admin/counter)">]>
     ]>;
     <"required", jarr [jstr "title"; jstr "notes"]>
   ] in
@@ -1020,7 +1020,7 @@ export def pp_os_erde_tools =
     <"tool_def" | "cas_get", "Read the current hash and value summary of a user-scoped CAS root", cas_schema>
   ]
 
-export def pp_os_erde_tool_names =
+export def pp_os_horse_tool_names =
   [
     "docs_read"; "image_browse";
     "notes_list"; "notes_read"; "notes_write";
@@ -1029,7 +1029,7 @@ export def pp_os_erde_tool_names =
     "tuna_eval"; "image_defs"; "image_call"; "cas_get"
   ]
 
-export def pp_os_erde_exec_tool user tname tinp =
+export def pp_os_horse_exec_tool user tname tinp =
   match tname with
   | "docs_read" ->
       ew_tool_docs_read tinp
@@ -1089,14 +1089,14 @@ export def pp_os_erde_exec_tool user tname tinp =
          | _ -> <"err" | "root_not_found:" ++ root>)
   | _ -> <"err" | "unknown_tool:" ++ tname>
 
-export def pp_os_erde_exec_tool_json json_arg =
+export def pp_os_horse_exec_tool_json json_arg =
   match json_parse json_arg with
   | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
   | <"ok" | doc> ->
       let user = ew_str_or "user" doc "admin" in
       let tname = ew_str_or "tool" doc "" in
       let tinp = match json_get "input" doc with | <"some" | v> -> v | _ -> jobj [] in
-      (match pp_os_erde_exec_tool user tname tinp with
+      (match pp_os_horse_exec_tool user tname tinp with
        | <"ok" | out> -> json_encode (jobj [<"ok", jbool true>; <"output", jstr out>])
        | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
 
@@ -1199,7 +1199,7 @@ def ew_safe_fail_message raw =
       else if ew_all_bytes_pred clipped ew_is_printable_ascii then clipped
       else "Worker failed to process pending request."
 
-export def pp_os_erde_worker_get_llm_cfg user =
+export def pp_os_horse_worker_get_llm_cfg user =
   let who = bytes_trim user in
   if who == "" then
     json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
@@ -1207,7 +1207,7 @@ export def pp_os_erde_worker_get_llm_cfg user =
     let ns = "erde/u/" ++ who in
     let raw_cfg =
       match prim("store.get_root", ns ++ "/llm_cfg") with
-      | <true, _> -> erde_thread_get_llm_cfg ns
+      | <true, _> -> horse_thread_get_llm_cfg ns
       | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 32768>
     in
     match raw_cfg with
@@ -1222,7 +1222,7 @@ export def pp_os_erde_worker_get_llm_cfg user =
         ])
     | _ -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_llm_cfg">])
 
-export def pp_os_erde_worker_fail_pending json_arg =
+export def pp_os_horse_worker_fail_pending json_arg =
   match json_parse json_arg with
   | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
   | <"ok" | doc> ->
@@ -1233,11 +1233,11 @@ export def pp_os_erde_worker_fail_pending json_arg =
       else
         let ns = "erde/u/" ++ who in
         let safe_msg = ew_safe_fail_message raw_reason in
-        (match erde_thread_claim_next ns with
+        (match horse_thread_claim_next ns with
          | <"none" |> ->
              json_encode (jobj [<"ok", jbool true>; <"status", jstr "idle">])
          | <"some" | tid, _th> ->
-             let _ = erde_thread_fail ns tid safe_msg in
+             let _ = horse_thread_fail ns tid safe_msg in
              json_encode (jobj [
                <"ok", jbool true>;
                <"status", jstr "failed">;
@@ -1265,11 +1265,12 @@ def ew_active_tid who =
   match prim("store.get_root", "erde/u/" ++ who ++ "/sessions") with
   | <true, h> ->
       (match prim("store.get", h) with
+       | <true, <"horse_sessions" | active, _>> when bytes_len active > 0 -> active
        | <true, <"erde_sessions" | active, _>> when bytes_len active > 0 -> active
        | _ -> who)
   | _ -> who
 
-export def pp_os_erde_worker_status_json arg =
+export def pp_os_horse_worker_status_json arg =
   let raw = bytes_trim arg in
   let colon = bytes_find raw ":" in
   let who = if colon >= 0 then bytes_trim (bytes_slice raw 0 colon) else raw in
@@ -1279,8 +1280,8 @@ export def pp_os_erde_worker_status_json arg =
   else
     let ns = "erde/u/" ++ who in
     let tid = if req_tid != "" then req_tid else ew_active_tid who in
-    let th = erde_thread_load ns tid in
-    let pend = erde_thread_list_pending ns in
+    let th = horse_thread_load ns tid in
+    let pend = horse_thread_list_pending ns in
     json_encode (jobj [
       <"ok", jbool true>;
       <"id", jstr th.id>;
@@ -1294,29 +1295,29 @@ export def pp_os_erde_worker_status_json arg =
       <"trace", jarr (list_map ew_trace_to_json th.trace)>
     ])
 
-export def pp_os_erde_worker_claim_json user =
+export def pp_os_horse_worker_claim_json user =
   let who = bytes_trim user in
   if who == "" then
     json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
   else
     let ns = "erde/u/" ++ who in
-    match erde_thread_claim_next ns with
+    match horse_thread_claim_next ns with
     | <"none" |> ->
         json_encode (jobj [<"ok", jbool true>; <"status", jstr "idle">])
     | <"some" | tid, th> ->
         (match ew_split_last_user th.messages with
          | <"none" |> ->
-             let _ = erde_thread_fail ns tid "no pending user message found" in
+             let _ = horse_thread_fail ns tid "no pending user message found" in
              json_encode (jobj [<"ok", jbool false>; <"status", jstr "error">; <"thread_id", jstr tid>; <"error", jstr "no pending user message found">])
          | <"some" | hist, prompt> ->
              let eff_raw_cfg =
                match prim("store.get_root", ns ++ "/llm_cfg") with
-               | <true, _> -> erde_thread_get_llm_cfg ns
+               | <true, _> -> horse_thread_get_llm_cfg ns
                | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 32768>
              in
              (match ew_runtime_llm_cfg eff_raw_cfg with
               | <"err" | reason> ->
-                  let _ = erde_thread_fail ns tid ("invalid LLM config: " ++ reason) in
+                  let _ = horse_thread_fail ns tid ("invalid LLM config: " ++ reason) in
                   json_encode (jobj [<"ok", jbool false>; <"status", jstr "error">; <"thread_id", jstr tid>; <"error", jstr ("invalid LLM config: " ++ reason)>])
               | <"ok" | _> ->
                   let cfg_json =
@@ -1331,7 +1332,7 @@ export def pp_os_erde_worker_claim_json user =
                         ]
                     | _ -> jobj []
                   in
-                  let policy = erde_thread_get_policy ns (ew_default_policy_for who) in
+                  let policy = horse_thread_get_policy ns (ew_default_policy_for who) in
                   json_encode (jobj [
                     <"ok", jbool true>;
                     <"status", jstr "claimed">;
@@ -1341,10 +1342,10 @@ export def pp_os_erde_worker_claim_json user =
                     <"history", jarr (list_map ew_msg_to_json hist)>;
                     <"llm_cfg", cfg_json>;
                     <"policy", jstr policy>;
-                    <"tools", jarr (list_map ew_tool_to_json pp_os_erde_tools)>
+                    <"tools", jarr (list_map ew_tool_to_json pp_os_horse_tools)>
                   ])))
 
-export def pp_os_erde_worker_trace_json json_arg =
+export def pp_os_horse_worker_trace_json json_arg =
   match json_parse json_arg with
   | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
   | <"ok" | doc> ->
@@ -1356,7 +1357,7 @@ export def pp_os_erde_worker_trace_json json_arg =
       if who == "" then
         json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
       else
-        let ok = erde_thread_append_trace ("erde/u/" ++ who) tid kind label detail in
+        let ok = horse_thread_append_trace ("erde/u/" ++ who) tid kind label detail in
         json_encode (jobj [<"ok", jbool ok>])
 
 def ew_pending_add_id ns tid =
@@ -1389,6 +1390,10 @@ def ew_user_session_ids who =
   match prim("store.get_root", "erde/u/" ++ who ++ "/sessions") with
   | <true, h> ->
       (match prim("store.get", h) with
+       | <true, <"horse_sessions" | active, items>> ->
+           let sids = list_map (fn it -> match it with | <"sess" | sid, _> -> sid | _ -> "") items in
+           let non_empty = list_filter (fn s -> s != "") sids in
+           dedup (who :: active :: non_empty)
        | <true, <"erde_sessions" | active, items>> ->
            let sids = list_map (fn it -> match it with | <"sess" | sid, _> -> sid | _ -> "") items in
            let non_empty = list_filter (fn s -> s != "") sids in
@@ -1396,7 +1401,7 @@ def ew_user_session_ids who =
        | _ -> [who])
   | _ -> [who]
 
-export def pp_os_erde_worker_recover_json json_arg =
+export def pp_os_horse_worker_recover_json json_arg =
   match json_parse json_arg with
   | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
   | <"ok" | doc> ->
@@ -1411,7 +1416,7 @@ export def pp_os_erde_worker_recover_json json_arg =
           match xs with
           | [] -> list_rev recov
           | tid :: rest ->
-              let th = erde_thread_load ns tid in
+              let th = horse_thread_load ns tid in
               if th.status == "running" then
                 let last_is_user =
                   match list_rev th.messages with
@@ -1419,11 +1424,11 @@ export def pp_os_erde_worker_recover_json json_arg =
                   | _ -> false
                 in
                 if last_is_user then
-                  let _ = erde_thread_set_status ns tid "pending" "Resuming after worker restart..." in
+                  let _ = horse_thread_set_status ns tid "pending" "Resuming after worker restart..." in
                   let _ = ew_pending_add_id ns tid in
                   scan rest ((tid ++ ":requeued") :: recov)
                 else
-                  let _ = erde_thread_set_status ns tid "idle" "" in
+                  let _ = horse_thread_set_status ns tid "idle" "" in
                   scan rest ((tid ++ ":idled") :: recov)
               else scan rest recov
         in
@@ -1434,7 +1439,7 @@ export def pp_os_erde_worker_recover_json json_arg =
           <"recovered", jarr (list_map jstr recovered)>
         ])
 
-export def pp_os_erde_worker_ack_followups_json json_arg =
+export def pp_os_horse_worker_ack_followups_json json_arg =
   match json_parse json_arg with
   | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
   | <"ok" | doc> ->
@@ -1444,11 +1449,11 @@ export def pp_os_erde_worker_ack_followups_json json_arg =
         json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
       else
         let ns = "erde/u/" ++ who in
-        let th = erde_thread_load ns tid in
+        let th = horse_thread_load ns tid in
         let eff_status =
           if th.status == "pending" then
             let _ = ew_pending_drop_id ns tid in
-            let _ = erde_thread_set_status ns tid "running" "Continuing with follow-up..." in
+            let _ = horse_thread_set_status ns tid "running" "Continuing with follow-up..." in
             "running"
           else th.status
         in
@@ -1459,7 +1464,7 @@ export def pp_os_erde_worker_ack_followups_json json_arg =
           <"messages", jarr (list_map ew_msg_to_json th.messages)>
         ])
 
-export def pp_os_erde_worker_finish_json json_arg =
+export def pp_os_horse_worker_finish_json json_arg =
   match json_parse json_arg with
   | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
   | <"ok" | doc> ->
@@ -1473,12 +1478,12 @@ export def pp_os_erde_worker_finish_json json_arg =
       else
         let ns = "erde/u/" ++ who in
         let ok =
-          if kind == "error" then erde_thread_fail ns tid (if text == "" then "Worker error" else text)
-          else erde_thread_complete ns tid (if text == "" then "(empty reply)" else text)
+          if kind == "error" then horse_thread_fail ns tid (if text == "" then "Worker error" else text)
+          else horse_thread_complete ns tid (if text == "" then "(empty reply)" else text)
         in
         let _ =
           if ok && segs_json != "" then
-            let th_after = erde_thread_load ns tid in
+            let th_after = horse_thread_load ns tid in
             let n = list_len th_after.messages in
             if n > 0 then
               let mroot = "erde/u/" ++ who ++ "/meta/" ++ tid in
@@ -1495,48 +1500,48 @@ export def pp_os_erde_worker_finish_json json_arg =
         in
         json_encode (jobj [<"ok", jbool ok>; <"thread_id", jstr tid>; <"kind", jstr kind>])
 
-export def pp_os_erde_worker_tick user =
+export def pp_os_horse_worker_tick user =
   let who = if bytes_trim user == "" then "admin" else bytes_trim user in
   let ns = "erde/u/" ++ who in
-  match erde_thread_claim_next ns with
+  match horse_thread_claim_next ns with
   | <"none" |> -> "idle"
   | <"some" | tid, th> ->
       (match ew_split_last_user th.messages with
        | <"none" |> ->
-           let _ = erde_thread_fail ns tid "no pending user message found" in
+           let _ = horse_thread_fail ns tid "no pending user message found" in
            "err:" ++ tid
        | <"some" | hist, prompt> ->
            let eff_raw_cfg =
              match prim("store.get_root", ns ++ "/llm_cfg") with
-             | <true, _> -> erde_thread_get_llm_cfg ns
+             | <true, _> -> horse_thread_get_llm_cfg ns
              | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", 32768>
            in
            (match ew_runtime_llm_cfg eff_raw_cfg with
             | <"err" | reason> ->
-                let _ = erde_thread_fail ns tid ("invalid LLM config: " ++ reason) in
+                let _ = horse_thread_fail ns tid ("invalid LLM config: " ++ reason) in
                 "err:" ++ tid
             | <"ok" | llm_cfg> ->
-                let policy = erde_thread_get_policy ns (ew_default_policy_for who) in
+                let policy = horse_thread_get_policy ns (ew_default_policy_for who) in
                 let actor = "assistant:" ++ tid in
-                let grants = erde_make_tool_grants actor "pricklypear-os" pp_os_erde_tool_names in
-                let on_llm = fn _cfg -> erde_thread_set_status ns tid "running" "Calling model..." in
-                let on_tool = fn tname summary -> erde_thread_append_trace ns tid "tool" ("Tool: " ++ tname) summary in
-                let exec_fn = fn tname tinp -> pp_os_erde_exec_tool who tname tinp in
-                (match erde_run_turn_live actor 10 128000 llm_cfg policy pp_os_erde_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
+                let grants = horse_make_tool_grants actor "pricklypear-os" pp_os_horse_tool_names in
+                let on_llm = fn _cfg -> horse_thread_set_status ns tid "running" "Calling model..." in
+                let on_tool = fn tname summary -> horse_thread_append_trace ns tid "tool" ("Tool: " ++ tname) summary in
+                let exec_fn = fn tname tinp -> pp_os_horse_exec_tool who tname tinp in
+                (match horse_run_turn_live actor 10 128000 llm_cfg policy pp_os_horse_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
                  | <"ok" | reply> ->
                      let clean = if bytes_len reply == 0 then "(empty reply)" else reply in
-                     let _ = erde_thread_complete ns tid clean in
+                     let _ = horse_thread_complete ns tid clean in
                      "ok:" ++ tid
                  | <"err" | msg> ->
-                     let _ = erde_thread_fail ns tid msg in
+                     let _ = horse_thread_fail ns tid msg in
                      "err:" ++ tid)))
 
-spec pp_os_erde_tools
+spec pp_os_horse_tools
   "Exposes 17 OS/Browser/Docs/Roam/App-builder/Filmstrip/Feedback tools, enforces user CAS read/write isolation, validates LLM config and app URLs, and bounds thread history."
   status implemented
   caps []
   accept "tool list and tool names align and validate app/pane URLs safely" =
-    list_len pp_os_erde_tools == 17 && list_len pp_os_erde_tool_names == 17
+    list_len pp_os_horse_tools == 17 && list_len pp_os_horse_tool_names == 17
     && ew_app_url_allowed "alice" "/live/alice/counter"
     && ew_app_url_allowed "alice" "/notes/daily"
     && not (ew_app_url_allowed "alice" "/live/bob/counter")

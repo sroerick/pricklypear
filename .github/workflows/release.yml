@@ -44,7 +44,7 @@ jobs:
 
       - name: Check Python script syntax
         run: |
-          python3 -m py_compile deploy/pp-blobd deploy/pp-erde-worker-run deploy/seed-showcase.py deploy/bt-demo-swarm.py scripts/test_pricklypear_os.py scripts/test_public_signups.py scripts/test_download_and_run.py
+          python3 -m py_compile deploy/pp-blobd deploy/pp-horse-worker-run deploy/seed-showcase.py deploy/bt-demo-swarm.py scripts/test_pricklypear_os.py scripts/test_public_signups.py scripts/test_download_and_run.py
 
       - name: Validate compose.yml (default, tls, and showcase profiles)
         run: |
@@ -112,7 +112,7 @@ jobs:
           docker build --platform linux/amd64 --target blobs -t pricklypear-blobs:test .
           docker build --platform linux/amd64 --target showcase -t pricklypear-showcase:test .
 
-      - name: Smoke test containerized Pi+Roam Studio, X25519 vault, blobs, Erde notes & showcase
+      - name: Smoke test containerized Pi+Roam Studio, X25519 vault, blobs, Horse notes & showcase
         run: |
           docker network create pp-test-net
           docker volume create pp-test-data
@@ -143,21 +143,21 @@ jobs:
             pricklypear-worker:test
 
           for i in $(seq 1 20); do
-            docker logs pp-worker 2>&1 | grep -Eq "Erde worker running|pp-erde-worker streaming server listening" && break
+            docker logs pp-worker 2>&1 | grep -Eq "Horse worker running|pp-horse-worker streaming server listening" && break
             sleep 0.5
           done
-          docker logs pp-worker 2>&1 | grep -Eq "Erde worker running|pp-erde-worker streaming server listening"
+          docker logs pp-worker 2>&1 | grep -Eq "Horse worker running|pp-horse-worker streaming server listening"
 
           # Verify cross-container X25519 seal (web) -> unseal (worker)
           secret="sk-ci-sealed-secret-9999"
           curl -fsS -H "Authorization: Bearer ci-tok-123" -H "Content-Type: application/json" \
             -d "{\"slot\":\"openai\",\"provider\":\"openai\",\"api_key\":\"${secret}\"}" \
             http://127.0.0.1:18080/api/profile/keys | grep -q "USER:openai"
-          unsealed="$(docker exec -e PP_ALLOW_UNSEAL_TEST=1 pp-worker python3 /usr/local/bin/pp-erde-worker-run --unseal-test admin openai)"
+          unsealed="$(docker exec -e PP_ALLOW_UNSEAL_TEST=1 pp-worker python3 /usr/local/bin/pp-horse-worker-run --unseal-test admin openai)"
           test "$unsealed" = "$secret"
 
-          # Verify cross-container Erde notes_write -> web /notes
-          docker exec pp-worker /usr/local/bin/tcvm call /data/store --authority worker pp_os_erde_exec_tool_json \
+          # Verify cross-container Horse notes_write -> web /notes
+          docker exec pp-worker /usr/local/bin/tcvm call /data/store --authority worker pp_os_horse_exec_tool_json \
             '{"user":"admin","tool":"notes_write","input":{"doc_id":"ci-note","title":"CI Roam Note"}}' | grep -q '"ok":true'
           curl -fsS -H "Authorization: Bearer ci-tok-123" http://127.0.0.1:18080/notes/ci-note | grep -q "CI Roam Note"
 

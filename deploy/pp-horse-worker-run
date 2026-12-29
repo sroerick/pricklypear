@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""pp-erde-worker-run: Capability-separated Erde worker & X25519 sealed-box unsealer.
+"""pp-horse-worker-run: Capability-separated Horse worker & X25519 sealed-box unsealer.
 
 Runs under dedicated Linux user `pricklypear-worker`, the SOLE owner of:
   - /etc/pricklypear/vault.key (mode 0600, X25519 32-byte private key hex)
@@ -8,7 +8,7 @@ Runs under dedicated Linux user `pricklypear-worker`, the SOLE owner of:
 The public web server (`pricklypear-os.service`, user `pricklypear`) holds ONLY
 the X25519 public key in CAS and can never decrypt any user's profile key.
 
-For each user with a pending Erde CAS thread:
+For each user with a pending Horse CAS thread:
   - Validates `base_url` against the approved HTTPS LLM provider allowlist and
     validates `key_env` strictly before loading or injecting ANY secret.
   - If `llm_cfg.key_env` is `USER:<slot>`, fetches ONLY the sealed ciphertext
@@ -57,7 +57,7 @@ LLM_ENV_PATH = os.environ.get("PP_LLM_ENV", "/etc/pricklypear/llm.env")
 WORKER_BIND = os.environ.get("PP_WORKER_BIND", "127.0.0.1")
 WORKER_PORT = int(os.environ.get("PP_WORKER_PORT", "18087"))
 WORKER_INTERVAL = max(0.25, float(os.environ.get("PP_WORKER_INTERVAL", "0.5")))
-STREAM_BOUNDARY = "pp-erde-stream"
+STREAM_BOUNDARY = "pp-horse-stream"
 
 ALLOWED_LLM_HOSTS = frozenset({
     "api.synthetic.new",
@@ -74,13 +74,13 @@ HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # Worker execution chain packages ALWAYS booted into system/main (must match read-only .tpack on disk)
 REQUIRED_WORKER_PACKAGES: dict[str, str] = {
-    "pp_os_erde_worker.tpack": "pkg/pp_os_erde_worker",
-    "tcvm_erde_runner.tpack": "pkg/tcvm_erde_runner",
-    "tcvm_erde_thread.tpack": "pkg/tcvm_erde_thread",
-    "tcvm_erde_turn.tpack": "core/erde_turn",
-    "tcvm_erde_prompt.tpack": "core/erde_prompt",
-    "tcvm_erde_park.tpack": "core/erde_park",
-    "tcvm_erde_schedule.tpack": "core/erde_schedule",
+    "pp_os_horse_worker.tpack": "pkg/pp_os_horse_worker",
+    "tcvm_horse_runner.tpack": "pkg/tcvm_horse_runner",
+    "tcvm_horse_thread.tpack": "pkg/tcvm_horse_thread",
+    "tcvm_horse_turn.tpack": "core/horse_turn",
+    "tcvm_horse_prompt.tpack": "core/horse_prompt",
+    "tcvm_horse_park.tpack": "core/horse_park",
+    "tcvm_horse_schedule.tpack": "core/horse_schedule",
     "core_journal.tpack": "core/journal",
     "core_grants.tpack": "core/grants",
     "core_llm.tpack": "core/llm",
@@ -116,11 +116,11 @@ WORKER_OPTIONAL_PKG_NAMES = frozenset({
 })
 
 PROTECTED_DEF_PREFIXES = (
-    "pp_os_erde_",
+    "pp_os_horse_",
     "pp_os_vault_",
     "pp_docs_",
-    "erde_",
-    "tcvm_erde_",
+    "horse_",
+    "tcvm_horse_",
     "llm_",
     "journal_",
     "grant_",
@@ -385,7 +385,7 @@ def _discover_trusted_tpack_dirs() -> tuple[list[str], list[str]]:
         os.path.join(root, "bundles"),
         os.path.join(tuna_native, "libraries"),
         os.path.join(tuna_native, "seed"),
-        os.path.join(tpack_repos, "tcvm-erde", "bundles"),
+        os.path.join(tpack_repos, "tcvm-horse", "bundles"),
         os.path.join(tpack_repos, "tcvm-pp-notes", "bundles"),
         os.path.join(tpack_repos, "tcvm-pp-onetree", "bundles"),
         os.path.join(tpack_repos, "tcvm-pricklypear", "bundles"),
@@ -469,7 +469,7 @@ def _cas_read_active_tid(store_dir: str, user: str) -> str:
         return user
     _, rid, nodes = res
     top = nodes[rid]
-    if top[0] != "f" or _tpk3_decode_bytes(nodes, top[1]) != b"erde_sessions":
+    if top[0] != "f" or _tpk3_decode_bytes(nodes, top[1]) != b"horse_sessions":
         return user
     body = nodes[top[2]]
     if body[0] != "f":
@@ -855,7 +855,7 @@ def tcvm_call(authority: str, def_name: str, arg: str, extra_env: dict[str, str]
 def fail_pending(user: str, reason: str) -> None:
     payload = json.dumps({"user": user, "reason": reason})
     try:
-        tcvm_call("data", "pp_os_erde_worker_fail_pending", payload)
+        tcvm_call("data", "pp_os_horse_worker_fail_pending", payload)
     except Exception as exc:
         log_err("fail_pending_error", user=user, reason=reason, error=str(exc))
 
@@ -865,7 +865,7 @@ def resolve_user_llm_cfg(user: str, key_env: str, base_url: str | None) -> tuple
     eff_base_url = base_url or ""
     if eff_base_url and eff_key_env:
         return eff_key_env, eff_base_url
-    raw = tcvm_call("data", "pp_os_erde_worker_get_llm_cfg", user)
+    raw = tcvm_call("data", "pp_os_horse_worker_get_llm_cfg", user)
     doc = json.loads(raw)
     if doc.get("ok"):
         if not eff_base_url:
@@ -930,7 +930,7 @@ def drain_user(user: str, key_env: str, base_url: str | None = None) -> str:
         vault_env[target_var] = secret
 
     try:
-        return tcvm_call("worker", "pp_os_erde_worker_tick", user, extra_env=vault_env)
+        return tcvm_call("worker", "pp_os_horse_worker_tick", user, extra_env=vault_env)
     finally:
         vault_env.clear()
 
@@ -1365,7 +1365,7 @@ def _stream_anthropic_step(
 
 
 class LiveTurnState:
-    """Thread-safe per-user live streaming turn state shared by /erde/stream clients."""
+    """Thread-safe per-user live streaming turn state shared by /horse/stream clients."""
 
     def __init__(self, user: str) -> None:
         self.user = user
@@ -1527,7 +1527,7 @@ class LiveTurnState:
             }
 
 
-class ErdeStreamHub:
+class HorseStreamHub:
     """Coordinates live streaming turns & background draining for all users."""
 
     def __init__(self) -> None:
@@ -1558,7 +1558,7 @@ class ErdeStreamHub:
                 users.add(uname)
         for uname in sorted(users):
             try:
-                raw = tcvm_call("data", "pp_os_erde_worker_recover_json", json.dumps({"user": uname}))
+                raw = tcvm_call("data", "pp_os_horse_worker_recover_json", json.dumps({"user": uname}))
                 doc = json.loads(raw)
                 rec = doc.get("recovered") or []
                 if rec:
@@ -1573,7 +1573,7 @@ class ErdeStreamHub:
             active = list(self._active_tids.items())
         for uname, tid in active:
             try:
-                tcvm_call("data", "pp_os_erde_worker_recover_json", json.dumps({"user": uname, "thread_id": tid}))
+                tcvm_call("data", "pp_os_horse_worker_recover_json", json.dumps({"user": uname, "thread_id": tid}))
             except Exception:
                 pass
 
@@ -1585,7 +1585,7 @@ class ErdeStreamHub:
         if cur_root_h is not None and last_root_h is not None and cur_root_h == last_root_h:
             return False, [], seen_msg_count, last_root_h
         try:
-            raw = tcvm_call("data", "pp_os_erde_worker_ack_followups_json", json.dumps({"user": user, "thread_id": tid}))
+            raw = tcvm_call("data", "pp_os_horse_worker_ack_followups_json", json.dumps({"user": user, "thread_id": tid}))
             doc = json.loads(raw)
             new_h = _cas_read_root_hash(STORE, f"erde/u/{user}/thread/{tid}") or cur_root_h
             if not doc.get("ok"):
@@ -1619,7 +1619,7 @@ class ErdeStreamHub:
         if pend_list is None:
             try:
                 arg = f"{user}:{req_tid}" if req_tid else user
-                raw = tcvm_call("data", "pp_os_erde_worker_status_json", arg)
+                raw = tcvm_call("data", "pp_os_horse_worker_status_json", arg)
                 doc = json.loads(raw)
                 eff_tid = req_tid or str(doc.get("active_session") or doc.get("id") or user)
                 pend_list = doc.get("pending") or []
@@ -1639,7 +1639,7 @@ class ErdeStreamHub:
             t = threading.Thread(
                 target=self._run_user_streaming_turn,
                 args=(user, next_tid, run_st),
-                name=f"erde-stream-{user}-{next_tid}",
+                name=f"horse-stream-{user}-{next_tid}",
                 daemon=True,
             )
             self._active_threads[user] = t
@@ -1685,7 +1685,7 @@ class ErdeStreamHub:
         tid = expected_tid or user
         try:
             verify_worker_image_integrity(STORE)
-            raw_claim = tcvm_call("data", "pp_os_erde_worker_claim_json", user)
+            raw_claim = tcvm_call("data", "pp_os_horse_worker_claim_json", user)
             claim = json.loads(raw_claim)
             if claim.get("status") == "idle":
                 st.finish_ok("")
@@ -1933,7 +1933,7 @@ class ErdeStreamHub:
         payload = json.dumps({"user": user, "tool": tname, "input": inp_obj})
         try:
             # Tools run in pure-Tuna worker sandbox with ZERO API keys in env!
-            raw = tcvm_call("worker", "pp_os_erde_exec_tool_json", payload, extra_env={})
+            raw = tcvm_call("worker", "pp_os_horse_exec_tool_json", payload, extra_env={})
             res = json.loads(raw)
             if res.get("ok"):
                 out = str(res.get("output") or "")
@@ -1970,7 +1970,7 @@ class ErdeStreamHub:
                 "label": label,
                 "detail": detail,
             })
-            tcvm_call("data", "pp_os_erde_worker_trace_json", payload)
+            tcvm_call("data", "pp_os_horse_worker_trace_json", payload)
         except Exception as exc:
             log_err("commit_trace_error", user=user, error=str(exc))
 
@@ -1983,7 +1983,7 @@ class ErdeStreamHub:
         }
         if segments:
             doc["segments"] = json.dumps(segments)
-        tcvm_call("data", "pp_os_erde_worker_finish_json", json.dumps(doc))
+        tcvm_call("data", "pp_os_horse_worker_finish_json", json.dumps(doc))
 
 
 def _render_tool_chips_html(tools: list[dict[str, str]]) -> str:
@@ -2001,25 +2001,25 @@ def _render_tool_chips_html(tools: list[dict[str, str]]) -> str:
         if t.get("status") == "running":
             running_name = nm
         rows.append(
-            f'<div class="erde-tool-chip {st_cls}">'
-            f'<span class="erde-tool-ic">{icon}</span> '
+            f'<div class="horse-tool-chip {st_cls}">'
+            f'<span class="horse-tool-ic">{icon}</span> '
             f'<strong>{html.escape(nm)}</strong>'
-            f'<span class="erde-tool-sum">{html.escape(str(t.get("summary") or ""))}</span>'
+            f'<span class="horse-tool-sum">{html.escape(str(t.get("summary") or ""))}</span>'
             f'</div>'
         )
     cnt = len(tools)
     noun = "tool call" if cnt == 1 else "tool calls"
     if running_name:
-        summary = f'<span class="erde-dot"></span> Running <strong>{html.escape(running_name)}</strong>… ({cnt} {noun})'
+        summary = f'<span class="horse-dot"></span> Running <strong>{html.escape(running_name)}</strong>… ({cnt} {noun})'
     else:
         uniq = ", ".join(html.escape(n) for n in names[:4])
         if len(names) > 4:
             uniq += f" +{len(names) - 4}"
-        summary = f'🔧 {cnt} {noun} · <span class="erde-tools-names">{uniq}</span>'
+        summary = f'🔧 {cnt} {noun} · <span class="horse-tools-names">{uniq}</span>'
     return (
-        '<details class="erde-tools-box">'
+        '<details class="horse-tools-box">'
         f'<summary>{summary}</summary>'
-        f'<div class="erde-tools-list">{"".join(rows)}</div>'
+        f'<div class="horse-tools-list">{"".join(rows)}</div>'
         '</details>'
     )
 
@@ -2033,26 +2033,26 @@ def _render_final_msg_html(reply: str, segments: list[dict] | None = None) -> st
             t = str(seg.get("text") or "").strip()
             if t:
                 body_parts.append(
-                    '<details class="erde-thinking">'
+                    '<details class="horse-thinking">'
                     '<summary>Thought process</summary>'
-                    f'<div class="erde-think-txt">{html.escape(t)}</div>'
+                    f'<div class="horse-think-txt">{html.escape(t)}</div>'
                     '</details>'
                 )
         elif kind == "tools":
             items = seg.get("items") or []
             if items:
-                body_parts.append(f'<div class="erde-live-tools">{_render_tool_chips_html(items)}</div>')
+                body_parts.append(f'<div class="horse-live-tools">{_render_tool_chips_html(items)}</div>')
         elif kind == "text":
             t = str(seg.get("text") or "").strip()
             if t:
                 has_text = True
-                body_parts.append(f'<div class="erde-txt">{html.escape(t)}</div>')
+                body_parts.append(f'<div class="horse-txt">{html.escape(t)}</div>')
     if not has_text and reply:
-        body_parts.append(f'<div class="erde-txt">{html.escape(reply)}</div>')
+        body_parts.append(f'<div class="horse-txt">{html.escape(reply)}</div>')
     return (
-        '<div class="erde-msg is-agent">'
-        '<div class="erde-role"><span class="erde-av"></span>Erde</div>'
-        f'<div class="erde-live-body">{"".join(body_parts)}</div>'
+        '<div class="horse-msg is-agent">'
+        '<div class="horse-role"><span class="horse-av"></span>Horse</div>'
+        f'<div class="horse-live-body">{"".join(body_parts)}</div>'
         '</div>'
     )
 
@@ -2110,8 +2110,8 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-def _make_stream_handler(hub: ErdeStreamHub):
-    class ErdeStreamHandler(http.server.BaseHTTPRequestHandler):
+def _make_stream_handler(hub: HorseStreamHub):
+    class HorseStreamHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
         def log_message(self, fmt: str, *args) -> None:
@@ -2120,7 +2120,7 @@ def _make_stream_handler(hub: ErdeStreamHub):
         def do_GET(self) -> None:
             path = urllib.parse.urlsplit(self.path).path
             if path == "/health":
-                body = b'{"ok":true,"service":"pp-erde-worker"}\n'
+                body = b'{"ok":true,"service":"pp-horse-worker"}\n'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -2128,7 +2128,7 @@ def _make_stream_handler(hub: ErdeStreamHub):
                 self.wfile.write(body)
                 return
 
-            if path != "/erde/stream":
+            if path not in ("/horse/stream", "/erde/stream"):
                 body = b"not found\n"
                 self.send_response(404)
                 self.send_header("Content-Type", "text/plain")
@@ -2169,7 +2169,7 @@ def _make_stream_handler(hub: ErdeStreamHub):
                 # If nothing is actively running, check CAS state and close cleanly
                 if not snap["running"]:
                     try:
-                        raw_st = tcvm_call("data", "pp_os_erde_worker_status_json", f"{user}:{eff_tid}")
+                        raw_st = tcvm_call("data", "pp_os_horse_worker_status_json", f"{user}:{eff_tid}")
                         sdoc = json.loads(raw_st)
                     except Exception:
                         sdoc = {}
@@ -2182,35 +2182,35 @@ def _make_stream_handler(hub: ErdeStreamHub):
 
                     if snap["done"] and (time.monotonic() - st.finished_at) < 15.0:
                         if snap["error"]:
-                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
-                            writer.send_part("#erde-status-badge", "textContent", "error", "text/plain; charset=utf-8")
+                            writer.send_part("#horse-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
+                            writer.send_part("#horse-status-badge", "textContent", "error", "text/plain; charset=utf-8")
                             err_banner = (
-                                '<div class="erde-banner is-err"><strong>Worker error:</strong> '
+                                '<div class="horse-banner is-err"><strong>Worker error:</strong> '
                                 f'{html.escape(snap["error"])} · <a href="/profile">Configure API Key →</a></div>'
                             )
-                            writer.send_part("#erde-banner-slot", "innerHTML", err_banner)
+                            writer.send_part("#horse-banner-slot", "innerHTML", err_banner)
                         else:
-                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"] or last_asst, snap["segments"]))
-                            writer.send_part("#erde-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
-                            writer.send_part("#erde-banner-slot", "innerHTML", "")
+                            writer.send_part("#horse-live", "outerHTML", _render_final_msg_html(snap["reply"] or last_asst, snap["segments"]))
+                            writer.send_part("#horse-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
+                            writer.send_part("#horse-banner-slot", "innerHTML", "")
                     elif last_asst:
-                        writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(last_asst, None))
+                        writer.send_part("#horse-live", "outerHTML", _render_final_msg_html(last_asst, None))
                         badge = "error" if cas_status == "error" else "ready"
-                        writer.send_part("#erde-status-badge", "textContent", badge, "text/plain; charset=utf-8")
+                        writer.send_part("#horse-status-badge", "textContent", badge, "text/plain; charset=utf-8")
                         if cas_status == "error":
                             err_banner = (
-                                '<div class="erde-banner is-err"><strong>Worker error:</strong> '
+                                '<div class="horse-banner is-err"><strong>Worker error:</strong> '
                                 f'{html.escape(cas_st_txt or "Could not reach model.")} · <a href="/profile">Configure API Key →</a></div>'
                             )
-                            writer.send_part("#erde-banner-slot", "innerHTML", err_banner)
+                            writer.send_part("#horse-banner-slot", "innerHTML", err_banner)
                         else:
-                            writer.send_part("#erde-banner-slot", "innerHTML", "")
+                            writer.send_part("#horse-banner-slot", "innerHTML", "")
                     else:
-                        writer.send_part("#erde-live", "delete", "")
-                        writer.send_part("#erde-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
-                        writer.send_part("#erde-banner-slot", "innerHTML", "")
-                    writer.send_part("#erde-stop-slot", "innerHTML", "")
-                    writer.send_part("#erde-stream-conn", "delete", "", trigger="erde:done")
+                        writer.send_part("#horse-live", "delete", "")
+                        writer.send_part("#horse-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
+                        writer.send_part("#horse-banner-slot", "innerHTML", "")
+                    writer.send_part("#horse-stop-slot", "innerHTML", "")
+                    writer.send_part("#horse-stream-conn", "delete", "", trigger="horse:done")
                     writer.close()
                     return
 
@@ -2226,7 +2226,7 @@ def _make_stream_handler(hub: ErdeStreamHub):
                         sent_version = snap["version"]
                         if snap["phase"] != sent_phase:
                             sent_phase = snap["phase"]
-                            writer.send_part("#erde-live-phase", "textContent", sent_phase, "text/plain; charset=utf-8")
+                            writer.send_part("#horse-live-phase", "textContent", sent_phase, "text/plain; charset=utf-8")
 
                         for sidx, seg in enumerate(snap.get("segments") or []):
                             kind = seg["kind"]
@@ -2236,64 +2236,64 @@ def _make_stream_handler(hub: ErdeStreamHub):
                                 if sidx not in sent_seg_state:
                                     sent_seg_state[sidx] = key
                                     box_html = (
-                                        f'<div id="erde-seg-{sidx}">'
-                                        '<details class="erde-thinking" open>'
+                                        f'<div id="horse-seg-{sidx}">'
+                                        '<details class="horse-thinking" open>'
                                         '<summary>Thinking…</summary>'
-                                        f'<div id="erde-seg-{sidx}-txt" class="erde-think-txt">{html.escape(t_txt)}</div>'
+                                        f'<div id="horse-seg-{sidx}-txt" class="horse-think-txt">{html.escape(t_txt)}</div>'
                                         '</details></div>'
                                     )
-                                    writer.send_part("#erde-live-body", "beforeend", box_html)
+                                    writer.send_part("#horse-live-body", "beforeend", box_html)
                                 elif sent_seg_state[sidx] != key:
                                     sent_seg_state[sidx] = key
-                                    writer.send_part(f"#erde-seg-{sidx}-txt", "textContent", t_txt, "text/plain; charset=utf-8")
+                                    writer.send_part(f"#horse-seg-{sidx}-txt", "textContent", t_txt, "text/plain; charset=utf-8")
                             elif kind == "text":
                                 r_txt = seg["text"]
                                 key = f"tx:{len(r_txt)}"
                                 if sidx not in sent_seg_state:
                                     sent_seg_state[sidx] = key
-                                    writer.send_part("#erde-live-body", "beforeend", f'<div id="erde-seg-{sidx}" class="erde-txt">{html.escape(r_txt)}</div>')
+                                    writer.send_part("#horse-live-body", "beforeend", f'<div id="horse-seg-{sidx}" class="horse-txt">{html.escape(r_txt)}</div>')
                                 elif sent_seg_state[sidx] != key:
                                     sent_seg_state[sidx] = key
-                                    writer.send_part(f"#erde-seg-{sidx}", "textContent", r_txt, "text/plain; charset=utf-8")
+                                    writer.send_part(f"#horse-seg-{sidx}", "textContent", r_txt, "text/plain; charset=utf-8")
                             elif kind == "tools":
                                 items = seg["items"]
                                 key = "tl:" + json.dumps(items, sort_keys=True)
                                 if sidx not in sent_seg_state:
                                     sent_seg_state[sidx] = key
-                                    writer.send_part("#erde-live-body", "beforeend", f'<div id="erde-seg-{sidx}" class="erde-live-tools">{_render_tool_chips_html(items)}</div>')
+                                    writer.send_part("#horse-live-body", "beforeend", f'<div id="horse-seg-{sidx}" class="horse-live-tools">{_render_tool_chips_html(items)}</div>')
                                 elif sent_seg_state[sidx] != key:
                                     sent_seg_state[sidx] = key
-                                    writer.send_part(f"#erde-seg-{sidx}", "innerHTML", _render_tool_chips_html(items))
+                                    writer.send_part(f"#horse-seg-{sidx}", "innerHTML", _render_tool_chips_html(items))
 
                         acts = snap.get("ui_actions") or []
                         if len(acts) > sent_actions_cnt:
                             new_acts = acts[sent_actions_cnt:]
                             sent_actions_cnt = len(acts)
                             calls = "".join(
-                                f"window.__ppErdeAction&&window.__ppErdeAction({json.dumps(a).replace('</', '<\\/')});"
+                                f"window.__ppHorseAction&&window.__ppHorseAction({json.dumps(a).replace('</', '<\\/')});"
                                 for a in new_acts
                             )
-                            writer.send_part("#erde-live-actions", "innerHTML", f"<script>{calls}</script>")
+                            writer.send_part("#horse-live-actions", "innerHTML", f"<script>{calls}</script>")
 
                     if snap["done"] or not snap["running"]:
                         if snap.get("stopped"):
-                            writer.send_part("#erde-live", "delete", "")
-                            writer.send_part("#erde-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
-                            writer.send_part("#erde-banner-slot", "innerHTML", "")
+                            writer.send_part("#horse-live", "delete", "")
+                            writer.send_part("#horse-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
+                            writer.send_part("#horse-banner-slot", "innerHTML", "")
                         elif snap["error"]:
-                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
-                            writer.send_part("#erde-status-badge", "textContent", "error", "text/plain; charset=utf-8")
+                            writer.send_part("#horse-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
+                            writer.send_part("#horse-status-badge", "textContent", "error", "text/plain; charset=utf-8")
                             err_banner = (
-                                '<div class="erde-banner is-err"><strong>Worker error:</strong> '
+                                '<div class="horse-banner is-err"><strong>Worker error:</strong> '
                                 f'{html.escape(snap["error"])} · <a href="/profile">Configure API Key →</a></div>'
                             )
-                            writer.send_part("#erde-banner-slot", "innerHTML", err_banner)
+                            writer.send_part("#horse-banner-slot", "innerHTML", err_banner)
                         else:
-                            writer.send_part("#erde-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
-                            writer.send_part("#erde-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
-                            writer.send_part("#erde-banner-slot", "innerHTML", "")
-                        writer.send_part("#erde-stop-slot", "innerHTML", "")
-                        writer.send_part("#erde-stream-conn", "delete", "", trigger="erde:done")
+                            writer.send_part("#horse-live", "outerHTML", _render_final_msg_html(snap["reply"], snap["segments"]))
+                            writer.send_part("#horse-status-badge", "textContent", "ready", "text/plain; charset=utf-8")
+                            writer.send_part("#horse-banner-slot", "innerHTML", "")
+                        writer.send_part("#horse-stop-slot", "innerHTML", "")
+                        writer.send_part("#horse-stream-conn", "delete", "", trigger="horse:done")
                         writer.close()
                         return
 
@@ -2308,16 +2308,16 @@ def _make_stream_handler(hub: ErdeStreamHub):
             except Exception as exc:
                 log_err("stream_http_error", user=user, error=str(exc))
                 try:
-                    writer.send_part("#erde-stream-conn", "delete", "", trigger="erde:done")
+                    writer.send_part("#horse-stream-conn", "delete", "", trigger="horse:done")
                     writer.close()
                 except Exception:
                     pass
 
-    return ErdeStreamHandler
+    return HorseStreamHandler
 
 
 def cmd_serve() -> int:
-    hub = ErdeStreamHub()
+    hub = HorseStreamHub()
     hub.recover_orphaned_turns()
     server = _ThreadingHTTPServer((WORKER_BIND, WORKER_PORT), _make_stream_handler(hub))
     stop_ev = threading.Event()
@@ -2335,9 +2335,9 @@ def cmd_serve() -> int:
             hub.sweep_pending_once()
             stop_ev.wait(WORKER_INTERVAL)
 
-    t_sweep = threading.Thread(target=_sweeper, name="erde-sweeper", daemon=True)
+    t_sweep = threading.Thread(target=_sweeper, name="horse-sweeper", daemon=True)
     t_sweep.start()
-    print(f"pp-erde-worker streaming server listening on http://{WORKER_BIND}:{WORKER_PORT}", flush=True)
+    print(f"pp-horse-worker streaming server listening on http://{WORKER_BIND}:{WORKER_PORT}", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
     finally:
@@ -2357,7 +2357,7 @@ def main() -> int:
     if len(sys.argv) >= 2 and sys.argv[1] == "--serve":
         return cmd_serve()
 
-    lock_path = os.path.join(STORE, ".erde-worker.lock")
+    lock_path = os.path.join(STORE, ".horse-worker.lock")
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:

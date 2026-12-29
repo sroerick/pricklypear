@@ -31,7 +31,7 @@ CHROMIUM_BIN = os.environ.get("CHROMIUM_BIN", "/usr/bin/chromium")
 
 SEED_DIR = TUNA_NATIVE / "seed"
 LIBS_DIR = TUNA_NATIVE / "libraries"
-ERDE_BUNDLES = TPACK_REPOS / "tcvm-erde" / "bundles"
+HORSE_BUNDLES = TPACK_REPOS / "tcvm-horse" / "bundles"
 
 # Editable pure-Tuna packages in topological build order
 PACKAGE_SPECS: list[dict[str, Any]] = [
@@ -65,8 +65,8 @@ PACKAGE_SPECS: list[dict[str, Any]] = [
             LIBS_DIR / "core_std.tpack",
             LIBS_DIR / "core_bytes.tpack",
             LIBS_DIR / "core_json.tpack",
-            ERDE_BUNDLES / "tcvm_erde_schedule.tpack",
-            ERDE_BUNDLES / "tcvm_erde_thread.tpack",
+            HORSE_BUNDLES / "tcvm_horse_schedule.tpack",
+            HORSE_BUNDLES / "tcvm_horse_thread.tpack",
             "bundle:pp_bugs.tpack",
         ],
     },
@@ -96,7 +96,7 @@ PACKAGE_SPECS: list[dict[str, Any]] = [
             TPACK_REPOS / "tcvm-pricklypear" / "bundles" / "tcvm_pricklypear.tpack",
             TPACK_REPOS / "tcvm-pp-onetree" / "bundles" / "tcvm_pp_onetree.tpack",
             TPACK_REPOS / "tcvm-pp-notes" / "bundles" / "tcvm_pp_notes.tpack",
-            ERDE_BUNDLES / "tcvm_erde_thread.tpack",
+            HORSE_BUNDLES / "tcvm_horse_thread.tpack",
             "bundle:tcvm_crypto_aead.tpack",
             "bundle:pp_cas_sync.tpack",
             "bundle:pp_bugs.tpack",
@@ -107,17 +107,17 @@ PACKAGE_SPECS: list[dict[str, Any]] = [
         ],
     },
     {
-        "rel_path": "packages/pp_os_erde_worker/pp_os_erde_worker.tuna",
-        "pkg_name": "pkg/pp_os_erde_worker",
+        "rel_path": "packages/pp_os_horse_worker/pp_os_horse_worker.tuna",
+        "pkg_name": "pkg/pp_os_horse_worker",
         "version": "0.11.0",
-        "bundle": "pp_os_erde_worker.tpack",
+        "bundle": "pp_os_horse_worker.tpack",
         "deps": [
             LIBS_DIR / "core_std.tpack",
             LIBS_DIR / "core_json.tpack",
             TPACK_REPOS / "tcvm-pp-onetree" / "bundles" / "tcvm_pp_onetree.tpack",
             TPACK_REPOS / "tcvm-pp-notes" / "bundles" / "tcvm_pp_notes.tpack",
-            ERDE_BUNDLES / "tcvm_erde_thread.tpack",
-            ERDE_BUNDLES / "tcvm_erde_runner.tpack",
+            HORSE_BUNDLES / "tcvm_horse_thread.tpack",
+            HORSE_BUNDLES / "tcvm_horse_runner.tpack",
             "bundle:pp_bugs.tpack",
             "bundle:pp_docs.tpack",
         ],
@@ -150,15 +150,15 @@ def base_tpack_list(bundles_dir: Path, overrides: dict[str, Path] | None = None)
         b("pp_docs.tpack"),
         TPACK_REPOS / "tcvm-pricklypear" / "bundles" / "tcvm_pricklypear.tpack",
         b("pp_os_runtime.tpack"),
-        ERDE_BUNDLES / "core_journal.tpack",
-        ERDE_BUNDLES / "core_grants.tpack",
-        ERDE_BUNDLES / "tcvm_erde_prompt.tpack",
-        ERDE_BUNDLES / "tcvm_erde_turn.tpack",
-        ERDE_BUNDLES / "tcvm_erde_park.tpack",
-        ERDE_BUNDLES / "tcvm_erde_schedule.tpack",
-        ERDE_BUNDLES / "tcvm_erde_thread.tpack",
-        ERDE_BUNDLES / "tcvm_erde_runner.tpack",
-        b("pp_os_erde_worker.tpack"),
+        HORSE_BUNDLES / "core_journal.tpack",
+        HORSE_BUNDLES / "core_grants.tpack",
+        HORSE_BUNDLES / "tcvm_horse_prompt.tpack",
+        HORSE_BUNDLES / "tcvm_horse_turn.tpack",
+        HORSE_BUNDLES / "tcvm_horse_park.tpack",
+        HORSE_BUNDLES / "tcvm_horse_schedule.tpack",
+        HORSE_BUNDLES / "tcvm_horse_thread.tpack",
+        HORSE_BUNDLES / "tcvm_horse_runner.tpack",
+        b("pp_os_horse_worker.tpack"),
     ]
 
 

@@ -7,13 +7,13 @@
 
 **Self-hosted Pi + Roam on a better architecture — a personal knowledge workspace and agentic OS that can edit itself.**
 
-Deploy it on your own hardware in one command (`docker compose up -d`). You get a rose-tree outliner (`/notes`), structured pads (`/pads`), a live 2-pane **Studio** (`/`), multi-user accounts with 1-click invite links (`/users`), and **Erde** — a capability-separated AI agent that can read/write your Roam graph and compile + self-test new persistent web apps live into your running OS at `/live/<you>/<app>` with zero restarts.
+Deploy it on your own hardware in one command (`docker compose up -d`). You get a rose-tree outliner (`/notes`), structured pads (`/pads`), a live 2-pane **Studio** (`/`), multi-user accounts with 1-click invite links (`/users`), and **Horse** — a capability-separated AI agent that can read/write your Roam graph and compile + self-test new persistent web apps live into your running OS at `/live/<you>/<app>` with zero restarts.
 
 ```mermaid
 flowchart LR
-  User["Browser / Multi-User"] -->|"Studio (Notes + Live Apps + Erde)"| Web["pricklypear container (38 MB)<br/>tcvm serve (--authority data)<br/>caps: [store] ONLY · X25519 pubkey"]
+  User["Browser / Multi-User"] -->|"Studio (Notes + Live Apps + Horse)"| Web["pricklypear container (38 MB)<br/>tcvm serve (--authority data)<br/>caps: [store] ONLY · X25519 pubkey"]
   Web -->|"CAS trees<br/>(notes, live apps, ciphertext)"| Store[("Shared CAS Store<br/>/data/store")]
-  Worker["erde-worker container (58 MB)<br/>tcvm call (--authority worker)<br/>caps: [store, http, compile, image]"] -->|"Notes + Tuna compile + live_test"| Store
+  Worker["horse-worker container (58 MB)<br/>tcvm call (--authority worker)<br/>caps: [store, http, compile, image]"] -->|"Notes + Tuna compile + live_test"| Store
   Vault[("Isolated Secrets Volume<br/>/secrets/vault.key (0600)")] -->|"Sole reader"| Worker
   Worker -->|"Law-2 $VAULT<br/>scrubbed HTTP"| LLM["LLM Providers"]
 ```
@@ -27,15 +27,15 @@ Most "AI workspace / PKM" stacks bolt Electron, Node, Postgres, Redis, and raw A
 1. **Roam Outliner in Content-Addressed Trees (`/notes`, `/pads`)**
    - Multi-document rose-tree outlines with folding, `TODO`/`DONE` states, `#tags`, and immutable CAS history — stored directly in a 293 KB static x86-64 VM (`tcvm`) with zero external database.
 2. **Pi-Style Self-Extending OS (`/`, `/repl`, `/live/<user>/<app>`)**
-   - Welcome screen drops you into the **Pi + Roam Studio**: your Roam canvas on the left and **Erde** on the right asking *"What do you want to create?"*
-   - Erde ships with 10 built-in tools (`notes_list`, `notes_read`, `notes_write`, `tuna_compile`, `live_test`, `live_list`, `tuna_eval`, `image_defs`, `image_call`, `cas_get`) and a built-in Tuna App-Building Protocol: it compiles your app, executes a simulated GET/POST via `live_test` to verify it works, and mounts it immediately at `/live/<user>/<app>`.
+   - Welcome screen drops you into the **Pi + Roam Studio**: your Roam canvas on the left and **Horse** on the right asking *"What do you want to create?"*
+   - Horse ships with 10 built-in tools (`notes_list`, `notes_read`, `notes_write`, `tuna_compile`, `live_test`, `live_list`, `tuna_eval`, `image_defs`, `image_call`, `cas_get`) and a built-in Tuna App-Building Protocol: it compiles your app, executes a simulated GET/POST via `live_test` to verify it works, and mounts it immediately at `/live/<user>/<app>`.
    - Extend the OS further at runtime with opt-in `.tpack` bundles without rebuilding.
 3. **True Multi-User Isolation (`/users`, `/invites/redeem`)**
    - Admins mint 1-click invite links (`/invites/redeem?token=...`).
-   - Every user gets their own isolated `/notes` graph, `<user>/personal` code branch, `/live/<user>/*` app namespace, Erde thread, and X25519 sealed key vault — enforced at the VM capability layer.
+   - Every user gets their own isolated `/notes` graph, `<user>/personal` code branch, `/live/<user>/*` app namespace, Horse thread, and X25519 sealed key vault — enforced at the VM capability layer.
 4. **Capability-Separated Secret Vault (`/profile`)**
    - The public web container (`38 MB`) holds `caps [store]` and **only the X25519 public key** — plaintext API keys never touch CAS disk or the web process.
-   - Only the isolated `erde-worker` container (`58 MB`) owns `/secrets/vault.key` (`0600`), unsealing keys in memory solely for Law-2 `$VAULT` scrubbed LLM calls.
+   - Only the isolated `horse-worker` container (`58 MB`) owns `/secrets/vault.key` (`0600`), unsealing keys in memory solely for Law-2 `$VAULT` scrubbed LLM calls.
 
 ---
 
@@ -52,8 +52,8 @@ docker compose logs pricklypear   # prints the generated admin password on first
 ```
 
 1. Open **`http://localhost:8080`** and sign in (`admin` + generated password, or set `PP_ADMIN_PASS` in `.env`).
-2. Add an OpenAI / Anthropic / OpenRouter / Synthetic key at **Keys (`/profile`)** (sealed with X25519 and auto-wired to Erde) — or set `TCVM_VAULT_*` in `.env`.
-3. Ask Erde in the Studio: *"Build a personal habit tracker app"* or *"Create a daily Roam note"*.
+2. Add an OpenAI / Anthropic / OpenRouter / Synthetic key at **Keys (`/profile`)** (sealed with X25519 and auto-wired to Horse) — or set `TCVM_VAULT_*` in `.env`.
+3. Ask Horse in the Studio: *"Build a personal habit tracker app"* or *"Create a daily Roam note"*.
 4. Invite friends/teammates at **Users (`/users`)** → **Create Invite Link**.
 
 ### Opt-In Automatic HTTPS (`--profile tls`)
@@ -74,7 +74,7 @@ docker compose --profile showcase up -d
 
 | App | Local Port (via Caddy `forward_auth`) | Description |
 | --- | --- | --- |
-| **Pricklypear Studio** | `:8080` (or `:80` / `:443`) | Pi + Roam workspace: Notes, Erde, live self-built apps, multi-user |
+| **Pricklypear Studio** | `:8080` (or `:80` / `:443`) | Pi + Roam workspace: Notes, Horse, live self-built apps, multi-user |
 | **Tuna Office** | `:8081` | Docs & motion-graphics decks studio |
 | **Tuna Forge** | `:8082` | Git forge, commit diffs, pull requests |
 | **Tuna Mail** | `:8083` | Clay webmail & JMAP server |
@@ -110,7 +110,7 @@ Requires a local [Tuna](https://github.com/sroerick/tuna) SDK (`TUNA_NATIVE=/pat
 
 ```sh
 ./scripts/pricklypear-os build        # pack & verify OS .tpack bundles
-./scripts/pricklypear-os test         # run Pi+Roam, Erde tools, multi-user & vault suite
+./scripts/pricklypear-os test         # run Pi+Roam, Horse tools, multi-user & vault suite
 ./scripts/build-release.sh            # build dist/pricklypear-os-release.tar.gz
 docker compose build                  # build web, worker, and showcase images locally
 ```

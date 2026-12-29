@@ -2,17 +2,17 @@
 """End-to-end test suite for the CAS-native Pricklypear Software Factory.
 
 Verifies:
-  1. `pkg/pp_factory` over `core/erde_schedule` (`pick_sliding_slot`, `aimd_update_one`)
-     and `pkg/tcvm_erde_thread` (`erde/factory/thread/*`).
+  1. `pkg/pp_factory` over `core/horse_schedule` (`pick_sliding_slot`, `aimd_update_one`)
+     and `pkg/tcvm_horse_thread` (`erde/factory/thread/*`).
   2. In-image CAS source seeding (`factory/src/meta` + `factory/src/file/*`).
-  3. Simultaneous edits on the SAME `.tuna` file by parallel Erde lanes:
+  3. Simultaneous edits on the SAME `.tuna` file by parallel Horse lanes:
      - Non-overlapping edits from identical `base_sha` 3-way rebase cleanly onto `main`!
      - Overlapping same-line conflict cleanly aborts and requeues ticket as `needs_rebase`!
   4. Mandatory review (cross-lane preference, `request_changes` bounce, human gate on `/feedback`).
   5. 429 AIMD lane backoff (`aimd_update_one`).
   6. Checkpoint bundling (`factory.record_checkpoint` -> `deployed` + refreshed `base_sha`).
   7. Local dev-box Chromium CDP `stage_and_snap` (zero Chromium in PP image!) + PNG CAS blob upload.
-  8. `pp-erde-worker-run` fail-closed `verify_worker_image_integrity` stays green.
+  8. `pp-horse-worker-run` fail-closed `verify_worker_image_integrity` stays green.
 """
 
 from __future__ import annotations
@@ -229,7 +229,7 @@ def test_worker_speedups_and_guards() -> None:
 def run_all_tests() -> None:
     test_worker_speedups_and_guards()
     rel_mod = load_module("pp_factory_release_mod", SCRIPT_DIR / "pp-factory-release")
-    worker_run_mod = load_module("pp_erde_worker_run_mod", PP_ROOT / "deploy" / "pp-erde-worker-run")
+    worker_run_mod = load_module("pp_horse_worker_run_mod", PP_ROOT / "deploy" / "pp-horse-worker-run")
 
     with tempfile.TemporaryDirectory(prefix="pp-factory-e2e-") as tmp:
         tmp_dir = Path(tmp)
@@ -274,7 +274,7 @@ def run_all_tests() -> None:
             assert "pp_app_inspector" in orig_src
             print(f"PASS 2: seeded CAS source tree at {base_sha[:12]}")
 
-            # 3. Configure 2 Erde lanes: auto-approve ONLY for admin/roerick; external reporters hold at needs_approval!
+            # 3. Configure 2 Horse lanes: auto-approve ONLY for admin/roerick; external reporters hold at needs_approval!
             lcfg = client.rpc("factory.lanes_config", {
                 "max_par": 3,
                 "require_human_approval": False,
@@ -294,18 +294,18 @@ def run_all_tests() -> None:
             b2 = client.rpc("bugs.submit", {"app": "pricklypear-os", "title": "Fix bottom helper", "notes": "add footer note", "verdict": "bug", "route": "/feedback"})["item"]["id"]
             b3 = client.rpc("bugs.submit", {"app": "pricklypear-os", "title": "Conflicting top comment", "notes": "edits same top line as FB-0001", "verdict": "bug", "route": "/feedback"})["item"]["id"]
 
-            # Schedule 2 parallel Erde lanes -> cold 1-slot warmup must spread across lane-alpha & lane-beta!
+            # Schedule 2 parallel Horse lanes -> cold 1-slot warmup must spread across lane-alpha & lane-beta!
             j1 = client.rpc("factory.schedule_next", {})
             j2 = client.rpc("factory.schedule_next", {})
             assert j1["status"] == "claimed" and j2["status"] == "claimed"
             assert j1["bug_id"] == b1 and j2["bug_id"] == b2
             assert j1["model"] != j2["model"], f"expected spread across lanes, got {j1['model']} and {j2['model']}"
 
-            # Append real Erde thread trace
+            # Append real Horse thread trace
             client.rpc("factory.trace", {"thread_id": j1["thread_id"], "kind": "tool", "label": "fix:patch_file", "detail": "edited header"})
             th1 = client.rpc("factory.thread", {"thread_id": j1["thread_id"]})["thread"]
             assert len(th1["trace"]) == 1 and th1["status"] == "running"
-            print(f"PASS 3: Erde pick_sliding_slot spread concurrent jobs ({j1['bug_id']}->{j1['model']}, {j2['bug_id']}->{j2['model']})")
+            print(f"PASS 3: Horse pick_sliding_slot spread concurrent jobs ({j1['bug_id']}->{j1['model']}, {j2['bug_id']}->{j2['model']})")
 
             # 4. Submit 2 simultaneous non-overlapping edits on the SAME file from the SAME base_sha
             lines = orig_src.splitlines()
@@ -385,7 +385,7 @@ def run_all_tests() -> None:
             # Verify /feedback HTML renders Factory bar + candidate UI + Approve button for held b1!
             req_fb = urllib.request.Request(f"{base_url}/feedback", headers={"Authorization": f"Bearer {admin_tok}"})
             fb_html = urllib.request.urlopen(req_fb, timeout=10).read().decode("utf-8")
-            assert "Factory Candidate #2" in fb_html and "Approve &amp; Queue Merge" in fb_html and "Erde lanes: 2" in fb_html
+            assert "Factory Candidate #2" in fb_html and "Approve &amp; Queue Merge" in fb_html and "Horse lanes: 2" in fb_html
 
             for bid in (b1, b3):
                 client.rpc("factory.human_decision", {"bug_id": bid, "decision": "approve", "note": "Ship it"})

@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO_ROOT="$(cd "$ROOT/.." && pwd)"
 TUNA_NATIVE="${TUNA_NATIVE:-$REPO_ROOT/tuna-native}"
 TPACK_REPOS="${TPACK_REPOS:-$REPO_ROOT/tpack-repos}"
-ERDE_BUNDLES="$TPACK_REPOS/tcvm-erde/bundles"
+HORSE_BUNDLES="$TPACK_REPOS/tcvm-horse/bundles"
 SEED="$TUNA_NATIVE/seed"
 LIBS="$TUNA_NATIVE/libraries"
 TSH_V0="$REPO_ROOT/tsh-v0"
@@ -33,13 +33,13 @@ echo "==> Packaging core VM, controls, and scripts..."
 TCVM_BIN="$(pick_file "$TUNA_NATIVE/bin/tcvm" "$VENDOR/bin/tcvm")"
 install -m 0755 "$TCVM_BIN" "$STAGE/bin/tcvm"
 install -m 0755 "$ROOT/deploy/pp-os-ctl" "$STAGE/bin/pp-os-ctl"
-install -m 0755 "$ROOT/deploy/pp-erde-worker-run" "$STAGE/bin/pp-erde-worker-run"
+install -m 0755 "$ROOT/deploy/pp-horse-worker-run" "$STAGE/bin/pp-horse-worker-run"
 install -m 0755 "$ROOT/deploy/pp-syncd" "$STAGE/bin/pp-syncd"
 install -m 0755 "$ROOT/deploy/pp-blobd" "$STAGE/bin/pp-blobd"
 install -m 0755 "$ROOT/deploy/seed-showcase.py" "$STAGE/bin/seed-showcase.py"
 
 echo "==> Packaging deploy configs and systemd units..."
-for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-blobs.service pricklypear-erde-worker.service pricklypear-erde-worker.timer \
+for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-blobs.service pricklypear-horse-worker.service pricklypear-horse-worker.timer \
          tuna-office.service tuna-git.service tuna-maild.service tuna-music.service tuna-bt.service tuna-bt-demo.service; do
   install -m 0644 "$ROOT/deploy/$f" "$STAGE/deploy/$f"
 done
@@ -68,10 +68,10 @@ copy_base pp_htmx.tpack          "$ROOT/bundles/pp_htmx.tpack"
 copy_base pp_docs.tpack          "$ROOT/bundles/pp_docs.tpack"
 copy_base tcvm_pricklypear.tpack "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" "$VENDOR/tpacks/tcvm_pricklypear.tpack"
 copy_base pp_os_runtime.tpack    "$ROOT/bundles/pp_os_runtime.tpack"
-for ef in core_journal core_grants tcvm_erde_prompt tcvm_erde_turn tcvm_erde_park tcvm_erde_schedule tcvm_erde_thread tcvm_erde_runner; do
-  copy_base "${ef}.tpack" "$ERDE_BUNDLES/${ef}.tpack" "$VENDOR/tpacks/${ef}.tpack"
+for ef in core_journal core_grants tcvm_horse_prompt tcvm_horse_turn tcvm_horse_park tcvm_horse_schedule tcvm_horse_thread tcvm_horse_runner; do
+  copy_base "${ef}.tpack" "$HORSE_BUNDLES/${ef}.tpack" "$VENDOR/tpacks/${ef}.tpack"
 done
-copy_base pp_os_erde_worker.tpack "$ROOT/bundles/pp_os_erde_worker.tpack"
+copy_base pp_os_horse_worker.tpack "$ROOT/bundles/pp_os_horse_worker.tpack"
 
 echo "==> Packaging opt-in catalog .tpack bundles..."
 install -m 0644 "$ROOT/bundles/pp_app_inspector.tpack" "$STAGE/catalog/pp_app_inspector.tpack"

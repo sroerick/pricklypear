@@ -1,6 +1,6 @@
 # Pricklypear OS — Docker Compose Deployment
 #
-# Quickstart (minimal OS: VM + Kernel + Filmstrip + capability-separated Erde worker):
+# Quickstart (minimal OS: VM + Kernel + Filmstrip + capability-separated Horse worker):
 #   docker compose up -d
 #   open http://localhost:8080
 #
@@ -49,7 +49,7 @@ services:
       retries: 5
       start_period: 15s
 
-  erde-worker:
+  horse-worker:
     image: ${PP_IMAGE_WORKER:-ghcr.io/sroerick/pricklypear:worker}
     build:
       context: .
@@ -57,11 +57,11 @@ services:
       target: worker
     platform: linux/amd64
     restart: unless-stopped
-    # Isolated on worker-egress + internal erde-stream-net (Caddy reverse-proxies
-    # /erde/stream only; worker still cannot reach pricklypear or showcase HTTP).
+    # Isolated on worker-egress + internal horse-stream-net (Caddy reverse-proxies
+    # /horse/stream only; worker still cannot reach pricklypear or showcase HTTP).
     networks:
       - worker-egress
-      - erde-stream-net
+      - horse-stream-net
     depends_on:
       pricklypear:
         condition: service_healthy
@@ -143,7 +143,7 @@ services:
     networks:
       - core-net
       - showcase-net
-      - erde-stream-net
+      - horse-stream-net
     depends_on:
       pricklypear:
         condition: service_healthy
@@ -276,7 +276,7 @@ networks:
     driver: bridge
   worker-egress:
     driver: bridge
-  erde-stream-net:
+  horse-stream-net:
     driver: bridge
     internal: true
   showcase-net:

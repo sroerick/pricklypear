@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""End-to-end live integration test for Pricklypear Minimal OS (`Kernel + Filmstrip + Erde`).
+"""End-to-end live integration test for Pricklypear Minimal OS (`Kernel + Filmstrip + Horse`).
 
 Verifies:
-  1. Minimal base boot (VM + Compiler + Kernel + Filmstrip + Erde ONLY — zero domain apps!).
+  1. Minimal base boot (VM + Compiler + Kernel + Filmstrip + Horse ONLY — zero domain apps!).
   2. Public surfaces (/api/health, /.well-known/agent.json, /os, /packages, /api/packages, /repl).
   3. Auth + login + X-Forwarded-Proto Secure cookie upgrade.
-  4. Native Filmstrip shell (`GET /`) + Native Erde Agent surface (`/erde`, `/api/erde/thread`,
-     `/api/erde/post`, `/api/erde/config`, `/api/erde/clear`, JSON-RPC `erde.post` / `erde.thread`).
+  4. Native Filmstrip shell (`GET /`) + Native Horse Agent surface (`/horse`, `/api/horse/thread`,
+     `/api/horse/post`, `/api/horse/config`, `/api/horse/clear`, JSON-RPC `horse.post` / `horse.thread`).
   5. Live In-VM Tuna compiler (ML + Lisp) + capability-gated algebraic effect sandbox + fuel DoS.
   6. Persistent CAS-compiled web handler (`POST /api/compile` -> `GET /live/admin/hello_web`).
   7. Opt-in dynamic package installation (`install-pkg` adding `pp_app_inspector`, `demo_plugin`,
-     and `tcvm_lang_forth` into the SAME CAS store, preserving admin + Erde thread + CAS routes!),
+     and `tcvm_lang_forth` into the SAME CAS store, preserving admin + Horse thread + CAS routes!),
      then verifying `/apps/inspector`, `/api/call` Forth + `demo_plugin`, and live `/live/admin/hello_web`!
 """
 
@@ -105,7 +105,7 @@ def main() -> int:
     store = os.path.join(work, "store")
     proc: subprocess.Popen | None = None
     try:
-        print("1. Booting MINIMAL Pricklypear OS (VM + Compiler + Kernel + Filmstrip + Erde + Sealed Vault)...")
+        print("1. Booting MINIMAL Pricklypear OS (VM + Compiler + Kernel + Filmstrip + Horse + Sealed Vault)...")
         subprocess.run([LAUNCHER, "boot", store], check=True)
         vault_key_file = os.path.join(work, "vault.key")
         vault_init = subprocess.check_output([LAUNCHER, "init-vault", store, vault_key_file], text=True).strip()
@@ -121,23 +121,23 @@ def main() -> int:
         print(f"2. Starting live minimal `tcvm serve` on 127.0.0.1:{port}...")
         proc = start_server(store, port)
 
-        print("3. Verifying minimal distribution surface (Kernel + Filmstrip + Erde, NO opt-in apps yet)...")
+        print("3. Verifying minimal distribution surface (Kernel + Filmstrip + Horse, NO opt-in apps yet)...")
         st, _, _, body = req(port, "GET", "/.well-known/agent.json")
         assert_eq(st, 200, "GET /.well-known/agent.json 200")
         manifest = json.loads(body)
-        assert_eq(manifest["distribution"], "minimal-filmstrip-erde", "distribution == minimal-filmstrip-erde")
+        assert_eq(manifest["distribution"], "minimal-filmstrip-horse", "distribution == minimal-filmstrip-horse")
         assert_eq(manifest["mounted_apps"], [], "minimal base has 0 opt-in apps mounted")
-        assert_true("erde-cas-threads" in manifest["protocol_caps"], "erde-cas-threads advertised", body)
+        assert_true("horse-cas-threads" in manifest["protocol_caps"], "horse-cas-threads advertised", body)
 
         st, _, _, body = req(port, "GET", "/api/packages")
         assert_eq(st, 200, "GET /api/packages 200")
         pkg_names = {p["package"] for p in json.loads(body)["packages"]}
-        for core_pkg in ("core/std", "core/compiler", "tcvm_pricklypear", "pp_os_runtime", "tcvm_erde", "core/erde_park", "core/grants", "core/journal"):
+        for core_pkg in ("core/std", "core/compiler", "tcvm_pricklypear", "pp_os_runtime", "tcvm_horse", "core/horse_park", "core/grants", "core/journal"):
             assert_true(core_pkg in pkg_names, f"minimal core package present: {core_pkg}", str(sorted(pkg_names)))
         for opt_pkg in ("tcvm_lang_forth", "demo_plugin", "pp_app_inspector"):
             assert_true(opt_pkg not in pkg_names, f"opt-in package absent from minimal base: {opt_pkg}", str(sorted(pkg_names)))
 
-        print("4. Testing auth, Filmstrip (/), and native Erde CAS threads (/erde + /api/erde/*)...")
+        print("4. Testing auth, Filmstrip (/), and native Horse CAS threads (/horse + /api/horse/*)...")
         form = urllib.parse.urlencode({"username": "admin", "password": "pricklypass123"})
         st, _, set_cookies, _ = req(
             port,
@@ -154,11 +154,17 @@ def main() -> int:
         st, _, _, body = req(port, "GET", "/", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET / Filmstrip shell -> 200")
 
-        st, _, _, body = req(port, "GET", "/erde", headers={"Authorization": "Bearer tok-admin-secret"})
-        assert_eq(st, 200, "GET /erde agent console -> 200")
-        assert_true('id="erde-pane"' in body and "erde/u/admin" in body and "Hi, I'm Erde." in body and "32768" in body, "/erde renders clean chat UI + 32768 default max_tokens", body[:300])
+        st, _, _, body = req(port, "GET", "/horse", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "GET /horse agent console -> 200")
+        assert_true('id="horse-pane"' in body and "erde/u/admin" in body and "Hi, I'm Horse." in body and "32768" in body, "/horse renders clean chat UI + 32768 default max_tokens", body[:300])
 
-        st, _, _, body = req(port, "POST", "/api/erde/config", json.dumps({
+        st, hdrs_rd, _, _ = req(port, "GET", "/erde", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 302, "Legacy GET /erde redirects -> 302")
+        assert_eq(hdrs_rd.get("Location") or hdrs_rd.get("location", ""), "/horse", "Legacy GET /erde Location -> /horse")
+        st, _, _, body_alias = req(port, "GET", "/api/erde/thread", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "Legacy GET /api/erde/thread alias -> 200", body_alias)
+
+        st, _, _, body = req(port, "POST", "/api/horse/config", json.dumps({
             "wire": "openai",
             "base_url": "https://api.synthetic.new/openai",
             "model": "syn:large:text",
@@ -166,21 +172,21 @@ def main() -> int:
             "max_tokens": 2048,
             "policy": "Stay minimal like Pi."
         }), auth_hdr)
-        assert_eq(st, 200, "POST /api/erde/config -> 200", body)
+        assert_eq(st, 200, "POST /api/horse/config -> 200", body)
         cfg_doc = json.loads(body)
-        assert_eq(cfg_doc["policy"], "Stay minimal like Pi.", "Erde policy saved to CAS")
-        assert_eq(cfg_doc["llm_cfg"]["max_tokens"], 2048, "Erde llm_cfg saved to CAS (no secrets)")
+        assert_eq(cfg_doc["policy"], "Stay minimal like Pi.", "Horse policy saved to CAS")
+        assert_eq(cfg_doc["llm_cfg"]["max_tokens"], 2048, "Horse llm_cfg saved to CAS (no secrets)")
 
-        st, _, _, body = req(port, "POST", "/api/erde/post", json.dumps({"prompt": "Inspect loaded packages"}), auth_hdr)
-        assert_eq(st, 200, "POST /api/erde/post -> 200", body)
+        st, _, _, body = req(port, "POST", "/api/horse/post", json.dumps({"prompt": "Inspect loaded packages"}), auth_hdr)
+        assert_eq(st, 200, "POST /api/horse/post -> 200", body)
         th = json.loads(body)
-        assert_eq(th["status"], "pending", "Erde thread queued in CAS")
-        assert_eq(th["pending"], ["admin"], "Erde pending queue includes admin")
-        assert_eq(len(th["messages"]), 1, "Erde thread has 1 user message")
+        assert_eq(th["status"], "pending", "Horse thread queued in CAS")
+        assert_eq(th["pending"], ["admin"], "Horse pending queue includes admin")
+        assert_eq(len(th["messages"]), 1, "Horse thread has 1 user message")
 
-        st, _, _, body = req(port, "POST", "/rpc", json.dumps({"jsonrpc": "2.0", "id": 7, "method": "erde.thread", "params": {}}), auth_hdr)
-        assert_eq(st, 200, "POST /rpc erde.thread -> 200", body)
-        assert_eq(json.loads(body)["result"]["status"], "pending", "RPC erde.thread reads live CAS state")
+        st, _, _, body = req(port, "POST", "/rpc", json.dumps({"jsonrpc": "2.0", "id": 7, "method": "horse.thread", "params": {}}), auth_hdr)
+        assert_eq(st, 200, "POST /rpc horse.thread -> 200", body)
+        assert_eq(json.loads(body)["result"]["status"], "pending", "RPC horse.thread reads live CAS state")
 
         print("5. Testing real in-VM Tuna compiler (ML + Lisp) + capability sandbox + live CAS handler...")
         st, _, _, body = req(port, "POST", "/api/eval", json.dumps({"expr": "let rec fact n = if n <= 1 then 1 else n * fact (n - 1) in fact 10"}), auth_hdr)
@@ -217,10 +223,10 @@ def main() -> int:
         port2 = free_port()
         proc = start_server(store, port2)
 
-        # Confirm previously persisted CAS state (Erde thread + compiled route) survived package install!
-        st, _, _, body = req(port2, "GET", "/api/erde/thread", headers={"Authorization": "Bearer tok-admin-secret"})
-        assert_eq(st, 200, "Erde thread survived opt-in package install")
-        assert_eq(json.loads(body)["status"], "pending", "Erde queued message persisted across install/restart")
+        # Confirm previously persisted CAS state (Horse thread + compiled route) survived package install!
+        st, _, _, body = req(port2, "GET", "/api/horse/thread", headers={"Authorization": "Bearer tok-admin-secret"})
+        assert_eq(st, 200, "Horse thread survived opt-in package install")
+        assert_eq(json.loads(body)["status"], "pending", "Horse queued message persisted across install/restart")
 
         st, _, _, body = req(port2, "GET", "/live/admin/hello_web", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "Compiled CAS route survived opt-in package install")
@@ -238,10 +244,10 @@ def main() -> int:
         assert_eq(st, 200, "Opt-in demo_plugin /api/call -> 200", body)
         assert_eq(json.loads(body)["value"], "hello from dynamic plugin, Minimal OS!", "demo_plugin output")
 
-        # Verify Erde clear works
-        st, _, _, body = req(port2, "POST", "/api/erde/clear", "{}", auth_hdr)
-        assert_eq(st, 200, "POST /api/erde/clear -> 200")
-        assert_eq(json.loads(body)["messages"], [], "Erde thread cleared cleanly")
+        # Verify Horse clear works
+        st, _, _, body = req(port2, "POST", "/api/horse/clear", "{}", auth_hdr)
+        assert_eq(st, 200, "POST /api/horse/clear -> 200")
+        assert_eq(json.loads(body)["messages"], [], "Horse thread cleared cleanly")
 
         print("7. Testing Asymmetric X25519 Sealed-Box Profile Key Vault & security boundaries...")
         st, _, _, body = req(port2, "GET", "/profile", headers={"Authorization": "Bearer tok-admin-secret"})
@@ -289,7 +295,7 @@ def main() -> int:
         worker_env["PP_STORE_DIR"] = store
         worker_env["PP_VAULT_KEY"] = vault_key_file
         res_gated = subprocess.run(
-            ["python3", os.path.join(ROOT, "deploy", "pp-erde-worker-run"), "--unseal-test", "admin", "openai"],
+            ["python3", os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
             env=worker_env,
             capture_output=True,
             text=True,
@@ -297,7 +303,7 @@ def main() -> int:
         assert_true(res_gated.returncode != 0, "--unseal-test rejected without PP_ALLOW_UNSEAL_TEST=1", res_gated.stdout + res_gated.stderr)
         worker_env["PP_ALLOW_UNSEAL_TEST"] = "1"
         unsealed = subprocess.check_output(
-            ["python3", os.path.join(ROOT, "deploy", "pp-erde-worker-run"), "--unseal-test", "admin", "openai"],
+            ["python3", os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
             env=worker_env,
             text=True,
         ).strip()
@@ -308,7 +314,7 @@ def main() -> int:
         assert_eq(st, 200, "POST /api/profile/keys/delete -> 200", body)
         assert_eq(json.loads(body)["keys"], [], "revoked key removed from profile index")
         res_rev = subprocess.run(
-            ["python3", os.path.join(ROOT, "deploy", "pp-erde-worker-run"), "--unseal-test", "admin", "openai"],
+            ["python3", os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
             env=worker_env,
             capture_output=True,
             text=True,
@@ -369,8 +375,8 @@ def main() -> int:
         assert_true('<aside id="fs-review-panel"' not in body and '"review_drawer":false' in body, "Untouched minimal install has NO review drawer")
         assert_true('id="fs-open-feedback"' in body and '/static/feedback.js' in body and 'data-mothership="https://pricklypear.rocks"' in body, "Untouched minimal install has universal feedback popup + mothership config")
         assert_true('id="fs-app-tabs"' not in body and 'id="fs-open-pal"' not in body, "Topbar drops redundant launcher and 5 shortcut tabs")
-        assert_true('"/notes/welcome"' in body, "Minimal Filmstrip opens Welcome Note alongside Erde")
-        assert_true('"/notes"' in body and '"/erde"' in body and '"/office"' not in body, "Untouched minimal install has core apps only (no hardcoded showcase apps)")
+        assert_true('"/notes/welcome"' in body, "Minimal Filmstrip opens Welcome Note alongside Horse")
+        assert_true('"/notes"' in body and '"/horse"' in body and '"/office"' not in body, "Untouched minimal install has core apps only (no hardcoded showcase apps)")
 
         # Auto-seeded Welcome Note exists on first login with clean OmniOutliner UI (zero exposed edit/add form clutter)
         st, _, _, body = req(port2, "GET", "/notes/welcome", headers={"Authorization": "Bearer tok-admin-secret"})
@@ -399,7 +405,7 @@ def main() -> int:
         )
         assert_eq(st, 200, "GET /studio Pi + Roam Studio -> 200")
         assert_true("pp-studio-cfg" in body and "/static/studio.js" in body, "Studio loads /static/studio.js and config")
-        assert_true('src="/notes"' in body and "What do you want to create?" in body, "Studio mounts /notes canvas + Erde creation dialogue")
+        assert_true('src="/notes"' in body and "What do you want to create?" in body, "Studio mounts /notes canvas + Horse creation dialogue")
 
         st, _, _, body = req(port2, "GET", "/static/studio.js")
         assert_eq(st, 200, "GET /static/studio.js -> 200")
@@ -470,7 +476,7 @@ def main() -> int:
         st, _, _, body = req(port2, "GET", "/api/apps?branch=system/main", headers=auth_hdr)
         assert_eq(st, 200, "GET /api/apps?branch=system/main -> 200")
         main_slugs = [a["slug"] for a in json.loads(body)["apps"]]
-        assert_true("notes" in main_slugs and "erde" in main_slugs, "system/main keeps core apps", str(main_slugs))
+        assert_true("notes" in main_slugs and "horse" in main_slugs, "system/main keeps core apps", str(main_slugs))
         assert_true("inspector" not in main_slugs and "office" not in main_slugs, "system/main untouched by showcase installs", str(main_slugs))
 
         # Verify X-PP-Branch: system/showcase renders review drawer, office, inspector, and feedback widget
@@ -687,33 +693,33 @@ def main() -> int:
         assert_eq(st, 200, "GET /feedback queue -> 200")
         assert_true("FB-0001" in body and "FB-0002" in body, "/feedback renders both CAS feedback items")
 
-        print("9. Testing Erde Roam Notes & Live App-Builder Tools (notes_write/read + tuna_compile/live_test)...")
-        def erde_tool(user, tool, inp):
+        print("9. Testing Horse Roam Notes & Live App-Builder Tools (notes_write/read + tuna_compile/live_test)...")
+        def horse_tool(user, tool, inp):
             r = subprocess.run(
                 [os.path.join(TUNA_NATIVE, "bin", "tcvm"), "call", store, "--authority", "worker",
-                 "pp_os_erde_exec_tool_json", json.dumps({"user": user, "tool": tool, "input": inp})],
+                 "pp_os_horse_exec_tool_json", json.dumps({"user": user, "tool": tool, "input": inp})],
                 capture_output=True, text=True, check=True,
             )
             return json.loads(r.stdout.strip())
 
-        nw1 = erde_tool("admin", "notes_write", {"doc_id": "daily-log", "title": "Daily Log"})
-        assert_true(nw1.get("ok"), "Erde notes_write creates Roam doc", str(nw1))
-        nw2 = erde_tool("admin", "notes_write", {
+        nw1 = horse_tool("admin", "notes_write", {"doc_id": "daily-log", "title": "Daily Log"})
+        assert_true(nw1.get("ok"), "Horse notes_write creates Roam doc", str(nw1))
+        nw2 = horse_tool("admin", "notes_write", {
             "doc_id": "daily-log", "title": "Ship Pricklypear Pi+Roam",
             "body": "Notes + self-editing apps in CAS", "state": "todo", "tags": "launch,focus"
         })
-        assert_true(nw2.get("ok"), "Erde notes_write appends outline node", str(nw2))
-        nl = erde_tool("admin", "notes_list", {})
-        assert_true(nl.get("ok") and "daily-log" in nl.get("output", ""), "Erde notes_list sees created doc", str(nl))
-        nr = erde_tool("admin", "notes_read", {"doc_id": "daily-log"})
-        assert_true(nr.get("ok") and "Ship Pricklypear Pi+Roam" in nr.get("output", ""), "Erde notes_read reads full outline", str(nr))
+        assert_true(nw2.get("ok"), "Horse notes_write appends outline node", str(nw2))
+        nl = horse_tool("admin", "notes_list", {})
+        assert_true(nl.get("ok") and "daily-log" in nl.get("output", ""), "Horse notes_list sees created doc", str(nl))
+        nr = horse_tool("admin", "notes_read", {"doc_id": "daily-log"})
+        assert_true(nr.get("ok") and "Ship Pricklypear Pi+Roam" in nr.get("output", ""), "Horse notes_read reads full outline", str(nr))
 
-        # Verify web /notes shows the exact note written by Erde!
+        # Verify web /notes shows the exact note written by Horse!
         st, _, _, body = req(port2, "GET", "/notes/daily-log", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /notes/daily-log -> 200")
-        assert_true("Ship Pricklypear Pi+Roam" in body, "Web /notes renders Erde-written outline node")
+        assert_true("Ship Pricklypear Pi+Roam" in body, "Web /notes renders Horse-written outline node")
 
-        # Erde compiles and self-tests a live stateful CAS counter app!
+        # Horse compiles and self-tests a live stateful CAS counter app!
         counter_src = (
             'export def counter req =\n'
             '  let key = "data/u/admin/counter" in\n'
@@ -722,14 +728,14 @@ def main() -> int:
             '  let _ = if req.method == "POST" then let p = prim("store.get_root", key) in prim("store.cas_root", key, p, prim("store.put", next)) else false in\n'
             '  "<div class=\\"card\\"><h1>Counter: " ++ prim("int.to_bytes", next) ++ "</h1></div>"'
         )
-        tc = erde_tool("admin", "tuna_compile", {"src": counter_src})
-        assert_true(tc.get("ok") and "/live/admin/counter" in tc.get("output", ""), "Erde tuna_compile mounts /live/admin/counter", str(tc))
-        lt_get = erde_tool("admin", "live_test", {"def": "counter", "method": "GET"})
-        assert_true(lt_get.get("ok") and "Counter: 0" in lt_get.get("output", ""), "Erde live_test GET verified", str(lt_get))
-        lt_post = erde_tool("admin", "live_test", {"def": "counter", "method": "POST"})
-        assert_true(lt_post.get("ok") and "Counter: 1" in lt_post.get("output", ""), "Erde live_test POST persisted CAS state", str(lt_post))
-        ll = erde_tool("admin", "live_list", {})
-        assert_true(ll.get("ok") and "/live/admin/counter" in ll.get("output", ""), "Erde live_list lists compiled app", str(ll))
+        tc = horse_tool("admin", "tuna_compile", {"src": counter_src})
+        assert_true(tc.get("ok") and "/live/admin/counter" in tc.get("output", ""), "Horse tuna_compile mounts /live/admin/counter", str(tc))
+        lt_get = horse_tool("admin", "live_test", {"def": "counter", "method": "GET"})
+        assert_true(lt_get.get("ok") and "Counter: 0" in lt_get.get("output", ""), "Horse live_test GET verified", str(lt_get))
+        lt_post = horse_tool("admin", "live_test", {"def": "counter", "method": "POST"})
+        assert_true(lt_post.get("ok") and "Counter: 1" in lt_post.get("output", ""), "Horse live_test POST persisted CAS state", str(lt_post))
+        ll = horse_tool("admin", "live_list", {})
+        assert_true(ll.get("ok") and "/live/admin/counter" in ll.get("output", ""), "Horse live_list lists compiled app", str(ll))
 
         st, _, _, body = req(port2, "GET", "/api/live", headers={"Authorization": "Bearer tok-admin-secret"})
         assert_eq(st, 200, "GET /api/live -> 200")
@@ -828,11 +834,11 @@ def main() -> int:
         )
         assert_eq(st, 403, "alice REPL store.get_root on admin data denied (403)", body)
 
-        alice_denied_cas = erde_tool("alice", "cas_get", {"root": "data/u/admin/counter"})
-        assert_true(not alice_denied_cas.get("ok"), "Erde cas_get blocks alice from reading admin CAS", str(alice_denied_cas))
+        alice_denied_cas = horse_tool("alice", "cas_get", {"root": "data/u/admin/counter"})
+        assert_true(not alice_denied_cas.get("ok"), "Horse cas_get blocks alice from reading admin CAS", str(alice_denied_cas))
 
         # Alice can create her own isolated notes and compile her own live app!
-        anw = erde_tool("alice", "notes_write", {"doc_id": "alice-ideas", "title": "Alice Private Notes"})
+        anw = horse_tool("alice", "notes_write", {"doc_id": "alice-ideas", "title": "Alice Private Notes"})
         assert_true(anw.get("ok"), "alice can write her own isolated notes", str(anw))
         st, _, _, body = req(port2, "GET", "/notes", headers={"Cookie": alice_cookie})
         assert_eq(st, 200, "alice GET /notes -> 200")
@@ -852,10 +858,10 @@ def main() -> int:
         assert_eq(st, 200, "GET /static/theme.css -> 200")
         assert_true(".hx-optimistic-pending" in css_body and ".hx-optimistic-closing" in css_body, "theme.css includes honest pending styles")
 
-        # Decorated app page (/notes) and OS pages (/erde, /feedback, /drive) inject HTMX + hx-optimistic
+        # Decorated app page (/notes) and OS pages (/horse, /feedback, /drive) inject HTMX + hx-optimistic
         assert_true('/static/htmx.min.js' in body and '/static/hx-optimistic.js' in body, "/notes injects HTMX 4 + hx-optimistic scripts")
         for pg, marker in (
-            ("/erde", 'hx-optimistic="append:#erde-msgs"'),
+            ("/horse", 'hx-optimistic="append:#horse-msgs"'),
             ("/feedback", 'hx-optimistic="prepend:#feedback-tbody"'),
             ("/drive", 'hx-optimistic="prepend:#drive-entries-tbody"'),
         ):
@@ -870,9 +876,9 @@ def main() -> int:
             "Content-Type": "application/x-www-form-urlencoded",
             "HX-Request": "true",
         }
-        st, _, _, frag = req(port2, "POST", "/erde/post", urllib.parse.urlencode({"prompt": "optimistic hello"}), hx_hdr)
-        assert_eq(st, 200, "HX POST /erde/post -> 200 partial")
-        assert_true('id="erde-pane"' in frag and "optimistic hello" in frag and "<!doctype html>" not in frag, "HX /erde/post returns clean #erde-pane fragment")
+        st, _, _, frag = req(port2, "POST", "/horse/post", urllib.parse.urlencode({"prompt": "optimistic hello"}), hx_hdr)
+        assert_eq(st, 200, "HX POST /horse/post -> 200 partial")
+        assert_true('id="horse-pane"' in frag and "optimistic hello" in frag and "<!doctype html>" not in frag, "HX /horse/post returns clean #horse-pane fragment")
 
         st, _, _, frag = req(
             port2, "POST", "/feedback",
@@ -890,7 +896,7 @@ def main() -> int:
         assert_eq(st, 200, "HX POST /drive/delete -> 200 partial")
         assert_true('id="drive-pane"' in frag and "opt-folder/" not in frag and "<!doctype html>" not in frag, "HX /drive/delete removes folder in clean fragment")
 
-        print("\nALL PI+ROAM STUDIO + ERDE TOOLS + MULTI-USER + VAULT + HTMX OPTIMISTIC CHECKS PASSED!")
+        print("\nALL PI+ROAM STUDIO + HORSE TOOLS + MULTI-USER + VAULT + HTMX OPTIMISTIC CHECKS PASSED!")
         return 0
     finally:
         if proc is not None:

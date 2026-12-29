@@ -7,7 +7,7 @@ and adversarially verifies every hardened security invariant over live HTTP & CL
 
   1. C1 — `/live/<owner>/<def>` privilege & CSP isolation + `/api/review/batches` admin gate.
   2. C2 — Fail-closed Sync ACL + DAG reachability enforcement.
-  3. C3 — `/api/erde/config` SSRF & `$VAULT` / env secret exfil protection.
+  3. C3 — `/api/horse/config` SSRF & `$VAULT` / env secret exfil protection.
   4. C4 — Stored XSS / CRLF / `Cache-Control` hardening on `/api/bugs/blob/*` & `/api/drive/file`.
   5. C5 — Cross-tenant Drive IDOR protection (`list?commit=...`, `file?commit=...`, `rewind`).
   6. C6 — Remote 46-byte cyclic TPK3 DoS rejection (prompt `400`, zero hang).
@@ -444,10 +444,10 @@ def main() -> int:
         assert_eq(st, 200, "positive control: alice can sync her own reachable drive commit")
 
         # =====================================================================
-        # 3. C3 — /api/erde/config SSRF & $VAULT exfil protection
+        # 3. C3 — /api/horse/config SSRF & $VAULT exfil protection
         # =====================================================================
-        print("\n3. [C3] Testing /api/erde/config SSRF & $VAULT exfil protection...")
-        erde_cases = [
+        print("\n3. [C3] Testing /api/horse/config SSRF & $VAULT exfil protection...")
+        horse_cases = [
             (
                 "evil external host + server OPENAI_API_KEY",
                 {"wire": "openai", "base_url": "https://evil.example/v1", "model": "gpt-4o", "key_env": "OPENAI_API_KEY"},
@@ -470,9 +470,9 @@ def main() -> int:
                 {"wire": "openai", "base_url": "https://api.openai.com/v1", "model": "gpt-4o", "key_env": "OPENAI_API_KEY"},
             ),
         ]
-        for desc, payload in erde_cases:
-            st, _, _, raw = req(port, "POST", "/api/erde/config", json.dumps(payload), alice_json)
-            assert_eq(st, 400, f"alice POST /api/erde/config rejected (400): {desc}", raw.decode("utf-8", errors="replace"))
+        for desc, payload in horse_cases:
+            st, _, _, raw = req(port, "POST", "/api/horse/config", json.dumps(payload), alice_json)
+            assert_eq(st, 400, f"alice POST /api/horse/config rejected (400): {desc}", raw.decode("utf-8", errors="replace"))
 
         # =====================================================================
         # 4. C4 — Stored XSS / CRLF / Cache-Control on /api/bugs/blob/* & /api/drive/file
@@ -664,25 +664,25 @@ def main() -> int:
         # 7. H2 — Central CSRF enforcement + Working /logout
         # =====================================================================
         print("\n7. [H2] Testing Central CSRF enforcement + Working /logout...")
-        # Cookie-authed POST /api/erde/post WITHOUT CSRF -> 403
+        # Cookie-authed POST /api/horse/post WITHOUT CSRF -> 403
         st, _, _, raw = req(
             port,
             "POST",
-            "/api/erde/post",
+            "/api/horse/post",
             json.dumps({"prompt": "csrf-bypass-attempt"}),
             {"Cookie": alice_cookie, "Content-Type": "application/json"},
         )
-        assert_eq(st, 403, "cookie-authed POST /api/erde/post without CSRF -> 403", raw.decode("utf-8", errors="replace"))
+        assert_eq(st, 403, "cookie-authed POST /api/horse/post without CSRF -> 403", raw.decode("utf-8", errors="replace"))
 
-        # Cookie-authed POST /api/erde/post WITH wrong CSRF -> 403
+        # Cookie-authed POST /api/horse/post WITH wrong CSRF -> 403
         st, _, _, raw = req(
             port,
             "POST",
-            "/api/erde/post",
+            "/api/horse/post",
             json.dumps({"prompt": "csrf-wrong-attempt"}),
             {"Cookie": alice_cookie, "X-CSRF-Token": "forged-token", "Content-Type": "application/json"},
         )
-        assert_eq(st, 403, "cookie-authed POST /api/erde/post with forged CSRF -> 403", raw.decode("utf-8", errors="replace"))
+        assert_eq(st, 403, "cookie-authed POST /api/horse/post with forged CSRF -> 403", raw.decode("utf-8", errors="replace"))
 
         # Inspect GET / and GET /os HTML for <meta name="pp-csrf"> and <form method="post" action="/logout"> with hidden csrf
         logout_csrf = ""
@@ -722,8 +722,8 @@ def main() -> int:
         assert_eq(st, 302, "POST /logout with cookie + csrf -> 302", raw.decode("utf-8", errors="replace"))
 
         # Old cookie MUST now be rejected as unauthenticated (401)!
-        st, _, _, raw = req(port, "GET", "/api/erde/thread", headers=alice_hdr)
-        assert_eq(st, 401, "logged-out cookie rejected on GET /api/erde/thread (401)", raw.decode("utf-8", errors="replace"))
+        st, _, _, raw = req(port, "GET", "/api/horse/thread", headers=alice_hdr)
+        assert_eq(st, 401, "logged-out cookie rejected on GET /api/horse/thread (401)", raw.decode("utf-8", errors="replace"))
         st, _, _, raw = req(
             port,
             "GET",

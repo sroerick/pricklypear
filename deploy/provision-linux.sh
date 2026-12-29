@@ -77,7 +77,7 @@ tar --no-same-owner -C "$STAGE_DIR" -xzf "$RELEASE_TAR"
 REQUIRED_FILES=(
   bin/tcvm
   bin/pp-os-ctl
-  bin/pp-erde-worker-run
+  bin/pp-horse-worker-run
   bin/pp-blobd
   bin/seed-showcase.py
   dist/pricklypear-linux-x86_64
@@ -85,8 +85,8 @@ REQUIRED_FILES=(
   deploy/bt-demo-swarm.py
   deploy/pricklypear-os.service
   deploy/pricklypear-blobs.service
-  deploy/pricklypear-erde-worker.service
-  deploy/pricklypear-erde-worker.timer
+  deploy/pricklypear-horse-worker.service
+  deploy/pricklypear-horse-worker.timer
   deploy/tuna-office.service
   deploy/tuna-git.service
   deploy/tuna-maild.service
@@ -132,13 +132,13 @@ rm -rf "$PREV_DIR"
 
 install -m 0755 /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
 install -m 0755 /opt/pricklypear-os/bin/pp-os-ctl /usr/local/bin/pp-os-ctl
-install -m 0755 /opt/pricklypear-os/bin/pp-erde-worker-run /usr/local/bin/pp-erde-worker-run
+install -m 0755 /opt/pricklypear-os/bin/pp-horse-worker-run /usr/local/bin/pp-horse-worker-run
 install -m 0755 /opt/pricklypear-os/bin/pp-blobd /usr/local/bin/pp-blobd
 install -m 0755 /opt/pricklypear-os/bin/seed-showcase.py /usr/local/bin/pp-seed-showcase
 install -m 0644 /opt/pricklypear-os/deploy/pricklypear-os.service /etc/systemd/system/pricklypear-os.service
 install -m 0644 /opt/pricklypear-os/deploy/pricklypear-blobs.service /etc/systemd/system/pricklypear-blobs.service
-install -m 0644 /opt/pricklypear-os/deploy/pricklypear-erde-worker.service /etc/systemd/system/pricklypear-erde-worker.service
-install -m 0644 /opt/pricklypear-os/deploy/pricklypear-erde-worker.timer /etc/systemd/system/pricklypear-erde-worker.timer
+install -m 0644 /opt/pricklypear-os/deploy/pricklypear-horse-worker.service /etc/systemd/system/pricklypear-horse-worker.service
+install -m 0644 /opt/pricklypear-os/deploy/pricklypear-horse-worker.timer /etc/systemd/system/pricklypear-horse-worker.timer
 install -m 0644 /opt/pricklypear-os/deploy/tuna-office.service /etc/systemd/system/tuna-office.service
 install -m 0644 /opt/pricklypear-os/deploy/tuna-git.service /etc/systemd/system/tuna-git.service
 install -m 0644 /opt/pricklypear-os/deploy/tuna-maild.service /etc/systemd/system/tuna-maild.service
@@ -232,10 +232,12 @@ chmod 0750 /var/lib/pricklypear/suite
 runuser -u pricklypear-suite -- env -i PATH=/usr/local/bin:/usr/bin:/bin HOME=/var/lib/pricklypear/suite \
   /usr/local/bin/pp-seed-showcase pre
 
+systemctl disable --now pricklypear-erde-worker.service pricklypear-erde-worker.timer >/dev/null 2>&1 || true
+rm -f /etc/systemd/system/pricklypear-erde-worker.service /etc/systemd/system/pricklypear-erde-worker.timer /usr/local/bin/pp-erde-worker-run
 systemctl daemon-reload
-systemctl disable --now pricklypear-erde-worker.timer >/dev/null 2>&1 || true
-systemctl enable pricklypear-os pricklypear-blobs pricklypear-erde-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt caddy >/dev/null
-systemctl restart pricklypear-os pricklypear-blobs pricklypear-erde-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt
+systemctl disable --now pricklypear-horse-worker.timer >/dev/null 2>&1 || true
+systemctl enable pricklypear-os pricklypear-blobs pricklypear-horse-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt caddy >/dev/null
+systemctl restart pricklypear-os pricklypear-blobs pricklypear-horse-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt-demo tuna-bt
 for _ in $(seq 1 120); do
   if curl -fsS http://127.0.0.1:18080/api/health >/dev/null 2>&1; then
     break
@@ -255,7 +257,7 @@ curl -fsS -o /dev/null -w "mail=%{http_code} " http://127.0.0.1:18083/api/health
 curl -fsS -o /dev/null -w "music=%{http_code} " http://127.0.0.1:18084/
 curl -fsS -o /dev/null -w "bt=%{http_code} " http://127.0.0.1:18085/api/health
 curl -fsS -o /dev/null -w "blobs=%{http_code} " http://127.0.0.1:18086/api/drive/blobs/health
-curl -fsS -o /dev/null -w "erde_worker=%{http_code}\n" http://127.0.0.1:18087/health
+curl -fsS -o /dev/null -w "horse_worker=%{http_code}\n" http://127.0.0.1:18087/health
 ls -la /etc/pricklypear/vault.key /etc/pricklypear/vault.pub /etc/pricklypear/llm.env /etc/pricklypear/mail.env /etc/pricklypear/blobs.env
-systemctl is-active pricklypear-os pricklypear-blobs pricklypear-erde-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
-echo "==> Pricklypear OS v0.10.2 (CAS-native Software Factory on Erde lanes, per-reporter auto-approve, /feedback review UI & dev-box CDP worker/merger) is live!"
+systemctl is-active pricklypear-os pricklypear-blobs pricklypear-horse-worker tuna-office tuna-git tuna-maild tuna-music tuna-bt caddy
+echo "==> Pricklypear OS v0.10.2 (CAS-native Software Factory on Horse lanes, per-reporter auto-approve, /feedback review UI & dev-box CDP worker/merger) is live!"

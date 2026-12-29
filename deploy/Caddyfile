@@ -16,15 +16,15 @@
 	}
 }
 
-# Minimal Pricklypear OS (plain install: Filmstrip, Notes, Drive, Erde, Pads, REPL, .tpack plugins)
+# Minimal Pricklypear OS (plain install: Filmstrip, Notes, Drive, Horse, Pads, REPL, .tpack plugins)
 # Does NOT pin X-PP-Branch so signed-in users land on <user>/personal (inheriting system/main)
 # and can preview untouched system/main or switch to system/showcase from the Filmstrip bar.
 (pp_minimal_routes) {
 	import pp_security_common
 
-	# --- Live Erde hx-multipart Streaming (capability-separated worker) ---
-	@erde_stream path /erde/stream
-	handle @erde_stream {
+	# --- Live Horse hx-multipart Streaming (capability-separated worker) ---
+	@horse_stream path /horse/stream /erde/stream
+	handle @horse_stream {
 		forward_auth 127.0.0.1:18080 {
 			uri /api/auth/check
 			copy_headers X-Pricklypear-User X-Pricklypear-Admin
@@ -186,9 +186,9 @@
 		}
 	}
 
-	# --- Live Erde hx-multipart Streaming (capability-separated worker) ---
-	@erde_stream path /erde/stream
-	handle @erde_stream {
+	# --- Live Horse hx-multipart Streaming (capability-separated worker) ---
+	@horse_stream path /horse/stream /erde/stream
+	handle @horse_stream {
 		forward_auth 127.0.0.1:18080 {
 			uri /api/auth/check
 			copy_headers X-Pricklypear-User X-Pricklypear-Admin

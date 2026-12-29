@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pp-factory-release: Serialized dev-box Merger, Checkpoint & Release Bundler.
 
-Runs under a single `flock` lock on this dev box so parallel Erde worker lanes can
+Runs under a single `flock` lock on this dev box so parallel Horse worker lanes can
 edit CAS candidates concurrently while landing onto Git `main` stays atomic and
 conflict-safe:
   - `seed-src`   : stamp current Git HEAD + tracked `.tuna` files into CAS `factory/src/*`

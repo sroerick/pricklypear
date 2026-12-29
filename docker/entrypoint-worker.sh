@@ -8,7 +8,7 @@ VAULT_KEY="${PP_VAULT_KEY:-/secrets/vault.key}"
 VAULT_PUB="${PP_VAULT_PUB:-/secrets/vault.pub}"
 INTERVAL="${PP_WORKER_INTERVAL:-3}"
 
-echo "==> Erde worker waiting for CAS store (${STORE_DIR}/.pp_booted)..."
+echo "==> Horse worker waiting for CAS store (${STORE_DIR}/.pp_booted)..."
 for _ in $(seq 1 120); do
   [[ -f "$STORE_DIR/.pp_booted" ]] && break
   sleep 0.5
@@ -19,7 +19,7 @@ if [[ ! -f "$STORE_DIR/.pp_booted" ]]; then
 fi
 
 echo "==> Initializing X25519 sealed-box vault keypair (private key isolated in worker container)..."
-python3 /usr/local/bin/pp-erde-worker-run --init-vault "$VAULT_KEY" "$VAULT_PUB"
+python3 /usr/local/bin/pp-horse-worker-run --init-vault "$VAULT_KEY" "$VAULT_PUB"
 
 if [[ -x /usr/local/bin/pp-syncd ]]; then
   echo "==> Starting capability-separated pp-syncd sidecar..."
@@ -31,8 +31,8 @@ if [[ -x /usr/local/bin/pp-syncd ]]; then
     python3 /usr/local/bin/pp-syncd &
 fi
 
-echo "==> Starting Erde streaming worker (bind=${PP_WORKER_BIND:-0.0.0.0}:${PP_WORKER_PORT:-18087}, sweep=${INTERVAL}s)..."
+echo "==> Starting Horse streaming worker (bind=${PP_WORKER_BIND:-0.0.0.0}:${PP_WORKER_PORT:-18087}, sweep=${INTERVAL}s)..."
 export PP_WORKER_BIND="${PP_WORKER_BIND:-0.0.0.0}"
 export PP_WORKER_PORT="${PP_WORKER_PORT:-18087}"
 export PP_WORKER_INTERVAL="$INTERVAL"
-exec python3 /usr/local/bin/pp-erde-worker-run --serve
+exec python3 /usr/local/bin/pp-horse-worker-run --serve

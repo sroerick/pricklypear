@@ -2,7 +2,7 @@
 """Generate packages/pp_docs/pp_docs.tuna from real booted .tuna sources + curated docs.
 
 Produces a 100% pure-Tuna (caps []) Smalltalk Browser & Agent Docs registry that
-both pp_os_runtime (/browser, /api/browser) and pp_os_erde_worker (docs_read,
+both pp_os_runtime (/browser, /api/browser) and pp_os_horse_worker (docs_read,
 image_browse) import directly from the verified CAS image.
 """
 
@@ -44,9 +44,9 @@ PKG_SOURCES = [
         False,
     ),
     (
-        "pkg/tcvm_erde_thread",
-        "CAS-backed Erde agent threads, pending queues, traces, LLM config & policy",
-        os.path.join(TPACK_REPOS, "tcvm-erde", "packages", "tcvm_erde_thread", "erde_thread.tuna"),
+        "pkg/tcvm_horse_thread",
+        "CAS-backed Horse agent threads, pending queues, traces, LLM config & policy",
+        os.path.join(TPACK_REPOS, "tcvm-horse", "packages", "tcvm_horse_thread", "horse_thread.tuna"),
         False,
     ),
     (
@@ -57,7 +57,7 @@ PKG_SOURCES = [
     ),
     (
         "pkg/pp_factory",
-        "CAS-native software factory: Erde lane scheduler, in-image source mirror, candidates & checkpoints",
+        "CAS-native software factory: Horse lane scheduler, in-image source mirror, candidates & checkpoints",
         os.path.join(ROOT, "packages", "pp_factory", "pp_factory.tuna"),
         False,
     ),
@@ -74,14 +74,14 @@ PKG_SOURCES = [
         False,
     ),
     (
-        "pkg/pp_os_erde_worker",
-        "Capability-separated Erde tool executor & worker CAS coordination",
-        os.path.join(ROOT, "packages", "pp_os_erde_worker", "pp_os_erde_worker.tuna"),
+        "pkg/pp_os_horse_worker",
+        "Capability-separated Horse tool executor & worker CAS coordination",
+        os.path.join(ROOT, "packages", "pp_os_horse_worker", "pp_os_horse_worker.tuna"),
         False,
     ),
     (
         "pkg/pp_os_runtime",
-        "Pricklypear OS HTTP runtime, Filmstrip shell, live TEA router, REPL & Erde UI",
+        "Pricklypear OS HTTP runtime, Filmstrip shell, live TEA router, REPL & Horse UI",
         os.path.join(ROOT, "packages", "pp_os_runtime", "pp_os_runtime.tuna"),
         False,
     ),
@@ -107,7 +107,7 @@ Available doc topics (call docs_read with topic, or browse /browser):
   - tea         Declarative TEA micro-apps (<app>_init, <app>_update, <app>_view)
   - primitives  Built-in tcvm primitives (bytes.*, int.*, tree.*, store.*, image.*, tuna.compile)
   - cas         User-scoped CAS roots, branches, and Law-2 capability isolation
-  - tools       Guide to Erde OS tools (notes, live apps, Filmstrip, browser, feedback)
+  - tools       Guide to Horse OS tools (notes, live apps, Filmstrip, browser, feedback)
 
 Use image_browse to explore live packages and inspect exact Tuna source code:
   - image_browse()                          List all packages & doc topics
@@ -265,7 +265,7 @@ USER-SCOPED CAS ROOTS (readable/writable by user <u_name> in sandbox):
   - live/<user>/index           Index of compiled live defs for <user>
   - live/<user>/def/<name>      Compiled live_def (<"live_def" | name, src, fn_val>) or <"deleted" |>
   - branch/<user>/personal      Personal Filmstrip menu & app overrides (child of system/main)
-  - erde/u/<user>/*             Erde sessions, threads, meta (read-only from sandbox!)
+  - erde/u/<user>/*             Horse sessions, threads, meta (read-only from sandbox!)
 
 LAW-2 CAPABILITY ISOLATION:
   - The public web server (`tcvm serve --authority data`) holds NO LLM API keys and NO outbound HTTP.
@@ -273,13 +273,13 @@ LAW-2 CAPABILITY ISOLATION:
   - Only the isolated worker (`pricklypear-worker`) holds the vault private key, and tool calls
     run in a fresh `tcvm call --authority worker` sandbox with an EMPTY vault environment.
   - Cross-user roots (`data/u/<other>/...`), `vault/*`, `os/identities`, and `branch/system/*`
-    are strictly capability-denied inside live apps and Erde tools.""",
+    are strictly capability-denied inside live apps and Horse tools.""",
     ),
     (
         "tools",
-        "Erde Agent Tools Reference",
-        "How to use Erde's OS, Notes, Live App, Browser, and Feedback tools effectively",
-        """ERDE AGENT TOOLS GUIDE
+        "Horse Agent Tools Reference",
+        "How to use Horse's OS, Notes, Live App, Browser, and Feedback tools effectively",
+        """HORSE AGENT TOOLS GUIDE
 
 EXPLORATION & DOCS (read first instead of guessing!):
   - docs_read(topic)             Read built-in docs: index, tuna, tea, primitives, cas, tools

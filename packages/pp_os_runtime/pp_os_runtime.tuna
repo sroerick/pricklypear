@@ -66,16 +66,16 @@ import "pkg/tcvm_pp_notes" [
   tcvm_pp_notes_node_kids
 ]
 
-import "pkg/tcvm_erde_thread" [
-  erde_thread_load,
-  erde_thread_list_pending,
-  erde_thread_post_user,
-  erde_thread_clear,
-  erde_thread_set_status,
-  erde_thread_get_llm_cfg,
-  erde_thread_set_llm_cfg,
-  erde_thread_get_policy,
-  erde_thread_set_policy
+import "pkg/tcvm_horse_thread" [
+  horse_thread_load,
+  horse_thread_list_pending,
+  horse_thread_post_user,
+  horse_thread_clear,
+  horse_thread_set_status,
+  horse_thread_get_llm_cfg,
+  horse_thread_set_llm_cfg,
+  horse_thread_get_policy,
+  horse_thread_set_policy
 ]
 import "pkg/tcvm_crypto_aead" [
   tcvm_crypto_aead_hex_decode,
@@ -352,7 +352,7 @@ def pp_os_reserved_username u =
   || l == "api" || l == "static" || l == "live" || l == "welcome" || l == "login"
   || l == "logout" || l == "signup" || l == "register" || l == "users"
   || l == "invites" || l == "profile" || l == "drive" || l == "notes"
-  || l == "review" || l == "studio" || l == "erde" || l == "os" || l == "vault"
+  || l == "review" || l == "studio" || l == "horse" || l == "os" || l == "vault"
 
 def pp_os_signups_rl_check ip_key max_hr =
   let now_ns = prim("host.now_ns", <>) in
@@ -430,10 +430,10 @@ def pp_os_mothership_intake_enabled _ =
 def pp_os_pkg_prefix def_name =
   let parts = bytes_split "_" def_name in
   match parts with
-  | "tcvm" :: "erde" :: a :: _ -> "tcvm_erde_" ++ a
-  | "erde" :: _ -> "tcvm_erde"
+  | "tcvm" :: "horse" :: a :: _ -> "tcvm_horse_" ++ a
+  | "horse" :: _ -> "tcvm_horse"
   | "park" :: _ | "load" :: "parked" :: _ | "resume" :: "parked" :: _ | "fork" :: "parked" :: _
-  | "rewind" :: "parked" :: _ | "list" :: "parked" :: _ | "inbox" :: "refs" :: _ -> "core/erde_park"
+  | "rewind" :: "parked" :: _ | "list" :: "parked" :: _ | "inbox" :: "refs" :: _ -> "core/horse_park"
   | "grant" :: _ | "grants" :: _ | "check" :: "cap" :: _ | "plan" :: _ | "genesis" :: "grants" :: _
   | "can" :: "attenuate" :: _ | "cap" :: "covers" :: _ | "scope" :: "covers" :: _ | "is" :: "grant" :: _
   | "find" :: "grant" :: _ | "revoke" :: _ | "refute" :: _ | "mark" :: "refuted" :: _ -> "core/grants"
@@ -1639,7 +1639,7 @@ def pp_os_header ident active_path =
   ++ pp_os_nav_link active_path "/feedback" "Feedback"
   ++ pp_os_nav_link active_path "/notes" "Notes"
   ++ pp_os_nav_link active_path "/sync" "Sync"
-  ++ pp_os_nav_link active_path "/erde" "Erde"
+  ++ pp_os_nav_link active_path "/horse" "Horse"
   ++ pp_os_nav_link active_path "/browser" "Browser"
   ++ pp_os_nav_link active_path "/repl" "REPL"
   ++ pp_os_nav_link active_path "/packages" "Packages"
@@ -1758,7 +1758,7 @@ def pp_os_render_dashboard ident notice_html =
   let cards = bytes_join "" (list_map pp_os_render_pkg_card groups) in
   let html =
     "<h1>Pricklypear Minimal OS Surface</h1>"
-    ++ "<p><strong>VM + Compiler + Kernel + Filmstrip + Erde</strong> — everything else is an opt-in <code>.tpack</code> package installed via <code>pp-os-ctl install</code> or compiled live in <a href=\"/repl\">/repl</a> &amp; <a href=\"/erde\">/erde</a>.</p>"
+    ++ "<p><strong>VM + Compiler + Kernel + Filmstrip + Horse</strong> — everything else is an opt-in <code>.tpack</code> package installed via <code>pp-os-ctl install</code> or compiled live in <a href=\"/repl\">/repl</a> &amp; <a href=\"/horse\">/horse</a>.</p>"
     ++ "<p><span class=\"badge\">loaded defs: " ++ int_to_bytes (list_len defs) ++ "</span> "
     ++ "<span class=\"badge\">package groups: " ++ int_to_bytes (list_len groups) ++ "</span> "
     ++ "<span class=\"badge\">system/main: " ++ pp_os_short12 (pp_os_store_root_hex "system/main") ++ "</span> "
@@ -2227,13 +2227,13 @@ def pp_os_agent_manifest _ =
   json_encode (jobj [
     <"name", jstr "pricklypear-os">;
     <"version", jstr pp_os_version>;
-    <"distribution", jstr "minimal-filmstrip-erde">;
+    <"distribution", jstr "minimal-filmstrip-horse">;
     <"engine", jstr "tcvm">;
     <"habitat", jstr "pricklypear-v3">;
     <"loaded_defs", jint (list_len defs)>;
     <"loaded_packages", jarr (list_map (fn g -> match g with | <p, _> -> jstr p | _ -> jstr "") groups)>;
     <"mounted_apps", jarr (list_map jstr apps)>;
-    <"protocol_caps", jarr [jstr "http"; jstr "htmx"; jstr "hx-optimistic"; jstr "json-rpc"; jstr "cas-sync"; jstr "live-tuna-compile"; jstr "dynamic-image-dispatch"; jstr "erde-cas-threads"; jstr "x25519-sealed-profile-vault"]>;
+    <"protocol_caps", jarr [jstr "http"; jstr "htmx"; jstr "hx-optimistic"; jstr "json-rpc"; jstr "cas-sync"; jstr "live-tuna-compile"; jstr "dynamic-image-dispatch"; jstr "horse-cas-threads"; jstr "x25519-sealed-profile-vault"]>;
     <"public_routes", jarr [jstr "/welcome"; jstr "/api/health"; jstr "/os"; jstr "/packages"; jstr "/api/packages"; jstr "/code"; jstr "/.well-known/agent.json"]>;
     <"auth_schemes", jarr [jstr "bearer"; jstr "cookie"; jstr "x-session-id"]>;
     <"endpoints", jobj [
@@ -2244,10 +2244,10 @@ def pp_os_agent_manifest _ =
       <"packages", jstr "/api/packages">;
       <"profile", jstr "/profile">;
       <"profile_keys", jstr "/api/profile/keys">;
-      <"erde_thread", jstr "/api/erde/thread">;
-      <"erde_post", jstr "/api/erde/post">;
-      <"erde_clear", jstr "/api/erde/clear">;
-      <"erde_config", jstr "/api/erde/config">;
+      <"horse_thread", jstr "/api/horse/thread">;
+      <"horse_post", jstr "/api/horse/post">;
+      <"horse_clear", jstr "/api/horse/clear">;
+      <"horse_config", jstr "/api/horse/config">;
       <"branches", jstr "/api/branches">;
       <"apps", jstr "/api/apps">;
       <"apps_install", jstr "/api/apps/install">;
@@ -2362,7 +2362,7 @@ def pp_os_render_browser_pane req ident =
         | _ -> ""
       ) docs_list)
     else if active_cat == "live" || active_cat == "__live__" then
-      if live_entries == [] then "<div class=\"br-empty\">No compiled live apps yet. Ask Erde to build one or compile in /repl.</div>"
+      if live_entries == [] then "<div class=\"br-empty\">No compiled live apps yet. Ask Horse to build one or compile in /repl.</div>"
       else
         bytes_join "" (list_map (fn kv ->
           match kv with
@@ -3333,15 +3333,15 @@ def pp_os_handle_dynamic_app req ident =
     | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
 
 -- ============================================================================
--- 6b. Native Erde Agent Surface (`/erde`, `/api/erde/*`, CAS-parked threads)
+-- 6b. Native Horse Agent Surface (`/horse`, `/api/horse/*`, CAS-parked threads)
 -- ============================================================================
 
-def pp_os_erde_ns ident = "erde/u/" ++ ident.name
+def pp_os_horse_ns ident = "erde/u/" ++ ident.name
 
-def pp_os_erde_default_policy =
-  "You are Erde, the native agent runtime inside Pricklypear OS."
+def pp_os_horse_default_policy =
+  "You are Horse, the native agent runtime inside Pricklypear OS."
 
-def pp_os_erde_llm_cfg_json cfg =
+def pp_os_horse_llm_cfg_json cfg =
   match cfg with
   | <"llm_cfg" | wire, base_url, model, key_name, max_tok> ->
       jobj [
@@ -3353,14 +3353,14 @@ def pp_os_erde_llm_cfg_json cfg =
       ]
   | _ -> jobj []
 
-def pp_os_erde_default_max_tokens = 32768
+def pp_os_horse_default_max_tokens = 32768
 
-def pp_os_erde_effective_llm_cfg ns =
+def pp_os_horse_effective_llm_cfg ns =
   match prim("store.get_root", ns ++ "/llm_cfg") with
-  | <true, _> -> erde_thread_get_llm_cfg ns
-  | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_erde_default_max_tokens>
+  | <true, _> -> horse_thread_get_llm_cfg ns
+  | _ -> <"llm_cfg" | "openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_horse_default_max_tokens>
 
-def pp_os_erde_sess_id_valid tid =
+def pp_os_horse_sess_id_valid tid =
   let n = bytes_len tid in
   if n < 1 || n > 40 then false
   else
@@ -3373,69 +3373,72 @@ def pp_os_erde_sess_id_valid tid =
     in
     ok 0
 
-def pp_os_erde_sessions_root user = "erde/u/" ++ user ++ "/sessions"
-def pp_os_erde_meta_root user tid = "erde/u/" ++ user ++ "/meta/" ++ tid
+def pp_os_horse_sessions_root user = "erde/u/" ++ user ++ "/sessions"
+def pp_os_horse_meta_root user tid = "erde/u/" ++ user ++ "/meta/" ++ tid
 
-def pp_os_erde_sessions_load user =
-  match pp_os_store_load (pp_os_erde_sessions_root user) with
+def pp_os_horse_sessions_load user =
+  match pp_os_store_load (pp_os_horse_sessions_root user) with
+  | <"some" | _h, <"horse_sessions" | active, items>> ->
+      if items == [] then <user, [<"sess" | user, "Main chat">]>
+      else <active, items>
   | <"some" | _h, <"erde_sessions" | active, items>> ->
       if items == [] then <user, [<"sess" | user, "Main chat">]>
       else <active, items>
   | _ -> <user, [<"sess" | user, "Main chat">]>
 
-def pp_os_erde_sessions_save user active items =
-  pp_os_store_save (pp_os_erde_sessions_root user) (<"erde_sessions" | active, items>)
+def pp_os_horse_sessions_save user active items =
+  pp_os_store_save (pp_os_horse_sessions_root user) (<"horse_sessions" | active, items>)
 
-def pp_os_erde_active_tid user =
-  let <active, _items> = pp_os_erde_sessions_load user in
-  if pp_os_erde_sess_id_valid active then active else user
+def pp_os_horse_active_tid user =
+  let <active, _items> = pp_os_horse_sessions_load user in
+  if pp_os_horse_sess_id_valid active then active else user
 
-def pp_os_erde_sess_has tid items =
+def pp_os_horse_sess_has tid items =
   list_fold (fn acc it ->
     acc || (match it with | <"sess" | sid, _> -> sid == tid | _ -> false)
   ) false items
 
-def pp_os_erde_clip_title s =
+def pp_os_horse_clip_title s =
   let clean = bytes_trim (bytes_replace "\r" " " (bytes_replace "\n" " " s)) in
   if bytes_len clean == 0 then "Chat"
   else if bytes_len clean > 42 then bytes_slice clean 0 42 ++ "…"
   else clean
 
-def pp_os_erde_autotitle user tid prompt =
-  let <active, items> = pp_os_erde_sessions_load user in
+def pp_os_horse_autotitle user tid prompt =
+  let <active, items> = pp_os_horse_sessions_load user in
   let upd = list_map (fn it ->
     match it with
     | <"sess" | sid, title> when sid == tid && (title == "New chat" || title == "Main chat") ->
-        <"sess" | sid, pp_os_erde_clip_title prompt>
+        <"sess" | sid, pp_os_horse_clip_title prompt>
     | _ -> it
   ) items in
-  let _ = pp_os_erde_sessions_save user active upd in
+  let _ = pp_os_horse_sessions_save user active upd in
   <>
 
-def pp_os_erde_new_sess user =
-  let <_active, items> = pp_os_erde_sessions_load user in
+def pp_os_horse_new_sess user =
+  let <_active, items> = pp_os_horse_sessions_load user in
   let salt = user ++ ":" ++ int_to_bytes (prim("host.now_ns", <>)) ++ ":" ++ int_to_bytes (list_len items) in
   let tid = "s-" ++ bytes_slice (bytes_sha256 salt) 0 8 in
   let kept = if list_len items >= 29 then list_take 29 items else items in
   let next_items = <"sess" | tid, "New chat"> :: kept in
-  let _ = pp_os_erde_sessions_save user tid next_items in
+  let _ = pp_os_horse_sessions_save user tid next_items in
   tid
 
-def pp_os_erde_select_sess user tid =
+def pp_os_horse_select_sess user tid =
   let clean = ascii_lower (bytes_trim tid) in
-  let <active, items> = pp_os_erde_sessions_load user in
-  if pp_os_erde_sess_id_valid clean && pp_os_erde_sess_has clean items then
-    let _ = pp_os_erde_sessions_save user clean items in
+  let <active, items> = pp_os_horse_sessions_load user in
+  if pp_os_horse_sess_id_valid clean && pp_os_horse_sess_has clean items then
+    let _ = pp_os_horse_sessions_save user clean items in
     clean
   else active
 
-def pp_os_erde_delete_sess user tid =
+def pp_os_horse_delete_sess user tid =
   let clean = ascii_lower (bytes_trim tid) in
   let ns = "erde/u/" ++ user in
-  let <active, items> = pp_os_erde_sessions_load user in
-  let target = if pp_os_erde_sess_id_valid clean && pp_os_erde_sess_has clean items then clean else active in
-  let _ = erde_thread_clear ns target in
-  let _ = pp_os_store_save (pp_os_erde_meta_root user target) [] in
+  let <active, items> = pp_os_horse_sessions_load user in
+  let target = if pp_os_horse_sess_id_valid clean && pp_os_horse_sess_has clean items then clean else active in
+  let _ = horse_thread_clear ns target in
+  let _ = pp_os_store_save (pp_os_horse_meta_root user target) [] in
   let rem = list_filter (fn it -> match it with | <"sess" | sid, _> -> sid != target | _ -> false) items in
   let <next_act, next_items> =
     match rem with
@@ -3445,15 +3448,15 @@ def pp_os_erde_delete_sess user tid =
         <eff_a, rem>
     | _ -> <user, [<"sess" | user, "Main chat">]>
   in
-  let _ = pp_os_erde_sessions_save user next_act next_items in
+  let _ = pp_os_horse_sessions_save user next_act next_items in
   next_act
 
-def pp_os_erde_meta_load user tid =
-  match pp_os_store_load (pp_os_erde_meta_root user tid) with
+def pp_os_horse_meta_load user tid =
+  match pp_os_store_load (pp_os_horse_meta_root user tid) with
   | <"some" | _h, kvs> -> kvs
   | _ -> []
 
-def pp_os_erde_render_saved_segs segs_json fallback_txt =
+def pp_os_horse_render_saved_segs segs_json fallback_txt =
   match json_parse segs_json with
   | <"ok" | arr> ->
       (match json_as_arr arr with
@@ -3463,7 +3466,7 @@ def pp_os_erde_render_saved_segs segs_json fallback_txt =
              if kind == "thinking" then
                let t = bytes_trim (pp_os_str_or "text" seg "") in
                if t == "" then ""
-               else "<details class=\"erde-thinking\"><summary>Thought process</summary><div class=\"erde-think-txt\">" ++ pp_os_html_esc t ++ "</div></details>"
+               else "<details class=\"horse-thinking\"><summary>Thought process</summary><div class=\"horse-think-txt\">" ++ pp_os_html_esc t ++ "</div></details>"
              else if kind == "tools" then
                let items = match json_get "items" seg with | <"some" | v> -> (match json_as_arr v with | <"some" | xs> -> xs | _ -> []) | _ -> [] in
                if items == [] then ""
@@ -3474,32 +3477,32 @@ def pp_os_erde_render_saved_segs segs_json fallback_txt =
                    let st = pp_os_str_or "status" it "ok" in
                    let cls = if st == "err" then "is-err" else "is-done" in
                    let ic = if st == "err" then "✗" else "✓" in
-                   "<div class=\"erde-tool-chip " ++ cls ++ "\"><span class=\"erde-tool-ic\">" ++ ic ++ "</span> <strong>" ++ pp_os_html_esc nm ++ "</strong><span class=\"erde-tool-sum\">" ++ pp_os_html_esc sm ++ "</span></div>"
+                   "<div class=\"horse-tool-chip " ++ cls ++ "\"><span class=\"horse-tool-ic\">" ++ ic ++ "</span> <strong>" ++ pp_os_html_esc nm ++ "</strong><span class=\"horse-tool-sum\">" ++ pp_os_html_esc sm ++ "</span></div>"
                  in
                  let nms = list_map (fn it -> pp_os_str_or "name" it "") items in
                  let cnt = list_len items in
                  let noun = if cnt == 1 then "tool call" else "tool calls" in
                  let sum_nms = bytes_join ", " (list_take 4 nms) ++ (if cnt > 4 then " +" ++ int_to_bytes (cnt - 4) else "") in
-                 "<div class=\"erde-live-tools\"><details class=\"erde-tools-box\"><summary>🔧 " ++ int_to_bytes cnt ++ " " ++ noun ++ " · <span class=\"erde-tools-names\">" ++ pp_os_html_esc sum_nms ++ "</span></summary><div class=\"erde-tools-list\">" ++ bytes_join "" (list_map mk_chip items) ++ "</div></details></div>"
+                 "<div class=\"horse-live-tools\"><details class=\"horse-tools-box\"><summary>🔧 " ++ int_to_bytes cnt ++ " " ++ noun ++ " · <span class=\"horse-tools-names\">" ++ pp_os_html_esc sum_nms ++ "</span></summary><div class=\"horse-tools-list\">" ++ bytes_join "" (list_map mk_chip items) ++ "</div></details></div>"
              else if kind == "text" then
                let t = bytes_trim (pp_os_str_or "text" seg "") in
                if t == "" then ""
-               else "<div class=\"erde-txt\">" ++ pp_os_html_esc t ++ "</div>"
+               else "<div class=\"horse-txt\">" ++ pp_os_html_esc t ++ "</div>"
              else ""
            in
            let out = bytes_join "" (list_map render_one segs) in
-           if out == "" then "<div class=\"erde-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>"
-           else "<div class=\"erde-live-body\">" ++ out ++ "</div>"
-       | _ -> "<div class=\"erde-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>")
-  | _ -> "<div class=\"erde-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>"
+           if out == "" then "<div class=\"horse-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>"
+           else "<div class=\"horse-live-body\">" ++ out ++ "</div>"
+       | _ -> "<div class=\"horse-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>")
+  | _ -> "<div class=\"horse-txt\">" ++ pp_os_html_esc fallback_txt ++ "</div>"
 
-def pp_os_erde_thread_json ident =
-  let ns = pp_os_erde_ns ident in
-  let <active_tid, sess_items> = pp_os_erde_sessions_load ident.name in
-  let th = erde_thread_load ns active_tid in
-  let pend = erde_thread_list_pending ns in
-  let cfg = pp_os_erde_effective_llm_cfg ns in
-  let pol = erde_thread_get_policy ns pp_os_erde_default_policy in
+def pp_os_horse_thread_json ident =
+  let ns = pp_os_horse_ns ident in
+  let <active_tid, sess_items> = pp_os_horse_sessions_load ident.name in
+  let th = horse_thread_load ns active_tid in
+  let pend = horse_thread_list_pending ns in
+  let cfg = pp_os_horse_effective_llm_cfg ns in
+  let pol = horse_thread_get_policy ns pp_os_horse_default_policy in
   let mk_msg = fn m ->
     match m with
     | <"msg" | role, text> -> jobj [<"role", jstr role>; <"text", jstr text>]
@@ -3527,7 +3530,7 @@ def pp_os_erde_thread_json ident =
     <"pending", jarr (list_map jstr pend)>;
     <"messages", jarr (list_map mk_msg th.messages)>;
     <"trace", jarr (list_map mk_tr th.trace)>;
-    <"llm_cfg", pp_os_erde_llm_cfg_json cfg>;
+    <"llm_cfg", pp_os_horse_llm_cfg_json cfg>;
     <"policy", jstr pol>
   ]
 
@@ -3544,10 +3547,10 @@ def pp_os_ensure_welcome_note user =
                "What is Pricklypear?"
                "Pricklypear is an agent harness that can edit itself — and it is also a web app. Your notes, files, and live apps all live in a content-addressed store (CAS) on your own branch."
                "none" ["welcome"] in
-             let _ = tcvm_pp_notes_doc_add_node user "welcome" "root" "w-erde"
-               "Try asking Erde (right next door)"
-               "Erde is your built-in agent. Ask it to write a note, build a live web app (like a habit tracker, calculator, or timer), or inspect what is running inside this OS."
-               "none" ["erde"] in
+             let _ = tcvm_pp_notes_doc_add_node user "welcome" "root" "w-horse"
+               "Try asking Horse (right next door)"
+               "Horse is your built-in agent. Ask it to write a note, build a live web app (like a habit tracker, calculator, or timer), or inspect what is running inside this OS."
+               "none" ["horse"] in
              let _ = tcvm_pp_notes_doc_add_node user "welcome" "root" "w-tips"
                "Quick tips"
                "• Use the left rail to open Notes, Browser, REPL, or new virtual desktops.\n• Press Ctrl+K for the command palette.\n• Press Ctrl+Shift+F anytime to send feedback (with screenshots or Pick Element)."
@@ -3555,18 +3558,18 @@ def pp_os_ensure_welcome_note user =
              <>
          | _ -> <>)
 
-def pp_os_render_erde_pane ident notice_html =
-  let ns = pp_os_erde_ns ident in
-  let <active_tid, sess_items> = pp_os_erde_sessions_load ident.name in
-  let th = erde_thread_load ns active_tid in
-  let meta_kv = pp_os_erde_meta_load ident.name active_tid in
-  let pend = erde_thread_list_pending ns in
-  let cfg = pp_os_erde_effective_llm_cfg ns in
-  let pol = erde_thread_get_policy ns "" in
+def pp_os_render_horse_pane ident notice_html =
+  let ns = pp_os_horse_ns ident in
+  let <active_tid, sess_items> = pp_os_horse_sessions_load ident.name in
+  let th = horse_thread_load ns active_tid in
+  let meta_kv = pp_os_horse_meta_load ident.name active_tid in
+  let pend = horse_thread_list_pending ns in
+  let cfg = pp_os_horse_effective_llm_cfg ns in
+  let pol = horse_thread_get_policy ns "" in
   let <wire, base_url, model, key_name, max_tok> =
     match cfg with
     | <"llm_cfg" | w, bu, m, kn, mt> -> <w, bu, m, kn, mt>
-    | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_erde_default_max_tokens>
+    | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_horse_default_max_tokens>
   in
   let is_busy = th.status == "pending" || th.status == "running" in
   let has_user_keys =
@@ -3581,56 +3584,56 @@ def pp_os_render_erde_pane ident notice_html =
         let h =
           match m with
           | <"msg" | role, text> ->
-              let mid = "erde-msg-" ++ int_to_bytes i in
+              let mid = "horse-msg-" ++ int_to_bytes i in
               let is_u = ascii_lower role == "user" in
               if is_u then
-                "<div id=\"" ++ mid ++ "\" class=\"erde-msg is-user\"><div class=\"erde-txt\">" ++ pp_os_html_esc text ++ "</div></div>"
+                "<div id=\"" ++ mid ++ "\" class=\"horse-msg is-user\"><div class=\"horse-txt\">" ++ pp_os_html_esc text ++ "</div></div>"
               else
                 let inner_html =
                   match kv_get (int_to_bytes i) meta_kv with
-                  | <"some" | segs_j> -> pp_os_erde_render_saved_segs segs_j text
-                  | _ -> "<div class=\"erde-txt\">" ++ pp_os_html_esc text ++ "</div>"
+                  | <"some" | segs_j> -> pp_os_horse_render_saved_segs segs_j text
+                  | _ -> "<div class=\"horse-txt\">" ++ pp_os_html_esc text ++ "</div>"
                 in
-                "<div id=\"" ++ mid ++ "\" class=\"erde-msg is-agent\"><div class=\"erde-role\"><span class=\"erde-av\"></span>Erde</div>" ++ inner_html ++ "</div>"
+                "<div id=\"" ++ mid ++ "\" class=\"horse-msg is-agent\"><div class=\"horse-role\"><span class=\"horse-av\"></span>Horse</div>" ++ inner_html ++ "</div>"
           | _ -> ""
         in
         render_msgs_idx (i + 1) rest (h :: acc)
   in
   let msgs_html =
     if th.messages == [] then
-      "<div class=\"erde-empty\">"
-      ++ "<div class=\"erde-empty-h\"><strong>Hi, I'm Erde.</strong></div>"
+      "<div class=\"horse-empty\">"
+      ++ "<div class=\"horse-empty-h\"><strong>Hi, I'm Horse.</strong></div>"
       ++ "<p class=\"muted\">Your self-editing workspace agent. Ask me to build a live app (I'll compile, test, add it to your menu, and open it side-by-side), write structured notes, or inspect the OS.</p>"
-      ++ "<div class=\"erde-starters\">"
-      ++ "<button type=\"button\" class=\"erde-chip\" data-prompt=\"Build me a clean Counter app with +1, -1, and Reset buttons, add it to my menu, and open it.\">Build a Counter app</button>"
-      ++ "<button type=\"button\" class=\"erde-chip\" data-prompt=\"Build me a minimal Pomodoro timer app, add it to my menu, and open it.\">Pomodoro timer</button>"
-      ++ "<button type=\"button\" class=\"erde-chip\" data-prompt=\"Create a daily scratchpad note in /notes and open it.\">New daily note</button>"
-      ++ "<button type=\"button\" class=\"erde-chip\" data-prompt=\"What live apps and notes do I currently have in this workspace?\">Workspace status</button>"
+      ++ "<div class=\"horse-starters\">"
+      ++ "<button type=\"button\" class=\"horse-chip\" data-prompt=\"Build me a clean Counter app with +1, -1, and Reset buttons, add it to my menu, and open it.\">Build a Counter app</button>"
+      ++ "<button type=\"button\" class=\"horse-chip\" data-prompt=\"Build me a minimal Pomodoro timer app, add it to my menu, and open it.\">Pomodoro timer</button>"
+      ++ "<button type=\"button\" class=\"horse-chip\" data-prompt=\"Create a daily scratchpad note in /notes and open it.\">New daily note</button>"
+      ++ "<button type=\"button\" class=\"horse-chip\" data-prompt=\"What live apps and notes do I currently have in this workspace?\">Workspace status</button>"
       ++ "</div></div>"
     else render_msgs_idx 0 th.messages []
   in
   let status_banner =
     if th.status == "error" then
-      "<div class=\"erde-banner is-err\"><strong>Worker error:</strong> "
+      "<div class=\"horse-banner is-err\"><strong>Worker error:</strong> "
       ++ pp_os_html_esc (if th.status_text == "" then "Could not reach model." else th.status_text)
       ++ " · <a href=\"/profile\">Configure API Key →</a></div>"
     else if is_busy then
       ""
     else if not has_user_keys && key_name == "SYNTHETIC_API_KEY" then
-      "<div class=\"erde-banner is-tip\">Add your OpenAI, Anthropic, or Synthetic API key in <a href=\"/profile\">Profile &amp; Keys →</a> to run Erde.</div>"
+      "<div class=\"horse-banner is-tip\">Add your OpenAI, Anthropic, or Synthetic API key in <a href=\"/profile\">Profile &amp; Keys →</a> to run Horse.</div>"
     else ""
   in
   let mk_tr_html = fn t ->
     match t with
     | <"trace" | _k, label, detail> ->
-        "<div class=\"erde-tool-chip is-done\"><span class=\"erde-tool-ic\">✓</span> <strong>"
-        ++ pp_os_html_esc label ++ "</strong><span class=\"erde-tool-sum\">"
+        "<div class=\"horse-tool-chip is-done\"><span class=\"horse-tool-ic\">✓</span> <strong>"
+        ++ pp_os_html_esc label ++ "</strong><span class=\"horse-tool-sum\">"
         ++ pp_os_html_esc detail ++ "</span></div>"
     | _ -> ""
   in
   let tr_html =
     if th.trace == [] then "<p class=\"muted\" style=\"font-size:.78rem;margin:.25rem 0\">No tool calls yet.</p>"
-    else "<div class=\"erde-tools-list\">" ++ bytes_join "" (list_map mk_tr_html th.trace) ++ "</div>"
+    else "<div class=\"horse-tools-list\">" ++ bytes_join "" (list_map mk_tr_html th.trace) ++ "</div>"
   in
   let st_lbl =
     if th.status == "pending" then "connecting…"
@@ -3644,17 +3647,17 @@ def pp_os_render_erde_pane ident notice_html =
         if th.status == "pending" || th.status_text == "" || th.status_text == "Queued for assistant..." then "connecting…"
         else th.status_text
       in
-      "<div id=\"erde-live\" class=\"erde-msg is-agent is-streaming\">"
-      ++ "<div class=\"erde-role\"><span class=\"erde-av is-live\"></span>Erde <span id=\"erde-live-phase\" class=\"erde-phase\">"
+      "<div id=\"horse-live\" class=\"horse-msg is-agent is-streaming\">"
+      ++ "<div class=\"horse-role\"><span class=\"horse-av is-live\"></span>Horse <span id=\"horse-live-phase\" class=\"horse-phase\">"
       ++ pp_os_html_esc init_phase
       ++ "</span></div>"
-      ++ "<div id=\"erde-live-body\" class=\"erde-live-body\"></div>"
+      ++ "<div id=\"horse-live-body\" class=\"horse-live-body\"></div>"
       ++ "</div>"
     else ""
   in
   let stream_conn_html =
     if is_busy then
-      "<div id=\"erde-stream-conn\" hx-multipart:connect=\"/erde/stream?s=" ++ pp_os_html_esc active_tid ++ "\" hx-multipart:close=\"erde:done\" hx-optimistic=\"off\" hidden></div>"
+      "<div id=\"horse-stream-conn\" hx-multipart:connect=\"/horse/stream?s=" ++ pp_os_html_esc active_tid ++ "\" hx-multipart:close=\"horse:done\" hx-optimistic=\"off\" hidden></div>"
     else ""
   in
   let sess_opts =
@@ -3668,15 +3671,15 @@ def pp_os_render_erde_pane ident notice_html =
   in
   let stop_btn_html =
     if is_busy then
-      "<form method=\"post\" action=\"/erde/stop\" hx-post=\"/erde/stop\" hx-target=\"#erde-pane\" class=\"pp-inline-form\">"
-      ++ "<button type=\"submit\" class=\"erde-ibtn erde-stop-btn\" title=\"Stop current run\">⏹ Stop</button></form>"
+      "<form method=\"post\" action=\"/horse/stop\" hx-post=\"/horse/stop\" hx-target=\"#horse-pane\" class=\"pp-inline-form\">"
+      ++ "<button type=\"submit\" class=\"horse-ibtn horse-stop-btn\" title=\"Stop current run\">⏹ Stop</button></form>"
     else ""
   in
   let del_sess_html =
     if list_len sess_items > 1 then
-      "<form method=\"post\" action=\"/erde/delete\" hx-post=\"/erde/delete\" hx-target=\"#erde-pane\" class=\"pp-inline-form\">"
+      "<form method=\"post\" action=\"/horse/delete\" hx-post=\"/horse/delete\" hx-target=\"#horse-pane\" class=\"pp-inline-form\">"
       ++ "<input type=\"hidden\" name=\"s\" value=\"" ++ pp_os_html_esc active_tid ++ "\">"
-      ++ "<button type=\"submit\" class=\"erde-ibtn\" title=\"Delete this chat session\">🗑</button></form>"
+      ++ "<button type=\"submit\" class=\"horse-ibtn\" title=\"Delete this chat session\">🗑</button></form>"
     else ""
   in
   "<style>"
@@ -3684,90 +3687,90 @@ def pp_os_render_erde_pane ident notice_html =
   ++ "body{display:flex;flex-direction:column}"
   ++ ".pp-os-bar{flex:0 0 auto;margin:0!important;border-radius:0!important;border-left:0;border-right:0;border-top:0}"
   ++ ".pp-main{flex:1 1 auto;min-height:0;max-width:none!important;width:100%;margin:0!important;padding:0!important;display:flex;flex-direction:column;overflow:hidden}"
-  ++ "#erde-pane{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;width:100%;background:var(--pp-bg)}"
-  ++ ".erde-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.45rem .8rem;background:var(--pp-surface);border-bottom:1px solid var(--pp-border)}"
-  ++ ".erde-head-l{display:flex;align-items:center;gap:.45rem;min-width:0}"
-  ++ ".erde-head h1{margin:0;font-size:.94rem;font-weight:700;display:flex;align-items:center;gap:.4rem;white-space:nowrap}"
-  ++ ".erde-mdl-chip{font-size:.71rem;color:var(--pp-muted);font-family:var(--pp-mono,ui-monospace,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px}"
-  ++ ".erde-sess-sel{width:auto;max-width:190px;margin:0;padding:.16rem .42rem;font-size:.74rem;background:var(--pp-bg);color:var(--pp-text);border:1px solid var(--pp-border);border-radius:6px;cursor:pointer}"
-  ++ ".erde-head-acts{display:flex;align-items:center;gap:.3rem;flex:0 0 auto}"
-  ++ ".erde-ibtn{background:transparent;color:var(--pp-muted);border:1px solid transparent;border-radius:6px;padding:.2rem .48rem;font-size:.75rem;cursor:pointer;font-family:inherit}"
-  ++ ".erde-ibtn:hover,.erde-ibtn.is-open{background:var(--pp-bg);color:var(--pp-text);border-color:var(--pp-border)}"
-  ++ ".erde-stop-btn{color:var(--pp-err)!important;border-color:rgba(248,81,73,.4)!important}"
-  ++ ".erde-stop-btn:hover{background:rgba(248,81,73,.14)!important}"
-  ++ "#erde-settings-drawer{flex:0 0 auto;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);padding:.7rem .85rem;max-height:52vh;overflow-y:auto}"
-  ++ "#erde-settings-drawer[hidden]{display:none}"
-  ++ ".erde-set-in{max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:.6rem}"
-  ++ "#erde-banner-slot{flex:0 0 auto}"
-  ++ "#erde-banner-slot:empty{display:none}"
-  ++ ".erde-banner{margin:.5rem .85rem 0;border-radius:8px;padding:.5rem .75rem;font-size:.79rem;display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}"
-  ++ ".erde-banner.is-err{background:rgba(248,81,73,.12);border:1px solid var(--pp-err);color:var(--pp-text)}"
-  ++ ".erde-banner.is-tip{background:var(--pp-surface);border:1px solid var(--pp-border);color:var(--pp-muted)}"
-  ++ ".erde-dot{width:7px;height:7px;border-radius:50%;background:var(--pp-accent);display:inline-block;animation:pp-pulse 1.1s infinite ease-in-out}"
+  ++ "#horse-pane{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;width:100%;background:var(--pp-bg)}"
+  ++ ".horse-head{flex:0 0 auto;display:flex;align-items:center;justify-content:space-between;gap:.5rem;padding:.45rem .8rem;background:var(--pp-surface);border-bottom:1px solid var(--pp-border)}"
+  ++ ".horse-head-l{display:flex;align-items:center;gap:.45rem;min-width:0}"
+  ++ ".horse-head h1{margin:0;font-size:.94rem;font-weight:700;display:flex;align-items:center;gap:.4rem;white-space:nowrap}"
+  ++ ".horse-mdl-chip{font-size:.71rem;color:var(--pp-muted);font-family:var(--pp-mono,ui-monospace,monospace);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px}"
+  ++ ".horse-sess-sel{width:auto;max-width:190px;margin:0;padding:.16rem .42rem;font-size:.74rem;background:var(--pp-bg);color:var(--pp-text);border:1px solid var(--pp-border);border-radius:6px;cursor:pointer}"
+  ++ ".horse-head-acts{display:flex;align-items:center;gap:.3rem;flex:0 0 auto}"
+  ++ ".horse-ibtn{background:transparent;color:var(--pp-muted);border:1px solid transparent;border-radius:6px;padding:.2rem .48rem;font-size:.75rem;cursor:pointer;font-family:inherit}"
+  ++ ".horse-ibtn:hover,.horse-ibtn.is-open{background:var(--pp-bg);color:var(--pp-text);border-color:var(--pp-border)}"
+  ++ ".horse-stop-btn{color:var(--pp-err)!important;border-color:rgba(248,81,73,.4)!important}"
+  ++ ".horse-stop-btn:hover{background:rgba(248,81,73,.14)!important}"
+  ++ "#horse-settings-drawer{flex:0 0 auto;background:var(--pp-surface);border-bottom:1px solid var(--pp-border);padding:.7rem .85rem;max-height:52vh;overflow-y:auto}"
+  ++ "#horse-settings-drawer[hidden]{display:none}"
+  ++ ".horse-set-in{max-width:740px;margin:0 auto;display:flex;flex-direction:column;gap:.6rem}"
+  ++ "#horse-banner-slot{flex:0 0 auto}"
+  ++ "#horse-banner-slot:empty{display:none}"
+  ++ ".horse-banner{margin:.5rem .85rem 0;border-radius:8px;padding:.5rem .75rem;font-size:.79rem;display:flex;align-items:center;gap:.45rem;flex-wrap:wrap}"
+  ++ ".horse-banner.is-err{background:rgba(248,81,73,.12);border:1px solid var(--pp-err);color:var(--pp-text)}"
+  ++ ".horse-banner.is-tip{background:var(--pp-surface);border:1px solid var(--pp-border);color:var(--pp-muted)}"
+  ++ ".horse-dot{width:7px;height:7px;border-radius:50%;background:var(--pp-accent);display:inline-block;animation:pp-pulse 1.1s infinite ease-in-out}"
   ++ "@keyframes pp-pulse{0%,100%{opacity:.35}50%{opacity:1}}"
-  ++ ".erde-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.85rem .85rem 1.1rem}"
-  ++ "#erde-msgs{max-width:740px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:.75rem}"
-  ++ ".erde-empty{margin:auto 0;padding:1.25rem 1rem;text-align:left;max-width:560px}"
-  ++ ".erde-empty-h{font-size:1.05rem;margin-bottom:.3rem}"
-  ++ ".erde-empty p{margin:.25rem 0 .8rem;font-size:.86rem;line-height:1.5}"
-  ++ ".erde-starters{display:flex;flex-wrap:wrap;gap:.4rem}"
-  ++ ".erde-chip{background:var(--pp-surface);color:var(--pp-text);border:1px solid var(--pp-border);border-radius:999px;padding:.34rem .72rem;font-size:.78rem;cursor:pointer;font-family:inherit;transition:border-color .12s,background .12s}"
-  ++ ".erde-chip:hover{border-color:var(--pp-accent);background:rgba(56,139,253,.1)}"
-  ++ ".erde-msg{display:flex;flex-direction:column;gap:.25rem}"
-  ++ ".erde-msg.is-user{align-self:flex-end;max-width:84%;background:rgba(56,139,253,.14);border:1px solid rgba(56,139,253,.34);border-radius:14px 14px 4px 14px;padding:.55rem .8rem}"
-  ++ ".erde-msg.is-agent{align-self:flex-start;width:100%;padding:.15rem .1rem}"
-  ++ ".erde-role{font-size:.72rem;font-weight:700;color:var(--pp-muted);display:flex;align-items:center;gap:.38rem;margin-bottom:.1rem}"
-  ++ ".erde-av{width:8px;height:8px;border-radius:50%;background:var(--pp-ok);display:inline-block;flex:0 0 auto}"
-  ++ ".erde-av.is-live{background:var(--pp-accent);animation:pp-pulse 1.1s infinite ease-in-out}"
-  ++ ".erde-phase{font-weight:500;font-size:.72rem;color:var(--pp-accent);animation:pp-pulse 1.3s infinite ease-in-out}"
-  ++ ".erde-thinking,.erde-tools-box{margin:.15rem 0 .35rem;border:1px solid var(--pp-border);border-radius:8px;background:var(--pp-surface);padding:.32rem .58rem}"
-  ++ ".erde-thinking summary,.erde-tools-box summary{cursor:pointer;font-size:.75rem;color:var(--pp-muted);user-select:none;display:flex;align-items:center;gap:.35rem;list-style:none}"
-  ++ ".erde-thinking summary::-webkit-details-marker,.erde-tools-box summary::-webkit-details-marker{display:none}"
-  ++ ".erde-thinking summary::before,.erde-tools-box summary::before{content:'▸';font-size:.7rem;opacity:.7;transition:transform .12s}"
-  ++ ".erde-thinking[open] summary::before,.erde-tools-box[open] summary::before{transform:rotate(90deg)}"
-  ++ ".erde-tools-names{font-family:var(--pp-mono,ui-monospace,monospace);font-size:.71rem;opacity:.85}"
-  ++ ".erde-think-txt{margin-top:.38rem;white-space:pre-wrap;word-break:break-word;font-family:var(--pp-mono,ui-monospace,monospace);font-size:.75rem;line-height:1.45;color:var(--pp-muted);max-height:220px;overflow-y:auto;padding-top:.3rem;border-top:1px solid var(--pp-border)}"
-  ++ ".erde-live-tools:empty{display:none}"
-  ++ ".erde-tools-list{display:flex;flex-direction:column;gap:.25rem;margin-top:.38rem;padding-top:.3rem;border-top:1px solid var(--pp-border)}"
-  ++ ".erde-tool-chip{display:flex;align-items:center;gap:.35rem;font-size:.74rem;padding:.22rem .45rem;border-radius:6px;background:var(--pp-bg);border:1px solid var(--pp-border);overflow:hidden}"
-  ++ ".erde-tool-chip.is-running{border-color:var(--pp-accent)}"
-  ++ ".erde-tool-chip.is-err{border-color:var(--pp-err)}"
-  ++ ".erde-tool-sum{color:var(--pp-muted);font-family:var(--pp-mono,ui-monospace,monospace);font-size:.71rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
-  ++ ".erde-txt{white-space:pre-wrap;word-break:break-word;font-size:.89rem;line-height:1.55}"
-  ++ ".erde-txt pre{margin:.45rem 0;padding:.55rem .7rem;border-radius:8px;background:var(--pp-surface);border:1px solid var(--pp-border);overflow-x:auto;font-family:var(--pp-mono,ui-monospace,monospace);font-size:.78rem;line-height:1.45;white-space:pre}"
-  ++ ".erde-txt code{font-family:var(--pp-mono,ui-monospace,monospace);font-size:.82em;background:var(--pp-surface);padding:.08rem .3rem;border-radius:4px}"
-  ++ ".erde-txt pre code{background:transparent;padding:0}"
-  ++ ".erde-live-body{display:flex;flex-direction:column;gap:.35rem}"
-  ++ ".erde-msg.is-streaming .erde-live-body>.erde-txt:last-child:not(:empty)::after{content:'▍';color:var(--pp-accent);margin-left:2px;animation:pp-pulse .85s infinite}"
-  ++ ".erde-open-row{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.45rem}"
-  ++ ".erde-open-btn{display:inline-flex;align-items:center;gap:.3rem;font-size:.75rem;padding:.24rem .58rem;border-radius:6px;border:1px solid var(--pp-accent);background:rgba(56,139,253,.12);color:var(--pp-text);cursor:pointer;font-family:inherit;text-decoration:none}"
-  ++ ".erde-open-btn:hover{background:rgba(56,139,253,.24)}"
-  ++ ".erde-comp-wrap{flex:0 0 auto;border-top:1px solid var(--pp-border);background:var(--pp-surface);padding:.55rem .8rem .6rem}"
-  ++ ".erde-comp-in{max-width:740px;margin:0 auto}"
-  ++ ".erde-input-box{display:flex;align-items:flex-end;gap:.45rem;background:var(--pp-bg);border:1px solid var(--pp-border);border-radius:12px;padding:.38rem .42rem .38rem .68rem;transition:border-color .12s}"
-  ++ ".erde-input-box:focus-within{border-color:var(--pp-accent)}"
-  ++ "#erde-prompt{flex:1 1 auto;min-width:0;margin:0;padding:.22rem 0;border:none;background:transparent;color:var(--pp-text);font-family:inherit;font-size:.88rem;line-height:1.45;resize:none;min-height:24px;max-height:160px;outline:none;box-shadow:none}"
-  ++ ".erde-send-btn{flex:0 0 auto;padding:.36rem .78rem;border-radius:8px;font-size:.8rem;font-weight:600;margin:0;white-space:nowrap}"
-  ++ ".erde-comp-hint{display:flex;justify-content:space-between;align-items:center;margin-top:.3rem;font-size:.7rem;color:var(--pp-muted);padding:0 .15rem}"
+  ++ ".horse-scroll{flex:1 1 auto;min-height:0;overflow-y:auto;padding:.85rem .85rem 1.1rem}"
+  ++ "#horse-msgs{max-width:740px;width:100%;margin:0 auto;display:flex;flex-direction:column;gap:.75rem}"
+  ++ ".horse-empty{margin:auto 0;padding:1.25rem 1rem;text-align:left;max-width:560px}"
+  ++ ".horse-empty-h{font-size:1.05rem;margin-bottom:.3rem}"
+  ++ ".horse-empty p{margin:.25rem 0 .8rem;font-size:.86rem;line-height:1.5}"
+  ++ ".horse-starters{display:flex;flex-wrap:wrap;gap:.4rem}"
+  ++ ".horse-chip{background:var(--pp-surface);color:var(--pp-text);border:1px solid var(--pp-border);border-radius:999px;padding:.34rem .72rem;font-size:.78rem;cursor:pointer;font-family:inherit;transition:border-color .12s,background .12s}"
+  ++ ".horse-chip:hover{border-color:var(--pp-accent);background:rgba(56,139,253,.1)}"
+  ++ ".horse-msg{display:flex;flex-direction:column;gap:.25rem}"
+  ++ ".horse-msg.is-user{align-self:flex-end;max-width:84%;background:rgba(56,139,253,.14);border:1px solid rgba(56,139,253,.34);border-radius:14px 14px 4px 14px;padding:.55rem .8rem}"
+  ++ ".horse-msg.is-agent{align-self:flex-start;width:100%;padding:.15rem .1rem}"
+  ++ ".horse-role{font-size:.72rem;font-weight:700;color:var(--pp-muted);display:flex;align-items:center;gap:.38rem;margin-bottom:.1rem}"
+  ++ ".horse-av{width:8px;height:8px;border-radius:50%;background:var(--pp-ok);display:inline-block;flex:0 0 auto}"
+  ++ ".horse-av.is-live{background:var(--pp-accent);animation:pp-pulse 1.1s infinite ease-in-out}"
+  ++ ".horse-phase{font-weight:500;font-size:.72rem;color:var(--pp-accent);animation:pp-pulse 1.3s infinite ease-in-out}"
+  ++ ".horse-thinking,.horse-tools-box{margin:.15rem 0 .35rem;border:1px solid var(--pp-border);border-radius:8px;background:var(--pp-surface);padding:.32rem .58rem}"
+  ++ ".horse-thinking summary,.horse-tools-box summary{cursor:pointer;font-size:.75rem;color:var(--pp-muted);user-select:none;display:flex;align-items:center;gap:.35rem;list-style:none}"
+  ++ ".horse-thinking summary::-webkit-details-marker,.horse-tools-box summary::-webkit-details-marker{display:none}"
+  ++ ".horse-thinking summary::before,.horse-tools-box summary::before{content:'▸';font-size:.7rem;opacity:.7;transition:transform .12s}"
+  ++ ".horse-thinking[open] summary::before,.horse-tools-box[open] summary::before{transform:rotate(90deg)}"
+  ++ ".horse-tools-names{font-family:var(--pp-mono,ui-monospace,monospace);font-size:.71rem;opacity:.85}"
+  ++ ".horse-think-txt{margin-top:.38rem;white-space:pre-wrap;word-break:break-word;font-family:var(--pp-mono,ui-monospace,monospace);font-size:.75rem;line-height:1.45;color:var(--pp-muted);max-height:220px;overflow-y:auto;padding-top:.3rem;border-top:1px solid var(--pp-border)}"
+  ++ ".horse-live-tools:empty{display:none}"
+  ++ ".horse-tools-list{display:flex;flex-direction:column;gap:.25rem;margin-top:.38rem;padding-top:.3rem;border-top:1px solid var(--pp-border)}"
+  ++ ".horse-tool-chip{display:flex;align-items:center;gap:.35rem;font-size:.74rem;padding:.22rem .45rem;border-radius:6px;background:var(--pp-bg);border:1px solid var(--pp-border);overflow:hidden}"
+  ++ ".horse-tool-chip.is-running{border-color:var(--pp-accent)}"
+  ++ ".horse-tool-chip.is-err{border-color:var(--pp-err)}"
+  ++ ".horse-tool-sum{color:var(--pp-muted);font-family:var(--pp-mono,ui-monospace,monospace);font-size:.71rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}"
+  ++ ".horse-txt{white-space:pre-wrap;word-break:break-word;font-size:.89rem;line-height:1.55}"
+  ++ ".horse-txt pre{margin:.45rem 0;padding:.55rem .7rem;border-radius:8px;background:var(--pp-surface);border:1px solid var(--pp-border);overflow-x:auto;font-family:var(--pp-mono,ui-monospace,monospace);font-size:.78rem;line-height:1.45;white-space:pre}"
+  ++ ".horse-txt code{font-family:var(--pp-mono,ui-monospace,monospace);font-size:.82em;background:var(--pp-surface);padding:.08rem .3rem;border-radius:4px}"
+  ++ ".horse-txt pre code{background:transparent;padding:0}"
+  ++ ".horse-live-body{display:flex;flex-direction:column;gap:.35rem}"
+  ++ ".horse-msg.is-streaming .horse-live-body>.horse-txt:last-child:not(:empty)::after{content:'▍';color:var(--pp-accent);margin-left:2px;animation:pp-pulse .85s infinite}"
+  ++ ".horse-open-row{display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.45rem}"
+  ++ ".horse-open-btn{display:inline-flex;align-items:center;gap:.3rem;font-size:.75rem;padding:.24rem .58rem;border-radius:6px;border:1px solid var(--pp-accent);background:rgba(56,139,253,.12);color:var(--pp-text);cursor:pointer;font-family:inherit;text-decoration:none}"
+  ++ ".horse-open-btn:hover{background:rgba(56,139,253,.24)}"
+  ++ ".horse-comp-wrap{flex:0 0 auto;border-top:1px solid var(--pp-border);background:var(--pp-surface);padding:.55rem .8rem .6rem}"
+  ++ ".horse-comp-in{max-width:740px;margin:0 auto}"
+  ++ ".horse-input-box{display:flex;align-items:flex-end;gap:.45rem;background:var(--pp-bg);border:1px solid var(--pp-border);border-radius:12px;padding:.38rem .42rem .38rem .68rem;transition:border-color .12s}"
+  ++ ".horse-input-box:focus-within{border-color:var(--pp-accent)}"
+  ++ "#horse-prompt{flex:1 1 auto;min-width:0;margin:0;padding:.22rem 0;border:none;background:transparent;color:var(--pp-text);font-family:inherit;font-size:.88rem;line-height:1.45;resize:none;min-height:24px;max-height:160px;outline:none;box-shadow:none}"
+  ++ ".horse-send-btn{flex:0 0 auto;padding:.36rem .78rem;border-radius:8px;font-size:.8rem;font-weight:600;margin:0;white-space:nowrap}"
+  ++ ".horse-comp-hint{display:flex;justify-content:space-between;align-items:center;margin-top:.3rem;font-size:.7rem;color:var(--pp-muted);padding:0 .15rem}"
   ++ "</style>"
-  ++ "<div id=\"erde-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\" data-sid=\"" ++ pp_os_html_esc active_tid ++ "\">"
-  ++ "<div class=\"erde-head\">"
-  ++ "<div class=\"erde-head-l\"><h1>Erde <span id=\"erde-status-badge\" class=\"badge\">" ++ pp_os_html_esc st_lbl ++ "</span></h1>"
-  ++ "<form method=\"post\" action=\"/erde/select\" hx-post=\"/erde/select\" hx-target=\"#erde-pane\" hx-trigger=\"change\" class=\"pp-inline-form\">"
-  ++ "<select name=\"s\" class=\"erde-sess-sel\" aria-label=\"Chat sessions\">" ++ sess_opts ++ "</select></form>"
-  ++ "<form method=\"post\" action=\"/erde/new\" hx-post=\"/erde/new\" hx-target=\"#erde-pane\" class=\"pp-inline-form\">"
-  ++ "<button type=\"submit\" class=\"erde-ibtn\" title=\"Start a new chat session\">+ New</button></form>"
+  ++ "<div id=\"horse-pane\" data-ns=\"" ++ pp_os_html_esc ns ++ "\" data-sid=\"" ++ pp_os_html_esc active_tid ++ "\">"
+  ++ "<div class=\"horse-head\">"
+  ++ "<div class=\"horse-head-l\"><h1>Horse <span id=\"horse-status-badge\" class=\"badge\">" ++ pp_os_html_esc st_lbl ++ "</span></h1>"
+  ++ "<form method=\"post\" action=\"/horse/select\" hx-post=\"/horse/select\" hx-target=\"#horse-pane\" hx-trigger=\"change\" class=\"pp-inline-form\">"
+  ++ "<select name=\"s\" class=\"horse-sess-sel\" aria-label=\"Chat sessions\">" ++ sess_opts ++ "</select></form>"
+  ++ "<form method=\"post\" action=\"/horse/new\" hx-post=\"/horse/new\" hx-target=\"#horse-pane\" class=\"pp-inline-form\">"
+  ++ "<button type=\"submit\" class=\"horse-ibtn\" title=\"Start a new chat session\">+ New</button></form>"
   ++ "</div>"
-  ++ "<div class=\"erde-head-acts\">"
-  ++ "<span id=\"erde-stop-slot\">" ++ stop_btn_html ++ "</span>"
-  ++ "<button type=\"button\" id=\"erde-settings-btn\" class=\"erde-ibtn\" title=\"Model &amp; Tool Settings\">⚙</button>"
+  ++ "<div class=\"horse-head-acts\">"
+  ++ "<span id=\"horse-stop-slot\">" ++ stop_btn_html ++ "</span>"
+  ++ "<button type=\"button\" id=\"horse-settings-btn\" class=\"horse-ibtn\" title=\"Model &amp; Tool Settings\">⚙</button>"
   ++ del_sess_html
-  ++ "<form method=\"post\" action=\"/erde/clear\" hx-post=\"/erde/clear\" hx-target=\"#erde-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#erde-msgs\" class=\"pp-inline-form\">"
-  ++ "<button type=\"submit\" class=\"erde-ibtn\" title=\"Clear current chat\">Clear</button></form>"
+  ++ "<form method=\"post\" action=\"/horse/clear\" hx-post=\"/horse/clear\" hx-target=\"#horse-pane\" hx-optimistic=\"remove\" hx-optimistic-target=\"#horse-msgs\" class=\"pp-inline-form\">"
+  ++ "<button type=\"submit\" class=\"horse-ibtn\" title=\"Clear current chat\">Clear</button></form>"
   ++ "</div></div>"
-  ++ "<div id=\"erde-settings-drawer\" hidden><div class=\"erde-set-in\">"
+  ++ "<div id=\"horse-settings-drawer\" hidden><div class=\"horse-set-in\">"
   ++ "<div class=\"muted\" style=\"font-size:.75rem\">namespace: <code>" ++ pp_os_html_esc ns ++ "</code> · max_tokens: " ++ int_to_bytes max_tok ++ " · pending: " ++ int_to_bytes (list_len pend) ++ " · seq: " ++ int_to_bytes th.seq ++ " · <a href=\"/profile\">Manage API Keys →</a></div>"
-  ++ "<form method=\"post\" action=\"/erde/config\" hx-post=\"/erde/config\" hx-target=\"#erde-pane\" hx-optimistic=\"pending\" hx-optimistic-target=\"#erde-settings-drawer\">"
+  ++ "<form method=\"post\" action=\"/horse/config\" hx-post=\"/horse/config\" hx-target=\"#horse-pane\" hx-optimistic=\"pending\" hx-optimistic-target=\"#horse-settings-drawer\">"
   ++ "<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:.45rem\">"
   ++ "<label>Wire<input name=\"wire\" value=\"" ++ pp_os_html_esc wire ++ "\"></label>"
   ++ "<label>Base URL<input name=\"base_url\" value=\"" ++ pp_os_html_esc base_url ++ "\"></label>"
@@ -3779,30 +3782,30 @@ def pp_os_render_erde_pane ident notice_html =
   ++ "<div style=\"display:flex;gap:.45rem;margin-top:.4rem\"><button type=\"submit\">Save Settings</button></div></form>"
   ++ "<div><strong style=\"font-size:.76rem\">Last Turn Tool Trace (" ++ int_to_bytes (list_len th.trace) ++ ")</strong>" ++ tr_html ++ "</div>"
   ++ "</div></div>"
-  ++ notice_html ++ "<div id=\"erde-banner-slot\">" ++ status_banner ++ "</div>"
-  ++ "<div id=\"erde-scroll\" class=\"erde-scroll\"><div id=\"erde-msgs\">" ++ msgs_html ++ live_card_html ++ "</div></div>"
+  ++ notice_html ++ "<div id=\"horse-banner-slot\">" ++ status_banner ++ "</div>"
+  ++ "<div id=\"horse-scroll\" class=\"horse-scroll\"><div id=\"horse-msgs\">" ++ msgs_html ++ live_card_html ++ "</div></div>"
   ++ stream_conn_html
-  ++ "<div id=\"erde-live-actions\" hidden></div>"
-  ++ "<div class=\"erde-comp-wrap\"><div class=\"erde-comp-in\">"
-  ++ "<form id=\"erde-form\" method=\"post\" action=\"/erde/post\" hx-post=\"/erde/post\" hx-target=\"#erde-pane\" hx-optimistic=\"append:#erde-msgs\">"
-  ++ "<div class=\"erde-input-box\">"
-  ++ "<textarea id=\"erde-prompt\" name=\"prompt\" rows=\"1\" placeholder=\"Message Erde…\" autocomplete=\"off\"></textarea>"
-  ++ "<button type=\"submit\" class=\"erde-send-btn\">Send ↵</button>"
+  ++ "<div id=\"horse-live-actions\" hidden></div>"
+  ++ "<div class=\"horse-comp-wrap\"><div class=\"horse-comp-in\">"
+  ++ "<form id=\"horse-form\" method=\"post\" action=\"/horse/post\" hx-post=\"/horse/post\" hx-target=\"#horse-pane\" hx-optimistic=\"append:#horse-msgs\">"
+  ++ "<div class=\"horse-input-box\">"
+  ++ "<textarea id=\"horse-prompt\" name=\"prompt\" rows=\"1\" placeholder=\"Message Horse…\" autocomplete=\"off\"></textarea>"
+  ++ "<button type=\"submit\" class=\"horse-send-btn\">Send ↵</button>"
   ++ "</div>"
-  ++ "<div class=\"erde-comp-hint\"><span>Enter to send · Shift+Enter for newline</span><span>" ++ pp_os_html_esc model ++ " · " ++ int_to_bytes max_tok ++ " tok</span></div>"
+  ++ "<div class=\"horse-comp-hint\"><span>Enter to send · Shift+Enter for newline</span><span>" ++ pp_os_html_esc model ++ " · " ++ int_to_bytes max_tok ++ " tok</span></div>"
   ++ "</form></div></div>"
   ++ "<script>(function(){"
-  ++ "window.__ppErdeAction=function(act){if(!act||!act.url)return;if(window.parent&&window.parent!==window){try{window.parent.postMessage(Object.assign({type:'pp-os-action'},act),window.location.origin);return;}catch(_){}}window.location.href=act.url;};"
+  ++ "window.__ppHorseAction=function(act){if(!act||!act.url)return;if(window.parent&&window.parent!==window){try{window.parent.postMessage(Object.assign({type:'pp-os-action'},act),window.location.origin);return;}catch(_){}}window.location.href=act.url;};"
   ++ "function esc(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}"
   ++ "function fmtMd(raw){var parts=String(raw||'').split(/(```[\\s\\S]*?```)/g);return parts.map(function(p){if(p.startsWith('```')&&p.endsWith('```')){var inner=p.slice(3,-3).replace(/^[a-z0-9_-]*\\n/i,'');return '<pre><code>'+esc(inner)+'</code></pre>';}var h=esc(p);h=h.replace(/`([^`\\n]+)`/g,'<code>$1</code>');h=h.replace(/\\*\\*([^\\n*]+)\\*\\*/g,'<strong>$1</strong>');return h;}).join('');}"
-  ++ "function bindScroll(){var sc=document.getElementById('erde-scroll');if(sc&&!sc.dataset.ppScBound){sc.dataset.ppScBound='1';window.__ppErdePinned=true;sc.addEventListener('scroll',function(){window.__ppErdePinned=(sc.scrollHeight-sc.scrollTop-sc.clientHeight)<80;},{passive:true});}}"
-  ++ "function scrollBottom(force){var sc=document.getElementById('erde-scroll');if(sc&&(force||window.__ppErdePinned!==false))sc.scrollTop=sc.scrollHeight;var ths=document.querySelectorAll('#erde-live-body .erde-think-txt');var th=ths.length?ths[ths.length-1]:null;if(th&&th.scrollHeight>th.clientHeight&&(th.scrollHeight-th.scrollTop-th.clientHeight)<90)th.scrollTop=th.scrollHeight;}"
-  ++ "function ensureStream(){var c=document.getElementById('erde-stream-conn');if(c&&window.htmx&&(!c._htmx||!c._htmx.multipart)){try{window.htmx.ajax('GET',c.getAttribute('hx-multipart:connect')||'/erde/stream',{source:c});}catch(_){}}}"
-  ++ "function pinApp(u,slug,btn){var parts=u.split('/');var owner=parts[2]||'';var name=slug.replace(/[-_]+/g,' ').replace(/\\b\\w/g,function(c){return c.toUpperCase();});btn.disabled=true;btn.textContent='Pinning…';var hdrs={'Content-Type':'application/json'};var cm=document.querySelector('meta[name=\"pp-csrf\"]');var ci=document.querySelector('input[name=\"csrf\"]');var tok=(cm&&cm.content)||(ci&&ci.value)||'';if(tok)hdrs['X-CSRF-Token']=tok;fetch('/api/apps/install',{method:'POST',credentials:'include',headers:hdrs,body:JSON.stringify({branch:owner+'/personal',slug:slug,name:name,url:u,subtitle:'Live app',desktop:'Workspace',kind:'live'})}).then(function(r){return r.json().catch(function(){return null;}).then(function(d){return {ok:r.ok&&d&&d.ok,err:(d&&d.error)||r.status};});}).then(function(res){if(res.ok){btn.textContent='✓ In Menu';btn.classList.add('is-pinned');window.__ppErdeAction({action:'open_pane',url:u,slug:slug,name:name,subtitle:'Live app',desktop:'Workspace',install:true});}else{btn.disabled=false;btn.textContent='+ Pin to Menu';btn.title='Pin failed: '+String(res.err||'error');}}).catch(function(){btn.disabled=false;btn.textContent='+ Pin to Menu';});}"
-  ++ "function enhanceMsgs(){document.querySelectorAll('#erde-msgs .erde-msg.is-agent').forEach(function(card){if(card.id==='erde-live'||card.dataset.ppEnh==='1')return;var ts=card.querySelectorAll('.erde-txt');if(!ts.length)return;card.dataset.ppEnh='1';var allRaw='';ts.forEach(function(t){var raw=t.textContent||'';allRaw+='\\n'+raw;t.innerHTML=fmtMd(raw);});var m=allRaw.match(/\\/(?:live\\/[a-z0-9._-]+\\/[a-z0-9_-]+|notes\\/[a-z0-9_-]+)/gi);if(!m||!m.length)return;var seen={},row=document.createElement('div');row.className='erde-open-row';m.forEach(function(u){if(seen[u])return;seen[u]=1;var slug=u.split('/').pop();var b=document.createElement('button');b.type='button';b.className='erde-open-btn';b.textContent='Open '+u+' in pane ↗';b.onclick=function(){window.__ppErdeAction({action:'open_pane',url:u,slug:slug,name:slug,install:u.indexOf('/live/')===0});};row.appendChild(b);if(u.indexOf('/live/')===0){var p=document.createElement('button');p.type='button';p.className='erde-open-btn';p.textContent='+ Pin to Menu';p.onclick=function(){pinApp(u,slug,p);};row.appendChild(p);}});card.appendChild(row);});}"
-  ++ "function wireComposer(){var ta=document.getElementById('erde-prompt');if(ta&&!ta.dataset.ppBound){ta.dataset.ppBound='1';var grow=function(){ta.style.height='auto';ta.style.height=Math.min(160,Math.max(24,ta.scrollHeight))+'px';};ta.addEventListener('input',grow);ta.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(ta.value.trim())ta.form.requestSubmit();}});grow();}var sb=document.getElementById('erde-settings-btn'),dr=document.getElementById('erde-settings-drawer');if(sb&&dr&&!sb.dataset.ppBound){sb.dataset.ppBound='1';sb.onclick=function(){var show=dr.hasAttribute('hidden');if(show)dr.removeAttribute('hidden');else dr.setAttribute('hidden','');sb.classList.toggle('is-open',show);};}document.querySelectorAll('.erde-chip').forEach(function(c){if(c.dataset.ppBound)return;c.dataset.ppBound='1';c.onclick=function(){var ta2=document.getElementById('erde-prompt');if(ta2){ta2.value=c.getAttribute('data-prompt')||'';ta2.form.requestSubmit();}};});}"
+  ++ "function bindScroll(){var sc=document.getElementById('horse-scroll');if(sc&&!sc.dataset.ppScBound){sc.dataset.ppScBound='1';window.__ppHorsePinned=true;sc.addEventListener('scroll',function(){window.__ppHorsePinned=(sc.scrollHeight-sc.scrollTop-sc.clientHeight)<80;},{passive:true});}}"
+  ++ "function scrollBottom(force){var sc=document.getElementById('horse-scroll');if(sc&&(force||window.__ppHorsePinned!==false))sc.scrollTop=sc.scrollHeight;var ths=document.querySelectorAll('#horse-live-body .horse-think-txt');var th=ths.length?ths[ths.length-1]:null;if(th&&th.scrollHeight>th.clientHeight&&(th.scrollHeight-th.scrollTop-th.clientHeight)<90)th.scrollTop=th.scrollHeight;}"
+  ++ "function ensureStream(){var c=document.getElementById('horse-stream-conn');if(c&&window.htmx&&(!c._htmx||!c._htmx.multipart)){try{window.htmx.ajax('GET',c.getAttribute('hx-multipart:connect')||'/horse/stream',{source:c});}catch(_){}}}"
+  ++ "function pinApp(u,slug,btn){var parts=u.split('/');var owner=parts[2]||'';var name=slug.replace(/[-_]+/g,' ').replace(/\\b\\w/g,function(c){return c.toUpperCase();});btn.disabled=true;btn.textContent='Pinning…';var hdrs={'Content-Type':'application/json'};var cm=document.querySelector('meta[name=\"pp-csrf\"]');var ci=document.querySelector('input[name=\"csrf\"]');var tok=(cm&&cm.content)||(ci&&ci.value)||'';if(tok)hdrs['X-CSRF-Token']=tok;fetch('/api/apps/install',{method:'POST',credentials:'include',headers:hdrs,body:JSON.stringify({branch:owner+'/personal',slug:slug,name:name,url:u,subtitle:'Live app',desktop:'Workspace',kind:'live'})}).then(function(r){return r.json().catch(function(){return null;}).then(function(d){return {ok:r.ok&&d&&d.ok,err:(d&&d.error)||r.status};});}).then(function(res){if(res.ok){btn.textContent='✓ In Menu';btn.classList.add('is-pinned');window.__ppHorseAction({action:'open_pane',url:u,slug:slug,name:name,subtitle:'Live app',desktop:'Workspace',install:true});}else{btn.disabled=false;btn.textContent='+ Pin to Menu';btn.title='Pin failed: '+String(res.err||'error');}}).catch(function(){btn.disabled=false;btn.textContent='+ Pin to Menu';});}"
+  ++ "function enhanceMsgs(){document.querySelectorAll('#horse-msgs .horse-msg.is-agent').forEach(function(card){if(card.id==='horse-live'||card.dataset.ppEnh==='1')return;var ts=card.querySelectorAll('.horse-txt');if(!ts.length)return;card.dataset.ppEnh='1';var allRaw='';ts.forEach(function(t){var raw=t.textContent||'';allRaw+='\\n'+raw;t.innerHTML=fmtMd(raw);});var m=allRaw.match(/\\/(?:live\\/[a-z0-9._-]+\\/[a-z0-9_-]+|notes\\/[a-z0-9_-]+)/gi);if(!m||!m.length)return;var seen={},row=document.createElement('div');row.className='horse-open-row';m.forEach(function(u){if(seen[u])return;seen[u]=1;var slug=u.split('/').pop();var b=document.createElement('button');b.type='button';b.className='horse-open-btn';b.textContent='Open '+u+' in pane ↗';b.onclick=function(){window.__ppHorseAction({action:'open_pane',url:u,slug:slug,name:slug,install:u.indexOf('/live/')===0});};row.appendChild(b);if(u.indexOf('/live/')===0){var p=document.createElement('button');p.type='button';p.className='horse-open-btn';p.textContent='+ Pin to Menu';p.onclick=function(){pinApp(u,slug,p);};row.appendChild(p);}});card.appendChild(row);});}"
+  ++ "function wireComposer(){var ta=document.getElementById('horse-prompt');if(ta&&!ta.dataset.ppBound){ta.dataset.ppBound='1';var grow=function(){ta.style.height='auto';ta.style.height=Math.min(160,Math.max(24,ta.scrollHeight))+'px';};ta.addEventListener('input',grow);ta.addEventListener('keydown',function(e){if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing){e.preventDefault();if(ta.value.trim())ta.form.requestSubmit();}});grow();}var sb=document.getElementById('horse-settings-btn'),dr=document.getElementById('horse-settings-drawer');if(sb&&dr&&!sb.dataset.ppBound){sb.dataset.ppBound='1';sb.onclick=function(){var show=dr.hasAttribute('hidden');if(show)dr.removeAttribute('hidden');else dr.setAttribute('hidden','');sb.classList.toggle('is-open',show);};}document.querySelectorAll('.horse-chip').forEach(function(c){if(c.dataset.ppBound)return;c.dataset.ppBound='1';c.onclick=function(){var ta2=document.getElementById('horse-prompt');if(ta2){ta2.value=c.getAttribute('data-prompt')||'';ta2.form.requestSubmit();}};});}"
   ++ "bindScroll();enhanceMsgs();wireComposer();scrollBottom(true);setTimeout(ensureStream,60);"
-  ++ "if(!window.__ppErdeChatHooked){window.__ppErdeChatHooked=true;document.addEventListener('htmx:after:swap',function(ev){bindScroll();enhanceMsgs();wireComposer();if(ev.target&&ev.target.id==='erde-pane'){window.__ppErdePinned=true;scrollBottom(true);setTimeout(ensureStream,30);var ta=document.getElementById('erde-prompt');if(ta&&document.activeElement!==ta&&!document.querySelector('#erde-settings-drawer:not([hidden])')){try{ta.focus();}catch(_){}}}else{scrollBottom(false);}});document.addEventListener('htmx:multipart:after:part',function(){enhanceMsgs();scrollBottom(false);});}"
+  ++ "if(!window.__ppHorseChatHooked){window.__ppHorseChatHooked=true;document.addEventListener('htmx:after:swap',function(ev){bindScroll();enhanceMsgs();wireComposer();if(ev.target&&ev.target.id==='horse-pane'){window.__ppHorsePinned=true;scrollBottom(true);setTimeout(ensureStream,30);var ta=document.getElementById('horse-prompt');if(ta&&document.activeElement!==ta&&!document.querySelector('#horse-settings-drawer:not([hidden])')){try{ta.focus();}catch(_){}}}else{scrollBottom(false);}});document.addEventListener('htmx:multipart:after:part',function(){enhanceMsgs();scrollBottom(false);});}"
   ++ "})();</script>"
   ++ "</div>"
 
@@ -3817,20 +3820,20 @@ def pp_os_mp_part boundary target swap ctype trigger body =
   ++ "\r\n"
   ++ body
 
-def pp_os_handle_erde_stream req ident =
+def pp_os_handle_horse_stream req ident =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false true
   else
-    let bnd = "pp-erde-stream" in
-    let ns = pp_os_erde_ns ident in
+    let bnd = "pp-horse-stream" in
+    let ns = pp_os_horse_ns ident in
     let qs = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "s"))) in
-    let tid = if pp_os_erde_sess_id_valid qs then qs else pp_os_erde_active_tid ident.name in
-    let th = erde_thread_load ns tid in
+    let tid = if pp_os_horse_sess_id_valid qs then qs else pp_os_horse_active_tid ident.name in
+    let th = horse_thread_load ns tid in
     let is_busy = th.status == "pending" || th.status == "running" in
     let mk_tr = fn t ->
       match t with
       | <"trace" | _k, lbl, det> ->
-          "<div class=\"erde-tool-chip is-done\"><span class=\"erde-tool-ic\">✓</span> <strong>"
-          ++ pp_os_html_esc lbl ++ "</strong><span class=\"erde-tool-sum\">"
+          "<div class=\"horse-tool-chip is-done\"><span class=\"horse-tool-ic\">✓</span> <strong>"
+          ++ pp_os_html_esc lbl ++ "</strong><span class=\"horse-tool-sum\">"
           ++ pp_os_html_esc det ++ "</span></div>"
       | _ -> ""
     in
@@ -3839,11 +3842,11 @@ def pp_os_handle_erde_stream req ident =
         let ph = if th.status_text != "" then th.status_text else "thinking…" in
         let tools_h =
           if th.trace == [] then ""
-          else "<div class=\"erde-live-tools\"><details class=\"erde-tools-box\"><summary>🔧 " ++ int_to_bytes (list_len th.trace) ++ " tool call(s)</summary><div class=\"erde-tools-list\">" ++ bytes_join "" (list_map mk_tr th.trace) ++ "</div></details></div>"
+          else "<div class=\"horse-live-tools\"><details class=\"horse-tools-box\"><summary>🔧 " ++ int_to_bytes (list_len th.trace) ++ " tool call(s)</summary><div class=\"horse-tools-list\">" ++ bytes_join "" (list_map mk_tr th.trace) ++ "</div></details></div>"
         in
         [
-          pp_os_mp_part bnd "#erde-live-phase" "textContent" "text/plain; charset=utf-8" "" ph;
-          pp_os_mp_part bnd "#erde-live-body" "innerHTML" "text/html; charset=utf-8" "" tools_h
+          pp_os_mp_part bnd "#horse-live-phase" "textContent" "text/plain; charset=utf-8" "" ph;
+          pp_os_mp_part bnd "#horse-live-body" "innerHTML" "text/html; charset=utf-8" "" tools_h
         ]
       else
         let last_asst =
@@ -3855,30 +3858,30 @@ def pp_os_handle_erde_stream req ident =
           if last_asst != "" then
             let tools_h =
               if th.trace == [] then ""
-              else "<div class=\"erde-live-tools\">" ++ bytes_join "" (list_map mk_tr th.trace) ++ "</div>"
+              else "<div class=\"horse-live-tools\">" ++ bytes_join "" (list_map mk_tr th.trace) ++ "</div>"
             in
             let card =
-              "<div class=\"erde-msg is-agent\"><div class=\"erde-role\">Erde</div>"
-              ++ tools_h ++ "<div class=\"erde-txt\">" ++ pp_os_html_esc last_asst ++ "</div></div>"
+              "<div class=\"horse-msg is-agent\"><div class=\"horse-role\">Horse</div>"
+              ++ tools_h ++ "<div class=\"horse-txt\">" ++ pp_os_html_esc last_asst ++ "</div></div>"
             in
-            pp_os_mp_part bnd "#erde-live" "outerHTML" "text/html; charset=utf-8" "" card
+            pp_os_mp_part bnd "#horse-live" "outerHTML" "text/html; charset=utf-8" "" card
           else
-            pp_os_mp_part bnd "#erde-live" "delete" "text/html; charset=utf-8" "" ""
+            pp_os_mp_part bnd "#horse-live" "delete" "text/html; charset=utf-8" "" ""
         in
         let badge = if th.status == "error" then "error" else "ready" in
         let banner =
           if th.status == "error" then
-            "<div class=\"erde-banner is-err\"><strong>Worker error:</strong> "
+            "<div class=\"horse-banner is-err\"><strong>Worker error:</strong> "
             ++ pp_os_html_esc (if th.status_text == "" then "Could not reach model." else th.status_text)
             ++ " · <a href=\"/profile\">Configure API Key →</a></div>"
           else ""
         in
         [
           p_live;
-          pp_os_mp_part bnd "#erde-status-badge" "textContent" "text/plain; charset=utf-8" "" badge;
-          pp_os_mp_part bnd "#erde-stop-slot" "innerHTML" "text/html; charset=utf-8" "" "";
-          pp_os_mp_part bnd "#erde-banner-slot" "innerHTML" "text/html; charset=utf-8" "" banner;
-          pp_os_mp_part bnd "#erde-stream-conn" "delete" "text/html; charset=utf-8" "erde:done" ""
+          pp_os_mp_part bnd "#horse-status-badge" "textContent" "text/plain; charset=utf-8" "" badge;
+          pp_os_mp_part bnd "#horse-stop-slot" "innerHTML" "text/html; charset=utf-8" "" "";
+          pp_os_mp_part bnd "#horse-banner-slot" "innerHTML" "text/html; charset=utf-8" "" banner;
+          pp_os_mp_part bnd "#horse-stream-conn" "delete" "text/html; charset=utf-8" "horse:done" ""
         ]
     in
     let body = bytes_join "\r\n" parts ++ "\r\n--" ++ bnd ++ "--\r\n" in
@@ -3887,14 +3890,14 @@ def pp_os_handle_erde_stream req ident =
       <"Cache-Control", "no-cache, no-store, no-transform">
     ] body
 
-def pp_os_render_erde_page ident notice_html =
+def pp_os_render_horse_page ident notice_html =
   if ident.id == "" then
-    pp_os_page_at "/erde" "Erde Agent" ident
-      ("<h1>Erde Agent Runtime</h1><p><a href=\"/login\">Sign in</a> to open your CAS-backed Erde thread.</p>")
+    pp_os_page_at "/horse" "Horse Agent" ident
+      ("<h1>Horse Agent Runtime</h1><p><a href=\"/login\">Sign in</a> to open your CAS-backed Horse thread.</p>")
   else
-    pp_os_page_at "/erde" "Erde Agent" ident (pp_os_render_erde_pane ident notice_html)
+    pp_os_page_at "/horse" "Horse Agent" ident (pp_os_render_horse_pane ident notice_html)
 
-def pp_os_handle_erde_post req ident is_json =
+def pp_os_handle_horse_post req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
   else
     let prompt =
@@ -3905,63 +3908,50 @@ def pp_os_handle_erde_post req ident is_json =
     let trimmed = bytes_trim prompt in
     if bytes_len trimmed == 0 then
       if is_json then tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "empty_prompt">]))
-      else if req.htmx.is_hx then tcvm_pricklypear_resp_html 400 (pp_os_render_erde_pane ident "<p class=\"err\">Prompt cannot be empty.</p>")
-      else tcvm_pricklypear_resp_html 400 (pp_os_render_erde_page ident "<p class=\"err\">Prompt cannot be empty.</p>")
+      else if req.htmx.is_hx then tcvm_pricklypear_resp_html 400 (pp_os_render_horse_pane ident "<p class=\"err\">Prompt cannot be empty.</p>")
+      else tcvm_pricklypear_resp_html 400 (pp_os_render_horse_page ident "<p class=\"err\">Prompt cannot be empty.</p>")
     else
-      let ns = pp_os_erde_ns ident in
-      let tid = pp_os_erde_active_tid ident.name in
-      let _ = pp_os_erde_autotitle ident.name tid trimmed in
-      let ok = erde_thread_post_user ns tid trimmed in
-      if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
+      let ns = pp_os_horse_ns ident in
+      let tid = pp_os_horse_active_tid ident.name in
+      let _ = pp_os_horse_autotitle ident.name tid trimmed in
+      let ok = horse_thread_post_user ns tid trimmed in
+      if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_horse_thread_json ident))
       else if ok then
-        (if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
-         else tcvm_pricklypear_resp_redirect "/erde")
-      else if req.htmx.is_hx then tcvm_pricklypear_resp_html 500 (pp_os_render_erde_pane ident "<p class=\"err\">CAS write conflict.</p>")
-      else tcvm_pricklypear_resp_html 500 (pp_os_render_erde_page ident "<p class=\"err\">CAS write conflict.</p>")
+        (if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_horse_pane ident "")
+         else tcvm_pricklypear_resp_redirect "/horse")
+      else if req.htmx.is_hx then tcvm_pricklypear_resp_html 500 (pp_os_render_horse_pane ident "<p class=\"err\">CAS write conflict.</p>")
+      else tcvm_pricklypear_resp_html 500 (pp_os_render_horse_page ident "<p class=\"err\">CAS write conflict.</p>")
 
-def pp_os_handle_erde_clear req ident is_json =
+def pp_os_handle_horse_clear req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
   else
-    let tid = pp_os_erde_active_tid ident.name in
-    let _ = erde_thread_clear (pp_os_erde_ns ident) tid in
-    let _ = pp_os_store_save (pp_os_erde_meta_root ident.name tid) [] in
-    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
-    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
-    else tcvm_pricklypear_resp_redirect "/erde"
+    let tid = pp_os_horse_active_tid ident.name in
+    let _ = horse_thread_clear (pp_os_horse_ns ident) tid in
+    let _ = pp_os_store_save (pp_os_horse_meta_root ident.name tid) [] in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_horse_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_horse_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/horse"
 
-def pp_os_handle_erde_stop req ident is_json =
+def pp_os_handle_horse_stop req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
   else
-    let ns = pp_os_erde_ns ident in
-    let tid = pp_os_erde_active_tid ident.name in
-    let _ = erde_thread_set_status ns tid "idle" "Stopped by user" in
+    let ns = pp_os_horse_ns ident in
+    let tid = pp_os_horse_active_tid ident.name in
+    let _ = horse_thread_set_status ns tid "idle" "Stopped by user" in
     let _ = pp_os_store_update (ns ++ "/pending") [] (fn xs -> list_filter (fn x -> x != tid) xs) in
-    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
-    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
-    else tcvm_pricklypear_resp_redirect "/erde"
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_horse_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_horse_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/horse"
 
-def pp_os_handle_erde_new req ident is_json =
+def pp_os_handle_horse_new req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
   else
-    let _ = pp_os_erde_new_sess ident.name in
-    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
-    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
-    else tcvm_pricklypear_resp_redirect "/erde"
+    let _ = pp_os_horse_new_sess ident.name in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_horse_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_horse_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/horse"
 
-def pp_os_handle_erde_select req ident is_json =
-  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
-  else
-    let sid =
-      if is_json then
-        (match json_parse req.body with | <"ok" | doc> -> pp_os_str_or "id" doc (pp_os_str_or "s" doc "") | _ -> "")
-      else pp_os_form_get (pp_os_parse_form req.body) "s"
-    in
-    let _ = pp_os_erde_select_sess ident.name sid in
-    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
-    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
-    else tcvm_pricklypear_resp_redirect "/erde"
-
-def pp_os_handle_erde_delete req ident is_json =
+def pp_os_handle_horse_select req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
   else
     let sid =
@@ -3969,12 +3959,25 @@ def pp_os_handle_erde_delete req ident is_json =
         (match json_parse req.body with | <"ok" | doc> -> pp_os_str_or "id" doc (pp_os_str_or "s" doc "") | _ -> "")
       else pp_os_form_get (pp_os_parse_form req.body) "s"
     in
-    let _ = pp_os_erde_delete_sess ident.name sid in
-    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
-    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "")
-    else tcvm_pricklypear_resp_redirect "/erde"
+    let _ = pp_os_horse_select_sess ident.name sid in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_horse_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_horse_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/horse"
 
-def pp_os_erde_key_env_valid ke =
+def pp_os_handle_horse_delete req ident is_json =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
+  else
+    let sid =
+      if is_json then
+        (match json_parse req.body with | <"ok" | doc> -> pp_os_str_or "id" doc (pp_os_str_or "s" doc "") | _ -> "")
+      else pp_os_form_get (pp_os_parse_form req.body) "s"
+    in
+    let _ = pp_os_horse_delete_sess ident.name sid in
+    if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_horse_thread_json ident))
+    else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_horse_pane ident "")
+    else tcvm_pricklypear_resp_redirect "/horse"
+
+def pp_os_horse_key_env_valid ke =
   if bytes_starts_with "USER:" ke then
     let slot = bytes_slice_from ke 5 in
     let n = bytes_len slot in
@@ -4004,7 +4007,7 @@ def pp_os_erde_key_env_valid ke =
         in
         ok 1
 
-def pp_os_erde_host_is_private h =
+def pp_os_horse_host_is_private h =
   if h == "" || not (bytes_contains h ".") then true
   else if h == "localhost" || pp_os_ends_with ".localhost" h || h == "0.0.0.0" then true
   else if bytes_starts_with "[" h || bytes_starts_with "127." h || bytes_starts_with "10." h
@@ -4018,14 +4021,14 @@ def pp_os_erde_host_is_private h =
      | _ -> true)
   else false
 
-def pp_os_erde_approved_host h =
+def pp_os_horse_approved_host h =
   h == "api.synthetic.new"
   || h == "api.openai.com"
   || h == "api.anthropic.com"
   || h == "openrouter.ai"
   || h == "generativelanguage.googleapis.com"
 
-def pp_os_erde_extract_https_host url =
+def pp_os_horse_extract_https_host url =
   if not (bytes_starts_with "https://" url)
      || pp_os_has_ctrl_or_ws url
      || bytes_contains url "#"
@@ -4046,63 +4049,63 @@ def pp_os_erde_extract_https_host url =
         if not (pp_os_valid_host_str h) || bytes_contains h ":" then <"err" | "invalid_base_url">
         else if port_s != "" && (match bytes_to_int port_s with | <"some" | pn> -> pn < 1 || pn > 65535 | _ -> true) then
           <"err" | "invalid_base_url">
-        else if pp_os_erde_host_is_private h then <"err" | "private_host_forbidden">
+        else if pp_os_horse_host_is_private h then <"err" | "private_host_forbidden">
         else <"ok" | h, port_s>
 
-def pp_os_erde_validate_config ident wire base_url model key_env =
-  if not (pp_os_erde_key_env_valid key_env) then <"err" | "invalid_key_env">
+def pp_os_horse_validate_config ident wire base_url model key_env =
+  if not (pp_os_horse_key_env_valid key_env) then <"err" | "invalid_key_env">
   else if wire == "" || bytes_len wire > 32 || pp_os_has_ctrl_or_ws wire then <"err" | "invalid_wire">
   else if model == "" || bytes_len model > 128 || pp_os_has_ctrl_or_ws model then <"err" | "invalid_model">
   else
-    match pp_os_erde_extract_https_host base_url with
+    match pp_os_horse_extract_https_host base_url with
     | <"err" | e> -> <"err" | e>
     | <"ok" | h, port_s> ->
         if ident.is_admin then <"ok" | h>
-        else if not (pp_os_erde_approved_host h) || (port_s != "" && port_s != "443") then
+        else if not (pp_os_horse_approved_host h) || (port_s != "" && port_s != "443") then
           <"err" | "provider_not_allowed">
         else if not (bytes_starts_with "USER:" key_env)
                 && not (base_url == "https://api.synthetic.new/openai" && key_env == "SYNTHETIC_API_KEY") then
           <"err" | "user_key_required">
         else <"ok" | h>
 
-def pp_os_handle_erde_config req ident is_json =
+def pp_os_handle_horse_config req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json req.htmx.is_hx
   else
-    let ns = pp_os_erde_ns ident in
+    let ns = pp_os_horse_ns ident in
     let <wire, base_url, model, key_env, max_tok, pol> =
       if is_json then
         (match json_parse req.body with
          | <"ok" | doc> ->
-             let mt = match jget_int "max_tokens" doc with | <"some" | n> when n >= 0 -> n | _ -> pp_os_erde_default_max_tokens in
+             let mt = match jget_int "max_tokens" doc with | <"some" | n> when n >= 0 -> n | _ -> pp_os_horse_default_max_tokens in
              <bytes_trim (pp_os_str_or "wire" doc "openai"),
               bytes_trim (pp_os_str_or "base_url" doc "https://api.synthetic.new/openai"),
               bytes_trim (pp_os_str_or "model" doc "syn:large:text"),
               bytes_trim (pp_os_str_or "key_env" doc "SYNTHETIC_API_KEY"),
               mt,
               pp_os_str_or "policy" doc "">
-         | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_erde_default_max_tokens, "">)
+         | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text", "SYNTHETIC_API_KEY", pp_os_horse_default_max_tokens, "">)
       else
         let form = pp_os_parse_form req.body in
-        let mt = match bytes_to_int (pp_os_form_get form "max_tokens") with | <"some" | n> when n >= 0 -> n | _ -> pp_os_erde_default_max_tokens in
+        let mt = match bytes_to_int (pp_os_form_get form "max_tokens") with | <"some" | n> when n >= 0 -> n | _ -> pp_os_horse_default_max_tokens in
         let g = fn k d -> let v = bytes_trim (pp_os_form_get form k) in if v == "" then d else v in
         <g "wire" "openai", g "base_url" "https://api.synthetic.new/openai",
          g "model" "syn:large:text", g "key_env" "SYNTHETIC_API_KEY", mt,
          bytes_trim (pp_os_form_get form "policy")>
     in
-    match pp_os_erde_validate_config ident wire base_url model key_env with
+    match pp_os_horse_validate_config ident wire base_url model key_env with
     | <"err" | reason> ->
         if is_json then
           tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr reason>]))
         else if req.htmx.is_hx then
-          tcvm_pricklypear_resp_html 400 (pp_os_render_erde_pane ident ("<p class=\"err\">Invalid config: " ++ pp_os_html_esc reason ++ "</p>"))
+          tcvm_pricklypear_resp_html 400 (pp_os_render_horse_pane ident ("<p class=\"err\">Invalid config: " ++ pp_os_html_esc reason ++ "</p>"))
         else
-          tcvm_pricklypear_resp_html 400 (pp_os_render_erde_page ident ("<p class=\"err\">Invalid config: " ++ pp_os_html_esc reason ++ "</p>"))
+          tcvm_pricklypear_resp_html 400 (pp_os_render_horse_page ident ("<p class=\"err\">Invalid config: " ++ pp_os_html_esc reason ++ "</p>"))
     | <"ok" | _> ->
-        let _ = erde_thread_set_llm_cfg ns wire base_url model key_env max_tok in
-        let _ = if pol != "" then erde_thread_set_policy ns pol else true in
-        if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
-        else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_erde_pane ident "<p class=\"notice\">Config saved to CAS.</p>")
-        else tcvm_pricklypear_resp_redirect "/erde"
+        let _ = horse_thread_set_llm_cfg ns wire base_url model key_env max_tok in
+        let _ = if pol != "" then horse_thread_set_policy ns pol else true in
+        if is_json then tcvm_pricklypear_resp_json 200 (json_encode (pp_os_horse_thread_json ident))
+        else if req.htmx.is_hx then tcvm_pricklypear_resp_html 200 (pp_os_render_horse_pane ident "<p class=\"notice\">Config saved to CAS.</p>")
+        else tcvm_pricklypear_resp_redirect "/horse"
 
 -- ============================================================================
 -- 6c. Asymmetric X25519 Sealed-Box Per-User Profile Key Vault (`/profile`)
@@ -4253,7 +4256,7 @@ def pp_os_render_profile_page ident notice_html =
           ++ "<form method=\"post\" action=\"/profile/keys/use\" class=\"pp-inline-form\">"
           ++ "<input type=\"hidden\" name=\"slot\" value=\"" ++ pp_os_html_esc slot ++ "\">"
           ++ "<input type=\"hidden\" name=\"provider\" value=\"" ++ pp_os_html_esc prov ++ "\">"
-          ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Use in Erde</button></form> "
+          ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Use in Horse</button></form> "
           ++ "<form method=\"post\" action=\"/profile/keys/delete\" class=\"pp-inline-form\">"
           ++ "<input type=\"hidden\" name=\"slot\" value=\"" ++ pp_os_html_esc slot ++ "\">"
           ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Revoke</button></form>"
@@ -4263,13 +4266,13 @@ def pp_os_render_profile_page ident notice_html =
     let table_html =
       if idx == [] then "<p class=\"empty\">No keys deployed yet. Add a provider key below — it is sealed with X25519 + ChaCha20-Poly1305 before storage.</p>"
       else
-        "<table><thead><tr><th>Slot</th><th>Provider</th><th>Masked</th><th>Fingerprint</th><th>Erde Key Ref</th><th>Actions</th></tr></thead><tbody>"
+        "<table><thead><tr><th>Slot</th><th>Provider</th><th>Masked</th><th>Fingerprint</th><th>Horse Key Ref</th><th>Actions</th></tr></thead><tbody>"
         ++ bytes_join "" (list_map mk_row idx) ++ "</tbody></table>"
     in
     let body =
       "<h1>Profile &amp; Sealed API Keys</h1>"
       ++ "<p>Keys are sealed in the web VM with <strong>ephemeral X25519 + RFC 8439 ChaCha20-Poly1305</strong> bound to your username &amp; slot (<code>AAD</code>). "
-      ++ "The web server holds <strong>only the public key</strong> and can never decrypt stored keys; only the isolated <code>pricklypear-worker</code> process can unseal them into Law-2 <code>$VAULT</code> memory during your Erde turn.</p>"
+      ++ "The web server holds <strong>only the public key</strong> and can never decrypt stored keys; only the isolated <code>pricklypear-worker</code> process can unseal them into Law-2 <code>$VAULT</code> memory during your Horse turn.</p>"
       ++ "<p><span class=\"badge\">user: " ++ pp_os_html_esc ident.name ++ "</span> " ++ pub_badge ++ "</p>"
       ++ notice_html
       ++ "<div class=\"card\"><h2>Deploy or Rotate a Provider Key</h2>"
@@ -4298,7 +4301,7 @@ def pp_os_render_profile_page ident notice_html =
     pp_os_page_at "/profile" "Profile & Keys" ident body
 
 def pp_os_activate_provider_key ident slot prov =
-  let ns = pp_os_erde_ns ident in
+  let ns = pp_os_horse_ns ident in
   let clean_slot = ascii_lower (bytes_trim slot) in
   let clean_prov = ascii_lower (bytes_trim prov) in
   let <wire, base_url, model> =
@@ -4308,7 +4311,7 @@ def pp_os_activate_provider_key ident slot prov =
     | "openrouter" -> <"openai", "https://openrouter.ai/api", "anthropic/claude-sonnet-4">
     | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text">
   in
-  erde_thread_set_llm_cfg ns wire base_url model ("USER:" ++ clean_slot) pp_os_erde_default_max_tokens
+  horse_thread_set_llm_cfg ns wire base_url model ("USER:" ++ clean_slot) pp_os_horse_default_max_tokens
 
 def pp_os_handle_profile_put req ident is_json =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" is_json false
@@ -4324,7 +4327,7 @@ def pp_os_handle_profile_put req ident is_json =
     in
     match pp_os_vault_put_key ident.name slot prov secret with
     | <"ok" | meta> ->
-        let cur_cfg = erde_thread_get_llm_cfg (pp_os_erde_ns ident) in
+        let cur_cfg = horse_thread_get_llm_cfg (pp_os_horse_ns ident) in
         let cur_ke = match cur_cfg with | <"llm_cfg" | _, _, _, ke, _> -> ke | _ -> "" in
         let _ =
           if not (bytes_starts_with "USER:" cur_ke) then
@@ -4368,7 +4371,7 @@ def pp_os_handle_profile_use req ident =
     if not (pp_os_vault_slot_valid slot) then
       tcvm_pricklypear_resp_html 400 (pp_os_render_profile_page ident "<p class=\"err\">Invalid slot.</p>")
     else
-      let ns = pp_os_erde_ns ident in
+      let ns = pp_os_horse_ns ident in
       let <wire, base_url, model> =
         match prov with
         | "anthropic" -> <"anthropic", "https://api.anthropic.com", "claude-sonnet-4-20250514">
@@ -4376,8 +4379,8 @@ def pp_os_handle_profile_use req ident =
         | "openrouter" -> <"openai", "https://openrouter.ai/api", "anthropic/claude-sonnet-4">
         | _ -> <"openai", "https://api.synthetic.new/openai", "syn:large:text">
       in
-      let _ = erde_thread_set_llm_cfg ns wire base_url model ("USER:" ++ slot) pp_os_erde_default_max_tokens in
-      tcvm_pricklypear_resp_redirect "/erde"
+      let _ = horse_thread_set_llm_cfg ns wire base_url model ("USER:" ++ slot) pp_os_horse_default_max_tokens in
+      tcvm_pricklypear_resp_redirect "/horse"
 
 -- ============================================================================
 -- 6c. CAS Feedback & Bug Store (backed by `pkg/pp_bugs` at `data/bugs/index`),
@@ -4430,7 +4433,7 @@ def pp_os_fb_filter items app_f status_f verdict_f =
 -- Every app install targets a native CAS branch (`branch/<owner>/<name>`):
 --   * `system/main`      -> global default (minimal untouched plain install)
 --   * `system/showcase`  -> opt-in child of `system/main` (incubating apps + review drawer)
---   * `<user>/personal`  -> per-user child of `system/main` (personal & Erde apps)
+--   * `<user>/personal`  -> per-user child of `system/main` (personal & Horse apps)
 -- App manifests live in `manifest.defs` under `app:<slug>` (or tombstone `{"disabled":true}`).
 -- Shell extensions live in `manifest.defs` under `ext:<name>` (`review_drawer`, `feedback_widget`).
 
@@ -4650,7 +4653,7 @@ export def pp_os_default_main_apps =
   [
     { slug = "notes"; name = "Notes"; subtitle = "Roam Outliner & CAS Markdown"; url = "/notes"; desktop = "Workspace"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "sync"; name = "Sync"; subtitle = "Merkle Sync, Promote & Time-Travel"; url = "/sync"; desktop = "System"; order = 15; kind = "builtin"; checklist = []; source_branch = "system/main" };
-    { slug = "erde"; name = "Erde"; subtitle = "Self-Editing Workspace Agent"; url = "/erde"; desktop = "Workspace"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" };
+    { slug = "horse"; name = "Horse"; subtitle = "Self-Editing Workspace Agent"; url = "/horse"; desktop = "Workspace"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "browser"; name = "Browser"; subtitle = "Smalltalk Image & Docs Browser"; url = "/browser"; desktop = "Workspace"; order = 35; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "repl"; name = "Live REPL"; subtitle = "In-VM Tuna Compiler"; url = "/repl"; desktop = "Workspace"; order = 40; kind = "builtin"; checklist = []; source_branch = "system/main" };
     { slug = "os"; name = "OS Console"; subtitle = "Live VM & Loaded Packages"; url = "/os"; desktop = "System"; order = 10; kind = "builtin"; checklist = []; source_branch = "system/main" };
@@ -4690,6 +4693,25 @@ def pp_os_ensure_system_main_seeded _ =
                 { kind = "def"; key = "app:sync"; value = pp_os_app_def_encode s_app } in
               let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
                 { kind = "def"; key = "meta:seeded_sync_v1"; value = "1" } in
+              <>
+        in
+        let _ =
+          match kv_get "meta:migrated_horse_v1" m.defs with
+          | <"some" | _> -> <>
+          | _ ->
+              let bref = <"ref" | "system", "main"> in
+              let h_app = { slug = "horse"; name = "Horse"; subtitle = "Self-Editing Workspace Agent"; url = "/horse"; desktop = "Workspace"; order = 20; kind = "builtin"; checklist = []; source_branch = "system/main" } in
+              let _ =
+                match kv_get "app:erde" m.defs with
+                | <"some" | _> ->
+                    tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                      { kind = "def"; key = "app:erde"; value = "{\"disabled\":true}" }
+                | _ -> <"ok" | "">
+              in
+              let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                { kind = "def"; key = "app:horse"; value = pp_os_app_def_encode h_app } in
+              let _ = tcvm_pricklypear_branch_put_override pp_os_sys_admin_ident bref ""
+                { kind = "def"; key = "meta:migrated_horse_v1"; value = "1" } in
               <>
         in
         <"ok" | "already_seeded">
@@ -5814,7 +5836,7 @@ def pp_os_render_factory_bar _ =
   "<div class=\"card\" style=\"margin-bottom:.85rem;padding:.6rem .85rem;font-size:.82rem;display:flex;gap:.75rem;flex-wrap:wrap;align-items:center\">"
   ++ "<strong>Factory</strong>"
   ++ "<span>base: " ++ sha_txt ++ "</span>"
-  ++ "<span>Erde lanes: " ++ int_to_bytes (list_len l.lanes) ++ " (in-flight: " ++ int_to_bytes (list_len l.in_flight) ++ "/" ++ int_to_bytes l.max_par ++ ")</span>"
+  ++ "<span>Horse lanes: " ++ int_to_bytes (list_len l.lanes) ++ " (in-flight: " ++ int_to_bytes (list_len l.in_flight) ++ "/" ++ int_to_bytes l.max_par ++ ")</span>"
   ++ "<span class=\"badge\">" ++ mode_txt ++ "</span>"
   ++ cp_txt ++ "</div>"
 
@@ -5898,7 +5920,7 @@ def pp_os_render_feedback_pane req ident notice_html =
     ++ "<span class=\"muted\" style=\"margin-left:.5rem\">App:</span>"
     ++ mk_filt "/feedback?app=notes" "notes" (app_f == "notes")
     ++ mk_filt "/feedback?app=drive" "drive" (app_f == "drive")
-    ++ mk_filt "/feedback?app=erde" "erde" (app_f == "erde")
+    ++ mk_filt "/feedback?app=horse" "horse" (app_f == "horse")
     ++ mk_filt "/feedback?app=office" "office" (app_f == "office")
     ++ mk_filt "/feedback?app=forge" "forge" (app_f == "forge")
     ++ mk_filt "/feedback?app=mail" "mail" (app_f == "mail")
@@ -6312,7 +6334,7 @@ def pp_os_filmstrip_showcase_js =
     "    var panes = [];";
     "    if (!hasReview && i === 0) {";
     "      var nApp = apps.find(function(a){ return a.slug === 'notes'; });";
-    "      var eApp = apps.find(function(a){ return a.slug === 'erde'; });";
+    "      var eApp = apps.find(function(a){ return a.slug === 'horse'; });";
     "      if (nApp && eApp) { panes = [makePaneRec(nApp, 'half'), makePaneRec(eApp, 'half')]; }";
     "      else if (apps[0]) { panes = [makePaneRec(apps[0], 'full')]; }";
     "    } else if (apps[0]) {";
@@ -6530,11 +6552,11 @@ def pp_os_filmstrip_showcase_js =
     "    if (d.focusSlug === slug) d.focusSlug = (d.panes[Math.max(0, i-1)] && d.panes[Math.max(0, i-1)].slug) || '';";
     "    renderAll(false);";
     "  }";
-    "  function toggleErde(){";
-    "    var d = curDesk(); var ex = d.panes.find(function(p){ return p.slug === 'erde'; });";
-    "    if (ex && d.panes.length > 1) { ex.pinned = false; closePane('erde'); return; }";
+    "  function toggleHorse(){";
+    "    var d = curDesk(); var ex = d.panes.find(function(p){ return p.slug === 'horse'; });";
+    "    if (ex && d.panes.length > 1) { ex.pinned = false; closePane('horse'); return; }";
     "    if (d.panes.length === 1 && d.panes[0].width === 'full') d.panes[0].width = 'half';";
-    "    openOrFocus('erde', 'half');";
+    "    openOrFocus('horse', 'half');";
     "  }";
     "  function addDesktop(){";
     "    if (desktops.length >= 9) return;";
@@ -6673,7 +6695,7 @@ def pp_os_filmstrip_showcase_js =
     "    catalog.forEach(function(a){ out.push({kind:'App', label:'Open ' + a.name, sub:a.url + ' — ' + (a.subtitle||''), run:function(){ openOrFocus(a.slug); }}); });";
     "    desktops.forEach(function(d, i){ out.push({kind:'Desktop', label:'Switch to Desktop ' + (i+1) + ': ' + d.name, sub:d.panes.length + ' open pane(s)', run:function(){ curDeskIdx = i; renderAll(true); }}); });";
     "    out.push({kind:'Desktop', label:'Create New Virtual Desktop', sub:'Add workspace ' + (desktops.length+1), run:addDesktop});";
-    "    out.push({kind:'Agent', label:'Toggle Erde Agent Pane (Alt+E)', sub:'Open /erde side-by-side in Filmstrip', run:toggleErde});";
+    "    out.push({kind:'Agent', label:'Toggle Horse Agent Pane (Alt+H)', sub:'Open /horse side-by-side in Filmstrip', run:toggleHorse});";
     "    out.push({kind:'Window', label:'Expand Focused Pane Full Width (Alt+M)', sub:'100% strip width', run:function(){ var p=curPane(); if(p) setPaneWidth(p.slug,'full'); }});";
     "    out.push({kind:'Window', label:'Half Width Focused Pane (1/2)', sub:'50% split width', run:function(){ var p=curPane(); if(p) setPaneWidth(p.slug,'half'); }});";
     "    out.push({kind:'Window', label:'Third Width Focused Pane (1/3)', sub:'33% sidecar width', run:function(){ var p=curPane(); if(p) setPaneWidth(p.slug,'third'); }});";
@@ -6703,8 +6725,8 @@ def pp_os_filmstrip_showcase_js =
     "  function renderAll(scrollToFocus){ renderRail(); renderTopTabs(); renderStage(scrollToFocus); renderPanel(); }";
     "  var railBtn = document.getElementById('fs-toggle-rail'); if (railBtn) railBtn.onclick = function(){ railCollapsed = !railCollapsed; renderRail(); };";
     "  var panelBtn = document.getElementById('fs-toggle-panel'); if (panelBtn) panelBtn.onclick = function(){ panelOpen = !panelOpen; renderPanel(); };";
-    "  var erdeBtn = document.getElementById('fs-toggle-erde'); if (erdeBtn) erdeBtn.onclick = toggleErde;";
-    "  var railErde = document.getElementById('fs-rail-erde'); if (railErde) railErde.onclick = toggleErde;";
+    "  var horseBtn = document.getElementById('fs-toggle-horse'); if (horseBtn) horseBtn.onclick = toggleHorse;";
+    "  var railHorse = document.getElementById('fs-rail-horse'); if (railHorse) railHorse.onclick = toggleHorse;";
     "  var railFb = document.getElementById('fs-rail-fb'); if (railFb) railFb.onclick = function(){ panelOpen = !panelOpen; renderPanel(); };";
     "  var openFbBtn = document.getElementById('fs-open-feedback'); if (openFbBtn) openFbBtn.onclick = function(){ if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback(); };";
     "  var railFbPop = document.getElementById('fs-rail-feedback'); if (railFbPop) railFbPop.onclick = function(){ if (typeof window.__ppToggleFeedback === 'function') window.__ppToggleFeedback(); };";
@@ -6817,7 +6839,7 @@ def pp_os_filmstrip_showcase_js =
     "    if (e.altKey && !e.shiftKey && dn >= 1) { var ai = dn - 1; var d = curDesk(); var list = d.apps.length ? d.apps : d.panes.map(function(p){ return appInfo(p.slug); }); if (ai < list.length) { e.preventDefault(); openOrFocus(list[ai].slug); } return; }";
     "    if (hasReview && e.altKey && (e.key === 'p' || e.key === 'P')) { e.preventDefault(); panelOpen = !panelOpen; renderPanel(); }";
     "    else if (e.altKey && (e.key === 'r' || e.key === 'R')) { e.preventDefault(); railCollapsed = !railCollapsed; renderRail(); }";
-    "    else if (e.altKey && (e.key === 'e' || e.key === 'E')) { e.preventDefault(); toggleErde(); }";
+    "    else if (e.altKey && (e.key === 'h' || e.key === 'H' || e.key === 'e' || e.key === 'E')) { e.preventDefault(); toggleHorse(); }";
     "    else if (e.altKey && (e.key === 'm' || e.key === 'M')) { e.preventDefault(); var p = curPane(); if (p) toggleExpand(p.slug); }";
     "    else if (e.altKey && (e.key === 'c' || e.key === 'C')) { e.preventDefault(); var p2 = curPane(); if (p2) setPaneWidth(p2.slug, p2.width==='collapsed'?'restore':'collapsed'); }";
     "  }";
@@ -7043,7 +7065,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ "<div class=\"fs-top-right\">"
   ++ branch_control
   ++ pp_os_theme_select_html
-  ++ "<button type=\"button\" id=\"fs-toggle-erde\" class=\"pp-btn-ghost\" title=\"Toggle Erde Agent Pane (Alt+E)\">Erde</button>"
+  ++ "<button type=\"button\" id=\"fs-toggle-horse\" class=\"pp-btn-ghost\" title=\"Toggle Horse Agent Pane (Alt+H)\">Horse</button>"
   ++ review_btn
   ++ (if ident.is_admin then "<a class=\"pp-btn-ghost\" href=\"/users\" title=\"Manage users and invitations\">Users</a>" else "")
   ++ "<a class=\"badge pp-btn-ghost\" href=\"/profile\" title=\"Manage your profile and sealed API keys\">" ++ pp_os_html_esc who ++ " · API Keys</a>"
@@ -7055,7 +7077,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ "<div class=\"fs-rail-sec\" data-sec=\"open\"><div class=\"fs-rail-hdr\"><button type=\"button\" class=\"fs-rail-toggle\" aria-expanded=\"true\"><span class=\"fs-rail-chev\">▾</span><span>Open Panes</span><span id=\"fs-cnt-open\" class=\"fs-rail-scnt\">0</span></button></div><div id=\"fs-rail-open\" class=\"fs-rail-body\"></div></div>"
   ++ "<div class=\"fs-rail-sec\" data-sec=\"apps\"><div class=\"fs-rail-hdr\"><button type=\"button\" class=\"fs-rail-toggle\" aria-expanded=\"true\"><span class=\"fs-rail-chev\">▾</span><span>Apps</span><span id=\"fs-cnt-apps\" class=\"fs-rail-scnt\">0</span></button></div><div id=\"fs-rail-apps\" class=\"fs-rail-body\"></div></div>"
   ++ "<div class=\"fs-rail-foot\">"
-  ++ "<button type=\"button\" id=\"fs-rail-erde\" class=\"fs-rail-item\"><span class=\"fs-rnum\">E</span><span class=\"fs-rlbl\">Erde Agent Pane</span></button>"
+  ++ "<button type=\"button\" id=\"fs-rail-horse\" class=\"fs-rail-item\"><span class=\"fs-rnum\">H</span><span class=\"fs-rlbl\">Horse Agent Pane</span></button>"
   ++ rail_fb_btn
   ++ "<button type=\"button\" id=\"fs-rail-pal\" class=\"fs-rail-item\"><span class=\"fs-rnum\">⌘</span><span class=\"fs-rlbl\">Commands (Ctrl+K)</span></button>"
   ++ "</div></nav>"
@@ -7065,7 +7087,7 @@ def pp_os_render_filmstrip_shell req ident prefer_showcase =
   ++ review_panel
   ++ "</div>"
   ++ "<div id=\"fs-palette-wrap\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Command Palette\">"
-  ++ "<div class=\"fs-palette\"><input id=\"fs-palette-input\" placeholder=\"Jump to app, switch virtual desktop, resize pane, toggle Erde…\"><div id=\"fs-palette-list\"></div></div>"
+  ++ "<div class=\"fs-palette\"><input id=\"fs-palette-input\" placeholder=\"Jump to app, switch virtual desktop, resize pane, toggle Horse…\"><div id=\"fs-palette-list\"></div></div>"
   ++ "</div>"
   ++ "<script id=\"fs-shell-data\" type=\"application/json\">" ++ safe_payload ++ "</script>"
   ++ "<script src=\"/static/theme.js\" defer></script>"
@@ -7103,7 +7125,7 @@ def pp_os_render_welcome_page ident =
   let signup_card =
     if signups_on then
       "<div class=\"card\" style=\"border-color:#238636\"><h2>Create Free Account</h2>"
-      ++ "<p class=\"muted\">Spin up an isolated workspace with your own Roam notes, Merkle Drive (storage-capped on shared cloud), Erde studio, and 1-command export to your own server anytime.</p>"
+      ++ "<p class=\"muted\">Spin up an isolated workspace with your own Roam notes, Merkle Drive (storage-capped on shared cloud), Horse studio, and 1-command export to your own server anytime.</p>"
       ++ "<p><a class=\"badge\" style=\"padding:.45rem .85rem;background:#238636;color:#fff;border-color:#2ea043\" href=\"/signup\">Sign Up Free →</a></p>"
       ++ "<p class=\"muted\" style=\"margin-top:.6rem\">Have an invite token? <a href=\"/invites/redeem\">Redeem invite →</a></p></div>"
     else
@@ -7121,7 +7143,7 @@ def pp_os_render_welcome_page ident =
     ++ "Your outlines, Drive files, live Tuna web apps, and AI agent threads all live in one content-addressed tree store — with capability-separated keys and 1-command sovereign graduation.</p>"
     ++ "<div class=\"grid\" style=\"margin-top:1rem\">"
     ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Roam Outliner</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Rose-tree notes, folding, TODOs, tags, and immutable CAS history.</p></div>"
-    ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Self-Extending Apps</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Ask Erde to build a live app or write Tuna in the REPL — mounted instantly at <code>/live/&lt;you&gt;/&lt;app&gt;</code>.</p></div>"
+    ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Self-Extending Apps</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Ask Horse to build a live app or write Tuna in the REPL — mounted instantly at <code>/live/&lt;you&gt;/&lt;app&gt;</code>.</p></div>"
     ++ "<div style=\"background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:.85rem\"><strong>Fork Your Own Server</strong><p class=\"muted\" style=\"margin:.3rem 0 0\">Start here or self-host in one command. Pull your whole computer offline anytime with <code>pp-drive</code> + <code>pp-sync graduate</code>.</p></div>"
     ++ "</div></div>"
     ++ "<div class=\"grid\">"
@@ -7228,7 +7250,7 @@ def pp_os_studio_js =
     "      var r = await fetch('/api/live'); var d = await r.json();";
     "      var apps = (d && d.apps) || [];";
     "      if (!apps.length) {";
-    "        appsBox.innerHTML = '<h2>Your Live Self-Built Apps</h2><p class=\"empty\">No live apps compiled yet. Ask Erde on the right to build one (for example: \"Build a habit tracker app\") and it will appear here immediately.</p>';";
+    "        appsBox.innerHTML = '<h2>Your Live Self-Built Apps</h2><p class=\"empty\">No live apps compiled yet. Ask Horse on the right to build one (for example: \"Build a habit tracker app\") and it will appear here immediately.</p>';";
     "        return;";
     "      }";
     "      appsBox.innerHTML = '<h2>Your Live Self-Built Apps</h2><div class=\"grid\">' + apps.map(function(a){";
@@ -7244,7 +7266,7 @@ def pp_os_studio_js =
     "    var stText = (th && th.status_text) || '';";
     "    statusEl.textContent = st === 'idle' ? 'Ready' : (st + (stText ? ' · ' + stText : ''));";
     "    if (!msgs.length) {";
-    "      chatEl.innerHTML = '<div class=\"st-msg assistant\"><span class=\"st-msg-role\">erde</span>Welcome to Pricklypear — an OS that can edit itself.\\n\\nWhat do you want to create? I can write structured notes in /notes, or compile and verify a new live web app mounted right at /live/' + esc(cfg.user || 'admin') + '/&lt;app&gt;.</div>';";
+    "      chatEl.innerHTML = '<div class=\"st-msg assistant\"><span class=\"st-msg-role\">horse</span>Welcome to Pricklypear — an OS that can edit itself.\\n\\nWhat do you want to create? I can write structured notes in /notes, or compile and verify a new live web app mounted right at /live/' + esc(cfg.user || 'admin') + '/&lt;app&gt;.</div>';";
     "    } else {";
     "      var html = msgs.map(function(m){";
     "        var role = m.role === 'user' ? 'user' : 'assistant';";
@@ -7268,7 +7290,7 @@ def pp_os_studio_js =
     "    }";
     "  }";
     "  async function refreshThread(){";
-    "    try { var r = await fetch('/api/erde/thread'); if (r.ok) renderThread(await r.json()); } catch(e) {}";
+    "    try { var r = await fetch('/api/horse/thread'); if (r.ok) renderThread(await r.json()); } catch(e) {}";
     "  }";
     "  function csrfHeaders(){";
     "    var h = {'Content-Type':'application/json'};";
@@ -7281,7 +7303,7 @@ def pp_os_studio_js =
     "    if (!txt) return;";
     "    sendBtn.disabled = true; statusEl.textContent = 'Queueing...';";
     "    try {";
-    "      var r = await fetch('/api/erde/post', { method:'POST', headers: csrfHeaders(), body: JSON.stringify({prompt: txt}) });";
+    "      var r = await fetch('/api/horse/post', { method:'POST', headers: csrfHeaders(), body: JSON.stringify({prompt: txt}) });";
     "      var d = await r.json();";
     "      if (r.ok) { promptEl.value = ''; renderThread(d); }";
     "      else statusEl.textContent = 'Error: ' + (d.error || r.status);";
@@ -7291,7 +7313,7 @@ def pp_os_studio_js =
     "  sendBtn.addEventListener('click', sendPrompt);";
     "  promptEl.addEventListener('keydown', function(e){ if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); sendPrompt(); } });";
     "  clearBtn.addEventListener('click', async function(){";
-    "    await fetch('/api/erde/clear', { method:'POST', headers: csrfHeaders(), body:'{}' });";
+    "    await fetch('/api/horse/clear', { method:'POST', headers: csrfHeaders(), body:'{}' });";
     "    refreshThread();";
     "  });";
     "  document.querySelectorAll('.st-chip').forEach(function(c){";
@@ -7305,8 +7327,8 @@ def pp_os_render_studio_home ident =
   let cfg_json = json_encode (jobj [<"user", jstr ident.name>; <"is_admin", jbool ident.is_admin>]) in
   let safe_cfg = bytes_replace "<" "\\u003c" cfg_json in
   let vault_keys = pp_os_vault_load_index ident.name in
-  let erde_cfg = erde_thread_get_llm_cfg (pp_os_erde_ns ident) in
-  let cur_ke = match erde_cfg with | <"llm_cfg" | _, _, _, ke, _> -> ke | _ -> "" in
+  let horse_cfg = horse_thread_get_llm_cfg (pp_os_horse_ns ident) in
+  let cur_ke = match horse_cfg with | <"llm_cfg" | _, _, _, ke, _> -> ke | _ -> "" in
   let key_banner =
     if vault_keys == [] && not (bytes_starts_with "USER:" cur_ke) then
       "<div class=\"st-banner\">No personal LLM key sealed yet — add one at <a href=\"/profile\">Profile &amp; Keys</a> (X25519 encrypted; web server never sees it), or configure <code>TCVM_VAULT_*</code> in <code>.env</code>.</div>"
@@ -7331,10 +7353,10 @@ def pp_os_render_studio_home ident =
   ++ "<iframe id=\"st-frame\" class=\"st-frame\" src=\"/notes\" title=\"Workspace Canvas\"></iframe>"
   ++ "<div id=\"st-apps-list\" class=\"st-apps-list\"></div>"
   ++ "</section>"
-  ++ "<aside class=\"st-pane\" aria-label=\"Erde Self-Editing Agent\">"
+  ++ "<aside class=\"st-pane\" aria-label=\"Horse Self-Editing Agent\">"
   ++ "<div class=\"st-agent-head\">"
-  ++ "<h1>Erde · Self-Editing Workspace Agent</h1>"
-  ++ "<p>Ask Erde to organize your Roam notes or compile a new live web app at <code>/live/" ++ pp_os_html_esc ident.name ++ "/&lt;app&gt;</code>.</p>"
+  ++ "<h1>Horse · Self-Editing Workspace Agent</h1>"
+  ++ "<p>Ask Horse to organize your Roam notes or compile a new live web app at <code>/live/" ++ pp_os_html_esc ident.name ++ "/&lt;app&gt;</code>.</p>"
   ++ "</div>"
   ++ key_banner
   ++ "<div class=\"st-chips\">"
@@ -7349,7 +7371,7 @@ def pp_os_render_studio_home ident =
   ++ "<div class=\"st-compose-row\">"
   ++ "<span id=\"st-status\" class=\"st-status\">Ready</span>"
   ++ "<div><button type=\"button\" id=\"st-clear\" class=\"pp-btn-ghost\">Clear</button> "
-  ++ "<button type=\"button\" id=\"st-send\">Send to Erde</button></div>"
+  ++ "<button type=\"button\" id=\"st-send\">Send to Horse</button></div>"
   ++ "</div></div>"
   ++ "</aside>"
   ++ "</div>"
@@ -7440,7 +7462,7 @@ def pp_os_render_signup_page ident notice_html =
     else
       "<div style=\"max-width:500px;margin:2rem auto\"><div class=\"card\">"
       ++ "<h1>Create Free Account</h1>"
-      ++ "<p class=\"muted\">Get an isolated Roam outliner, Merkle Drive (storage-capped on shared cloud), Erde Studio (BYOK sealed vault), and 1-command sovereign export anytime.</p>"
+      ++ "<p class=\"muted\">Get an isolated Roam outliner, Merkle Drive (storage-capped on shared cloud), Horse Studio (BYOK sealed vault), and 1-command sovereign export anytime.</p>"
       ++ notice_html
       ++ "<form method=\"post\" action=\"/signup\">"
       ++ "<div style=\"display:none\" aria-hidden=\"true\"><label>Website<input name=\"website\" tabindex=\"-1\" autocomplete=\"off\"></label></div>"
@@ -7525,7 +7547,7 @@ def pp_os_render_users_page ident meta_csrf notice_html =
     in
     let body =
       "<h1>Users &amp; Invitations</h1>"
-      ++ "<p>Pricklypear is multi-user out of the box. Every user gets their own isolated <code>/notes</code> graph, <code>&lt;user&gt;/personal</code> code branch, <code>/live/&lt;user&gt;/*</code> apps, Erde thread, and X25519 sealed key vault.</p>"
+      ++ "<p>Pricklypear is multi-user out of the box. Every user gets their own isolated <code>/notes</code> graph, <code>&lt;user&gt;/personal</code> code branch, <code>/live/&lt;user&gt;/*</code> apps, Horse thread, and X25519 sealed key vault.</p>"
       ++ notice_html
       ++ "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Public Signups &amp; Abuse Guardrails</h2>"
       ++ "<p>Current status: " ++ su_badge ++ " · Registered: <strong>" ++ int_to_bytes (list_len ids) ++ "</strong></p>"
@@ -7608,7 +7630,7 @@ def pp_os_render_redeem_page req ident =
   let body =
     "<div style=\"max-width:480px;margin:2rem auto\"><div class=\"card\">"
     ++ "<h1>Redeem Invitation</h1>"
-    ++ "<p class=\"muted\">Create your personal Pricklypear account with an isolated notes graph, live apps, and Erde agent.</p>"
+    ++ "<p class=\"muted\">Create your personal Pricklypear account with an isolated notes graph, live apps, and Horse agent.</p>"
     ++ "<form method=\"post\" action=\"/invites/redeem\">"
     ++ "<label>Invite Token<input name=\"token\" required value=\"" ++ pp_os_html_esc pre_tok ++ "\"></label>"
     ++ "<label>Choose Username<input name=\"username\" required placeholder=\"alice\" autocomplete=\"username\"></label>"
@@ -8443,7 +8465,7 @@ def pp_os_sync_js =
     "  function renderApps(panel){";
     "    var box = document.getElementById('sync-tt-wrap'); if (!box) return;";
     "    var apps = panel.apps || [];";
-    "    if (!apps.length) { box.innerHTML = '<p class=\"empty\">No TEA live apps yet. Ask Erde in Studio to build a to-do app and it will appear here automatically with CAS time-travel &amp; 3-way merge.</p>'; return; }";
+    "    if (!apps.length) { box.innerHTML = '<p class=\"empty\">No TEA live apps yet. Ask Horse in Studio to build a to-do app and it will appear here automatically with CAS time-travel &amp; 3-way merge.</p>'; return; }";
     "    if (!state.selectedApp || !apps.some(function(a){ return a.app === state.selectedApp; })) {";
     "      var divApp = apps.find(function(a){ return a.diverged; });";
     "      state.selectedApp = divApp ? divApp.app : apps[0].app;";
@@ -9376,26 +9398,26 @@ def pp_os_rpc_dispatch id_val method params ident =
         (match pp_os_clear_patch ident target with
          | <"ok" | cleared> -> pp_os_rpc_ok id_val (jobj [<"ok", jbool true>; <"cleared", jstr cleared>])
          | <"err" | e> -> pp_os_rpc_err id_val (-32602) e)
-  | "erde.thread" ->
+  | "horse.thread" | "erde.thread" ->
       if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
-      else pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
-  | "erde.post" ->
+      else pp_os_rpc_ok id_val (pp_os_horse_thread_json ident)
+  | "horse.post" | "erde.post" ->
       if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
       else
         let prompt = bytes_trim (pp_os_str_or "prompt" params "") in
         if bytes_len prompt == 0 then pp_os_rpc_err id_val (-32602) "empty prompt"
         else
-          let tid = pp_os_erde_active_tid ident.name in
-          let _ = pp_os_erde_autotitle ident.name tid prompt in
-          let _ = erde_thread_post_user (pp_os_erde_ns ident) tid prompt in
-          pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
-  | "erde.clear" ->
+          let tid = pp_os_horse_active_tid ident.name in
+          let _ = pp_os_horse_autotitle ident.name tid prompt in
+          let _ = horse_thread_post_user (pp_os_horse_ns ident) tid prompt in
+          pp_os_rpc_ok id_val (pp_os_horse_thread_json ident)
+  | "horse.clear" | "erde.clear" ->
       if ident.id == "" then pp_os_rpc_err id_val (-32001) "unauthorized"
       else
-        let tid = pp_os_erde_active_tid ident.name in
-        let _ = erde_thread_clear (pp_os_erde_ns ident) tid in
-        let _ = pp_os_store_save (pp_os_erde_meta_root ident.name tid) [] in
-        pp_os_rpc_ok id_val (pp_os_erde_thread_json ident)
+        let tid = pp_os_horse_active_tid ident.name in
+        let _ = horse_thread_clear (pp_os_horse_ns ident) tid in
+        let _ = pp_os_store_save (pp_os_horse_meta_root ident.name tid) [] in
+        pp_os_rpc_ok id_val (pp_os_horse_thread_json ident)
   | "branch.put" -> pp_os_rpc_branch_put id_val params ident
   | "branch.lookup" -> pp_os_rpc_branch_lookup id_val params ident
   | "branches.list" ->
@@ -10467,44 +10489,47 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_api_drive_reachable_blobs req ident
   | path == "/erde" && (meth == "GET" || meth == "HEAD") ->
       let qs = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "s"))) in
-      let _ = if ident.id != "" && qs != "" then pp_os_erde_select_sess ident.name qs else "" in
-      tcvm_pricklypear_resp_html 200 (pp_os_render_erde_page ident "")
-  | path == "/erde/stream" && (meth == "GET" || meth == "HEAD") ->
-      pp_os_handle_erde_stream req ident
-  | path == "/erde/new" && meth == "POST" ->
-      pp_os_handle_erde_new req ident false
-  | path == "/erde/select" && meth == "POST" ->
-      pp_os_handle_erde_select req ident false
-  | path == "/erde/delete" && meth == "POST" ->
-      pp_os_handle_erde_delete req ident false
-  | path == "/erde/post" && meth == "POST" ->
-      pp_os_handle_erde_post req ident false
-  | path == "/erde/clear" && meth == "POST" ->
-      pp_os_handle_erde_clear req ident false
-  | path == "/erde/stop" && meth == "POST" ->
-      pp_os_handle_erde_stop req ident false
-  | path == "/erde/config" && meth == "POST" ->
-      pp_os_handle_erde_config req ident false
-  | path == "/api/erde/thread" && (meth == "GET" || meth == "HEAD") ->
+      tcvm_pricklypear_resp_redirect (if qs != "" then "/horse?s=" ++ qs else "/horse")
+  | path == "/horse" && (meth == "GET" || meth == "HEAD") ->
+      let qs = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "s"))) in
+      let _ = if ident.id != "" && qs != "" then pp_os_horse_select_sess ident.name qs else "" in
+      tcvm_pricklypear_resp_html 200 (pp_os_render_horse_page ident "")
+  | (path == "/horse/stream" || path == "/erde/stream") && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_horse_stream req ident
+  | (path == "/horse/new" || path == "/erde/new") && meth == "POST" ->
+      pp_os_handle_horse_new req ident false
+  | (path == "/horse/select" || path == "/erde/select") && meth == "POST" ->
+      pp_os_handle_horse_select req ident false
+  | (path == "/horse/delete" || path == "/erde/delete") && meth == "POST" ->
+      pp_os_handle_horse_delete req ident false
+  | (path == "/horse/post" || path == "/erde/post") && meth == "POST" ->
+      pp_os_handle_horse_post req ident false
+  | (path == "/horse/clear" || path == "/erde/clear") && meth == "POST" ->
+      pp_os_handle_horse_clear req ident false
+  | (path == "/horse/stop" || path == "/erde/stop") && meth == "POST" ->
+      pp_os_handle_horse_stop req ident false
+  | (path == "/horse/config" || path == "/erde/config") && meth == "POST" ->
+      pp_os_handle_horse_config req ident false
+  | (path == "/api/horse/thread" || path == "/api/erde/thread") && (meth == "GET" || meth == "HEAD") ->
       if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
       else
         let qs = ascii_lower (bytes_trim (percent_decode (pp_os_query_get req.query "s"))) in
-        let _ = if qs != "" then pp_os_erde_select_sess ident.name qs else "" in
-        tcvm_pricklypear_resp_json 200 (json_encode (pp_os_erde_thread_json ident))
-  | path == "/api/erde/sessions/new" && meth == "POST" ->
-      pp_os_handle_erde_new req ident true
-  | path == "/api/erde/sessions/select" && meth == "POST" ->
-      pp_os_handle_erde_select req ident true
-  | path == "/api/erde/sessions/delete" && meth == "POST" ->
-      pp_os_handle_erde_delete req ident true
-  | path == "/api/erde/post" && meth == "POST" ->
-      pp_os_handle_erde_post req ident true
-  | path == "/api/erde/clear" && meth == "POST" ->
-      pp_os_handle_erde_clear req ident true
-  | path == "/api/erde/stop" && meth == "POST" ->
-      pp_os_handle_erde_stop req ident true
-  | path == "/api/erde/config" && meth == "POST" ->
-      pp_os_handle_erde_config req ident true
+        let _ = if qs != "" then pp_os_horse_select_sess ident.name qs else "" in
+        tcvm_pricklypear_resp_json 200 (json_encode (pp_os_horse_thread_json ident))
+  | (path == "/api/horse/sessions/new" || path == "/api/erde/sessions/new") && meth == "POST" ->
+      pp_os_handle_horse_new req ident true
+  | (path == "/api/horse/sessions/select" || path == "/api/erde/sessions/select") && meth == "POST" ->
+      pp_os_handle_horse_select req ident true
+  | (path == "/api/horse/sessions/delete" || path == "/api/erde/sessions/delete") && meth == "POST" ->
+      pp_os_handle_horse_delete req ident true
+  | (path == "/api/horse/post" || path == "/api/erde/post") && meth == "POST" ->
+      pp_os_handle_horse_post req ident true
+  | (path == "/api/horse/clear" || path == "/api/erde/clear") && meth == "POST" ->
+      pp_os_handle_horse_clear req ident true
+  | (path == "/api/horse/stop" || path == "/api/erde/stop") && meth == "POST" ->
+      pp_os_handle_horse_stop req ident true
+  | (path == "/api/horse/config" || path == "/api/erde/config") && meth == "POST" ->
+      pp_os_handle_horse_config req ident true
   | path == "/rpc" && meth == "POST" ->
       pp_os_handle_rpc req ident
   | bytes_starts_with "/live/" path ->
@@ -10978,8 +11003,8 @@ export def pp_os_vault_list_users _ =
   let mk = fn id_rec ->
     let u = id_rec.name in
     let ns = "erde/u/" ++ u in
-    let pend = erde_thread_list_pending ns in
-    let key_env = match erde_thread_get_llm_cfg ns with
+    let pend = horse_thread_list_pending ns in
+    let key_env = match horse_thread_get_llm_cfg ns with
       | <"llm_cfg" | _, _, _, ke, _> -> ke
       | _ -> ""
     in
@@ -11124,7 +11149,7 @@ spec pp_os_fmt_val
     && not (pp_os_store_write_allowed alice "data/u/admin/secret")
     && not (pp_os_store_read_allowed admin "vault/system/pubkey")
     && not (pp_os_store_write_allowed admin "vault/system/pubkey")
-  accept "enforces fail-closed sync ACL, Erde SSRF/key checks, safe MIMEs, batch URLs, and CSRF injection" =
+  accept "enforces fail-closed sync ACL, Horse SSRF/key checks, safe MIMEs, batch URLs, and CSRF injection" =
     let alice = { id = "alice"; name = "alice"; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
     let admin = { id = "admin"; name = "admin"; is_admin = true; salt = ""; pw_hash = ""; token_hash = "" } in
     let ok_sync =
@@ -11142,15 +11167,15 @@ spec pp_os_fmt_val
       && pp_os_sync_root_allowed admin "data/bugs/index"
       && not (pp_os_sync_root_allowed admin "VAULT/u/admin/slot/openai")
     in
-    let ok_erde =
-      (match pp_os_erde_validate_config alice "openai" "https://api.openai.com/v1" "gpt-4o" "USER:openai" with | <"ok" | _> -> true | _ -> false)
-      && (match pp_os_erde_validate_config alice "openai" "https://api.synthetic.new/openai" "syn:large:text" "SYNTHETIC_API_KEY" with | <"ok" | _> -> true | _ -> false)
-      && (match pp_os_erde_validate_config alice "openai" "https://api.openai.com/v1" "gpt-4o" "SYNTHETIC_API_KEY" with | <"err" | _> -> true | _ -> false)
-      && (match pp_os_erde_validate_config alice "openai" "https://evil.example.com/v1" "gpt-4o" "USER:openai" with | <"err" | _> -> true | _ -> false)
-      && (match pp_os_erde_validate_config admin "openai" "https://127.0.0.1/v1" "m" "OPENAI_API_KEY" with | <"err" | _> -> true | _ -> false)
-      && (match pp_os_erde_validate_config admin "openai" "https://169.254.169.254/latest" "m" "OPENAI_API_KEY" with | <"err" | _> -> true | _ -> false)
-      && (match pp_os_erde_validate_config admin "openai" "https://172.16.0.1/v1" "m" "OPENAI_API_KEY" with | <"err" | _> -> true | _ -> false)
-      && (match pp_os_erde_validate_config admin "openai" "https://api.openai.com/v1" "m" "BAD\nKEY" with | <"err" | _> -> true | _ -> false)
+    let ok_horse =
+      (match pp_os_horse_validate_config alice "openai" "https://api.openai.com/v1" "gpt-4o" "USER:openai" with | <"ok" | _> -> true | _ -> false)
+      && (match pp_os_horse_validate_config alice "openai" "https://api.synthetic.new/openai" "syn:large:text" "SYNTHETIC_API_KEY" with | <"ok" | _> -> true | _ -> false)
+      && (match pp_os_horse_validate_config alice "openai" "https://api.openai.com/v1" "gpt-4o" "SYNTHETIC_API_KEY" with | <"err" | _> -> true | _ -> false)
+      && (match pp_os_horse_validate_config alice "openai" "https://evil.example.com/v1" "gpt-4o" "USER:openai" with | <"err" | _> -> true | _ -> false)
+      && (match pp_os_horse_validate_config admin "openai" "https://127.0.0.1/v1" "m" "OPENAI_API_KEY" with | <"err" | _> -> true | _ -> false)
+      && (match pp_os_horse_validate_config admin "openai" "https://169.254.169.254/latest" "m" "OPENAI_API_KEY" with | <"err" | _> -> true | _ -> false)
+      && (match pp_os_horse_validate_config admin "openai" "https://172.16.0.1/v1" "m" "OPENAI_API_KEY" with | <"err" | _> -> true | _ -> false)
+      && (match pp_os_horse_validate_config admin "openai" "https://api.openai.com/v1" "m" "BAD\nKEY" with | <"err" | _> -> true | _ -> false)
     in
     let ok_mime_url =
       pp_os_safe_live_mime "image/svg+xml" == "text/plain; charset=utf-8"
@@ -11173,4 +11198,4 @@ spec pp_os_fmt_val
       && bytes_contains csrf_html "<input type=\"hidden\" name=\"csrf\" value=\"tok123\"></form><form method=\"get\""
       && not (bytes_contains csrf_html "action=\"/search\"><input")
     in
-    ok_sync && ok_erde && ok_mime_url && ok_csrf
+    ok_sync && ok_horse && ok_mime_url && ok_csrf

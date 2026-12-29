@@ -74,13 +74,13 @@ boot_image() {
     "$BASE_DIR/tpacks/pp_os_runtime.tpack"
     "$BASE_DIR/tpacks/core_journal.tpack"
     "$BASE_DIR/tpacks/core_grants.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_prompt.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_turn.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_park.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_schedule.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_thread.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_runner.tpack"
-    "$BASE_DIR/tpacks/pp_os_erde_worker.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_prompt.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_turn.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_park.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_schedule.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_thread.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_runner.tpack"
+    "$BASE_DIR/tpacks/pp_os_horse_worker.tpack"
   )
   shopt -s nullglob
   for p in "$PLUGINS_DIR"/*.tpack; do
@@ -373,8 +373,8 @@ app_cmd() {
   esac
 }
 
-erde_tick() {
-  runuser -u pricklypear-worker -- env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/pp-erde-worker-run
+horse_tick() {
+  runuser -u pricklypear-worker -- env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/pp-horse-worker-run
 }
 
 case "${1:-help}" in
@@ -392,9 +392,9 @@ case "${1:-help}" in
   remove|remove-pkg)   shift; remove_pkg "$@" ;;
   branch)              shift; branch_cmd "$@" ;;
   app)                 shift; app_cmd "$@" ;;
-  erde-tick)           erde_tick ;;
-  status)              systemctl status --no-pager pricklypear-os pricklypear-erde-worker.timer caddy ;;
+  horse-tick)           horse_tick ;;
+  status)              systemctl status --no-pager pricklypear-os pricklypear-horse-worker.timer caddy ;;
   *)
-    echo "Usage: pp-os-ctl <boot|init-vault|seed-admin|set-domain <dom>|set-mothership <url|off>|mothership-intake <on|off>|catalog|install <pkg>|remove <pkg>|branch <fork|ext>|app <list|install|uninstall|promote>|erde-tick|status>"
+    echo "Usage: pp-os-ctl <boot|init-vault|seed-admin|set-domain <dom>|set-mothership <url|off>|mothership-intake <on|off>|catalog|install <pkg>|remove <pkg>|branch <fork|ext>|app <list|install|uninstall|promote>|horse-tick|status>"
     ;;
 esac

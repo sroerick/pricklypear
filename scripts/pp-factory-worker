@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""pp-factory-worker: Dev-box multi-lane Erde software factory worker with local Chromium CDP.
+"""pp-factory-worker: Dev-box multi-lane Horse software factory worker with local Chromium CDP.
 
-Cycles Erde lanes natively via CAS `factory.schedule_next` (`core/erde_schedule`'s
+Cycles Horse lanes natively via CAS `factory.schedule_next` (`core/horse_schedule`'s
 `pick_sliding_slot`) and `factory.release_slot` (`aimd_update_one` 429 backoff),
-persisting live traces into real Erde threads (`erde/factory/thread/<bug_id>`).
+persisting live traces into real Horse threads (`erde/factory/thread/<bug_id>`).
 
 - Chromium NEVER runs inside the Pricklypear server image: all staging `tcvm serve`
   instances and headless Chromium CDP captures run strictly on this dev box.
@@ -53,7 +53,7 @@ from pp_factory_common import (  # noqa: E402
 # ============================================================================
 
 class RateLimitError(RuntimeError):
-    """Raised on HTTP 429 so Erde AIMD (`aimd_update_one`) can cool down the lane."""
+    """Raised on HTTP 429 so Horse AIMD (`aimd_update_one`) can cool down the lane."""
 
 
 def load_env_file(path: Path) -> dict[str, str]:
@@ -281,13 +281,13 @@ def _call_anthropic(
 # 2. Fixer Lane (CAS Source Edits + Incremental Pack + Local Chromium Snap)
 # ============================================================================
 
-FIXER_SYSTEM_PROMPT = """You are a Pricklypear OS Factory Fixer agent running on an Erde lane.
+FIXER_SYSTEM_PROMPT = """You are a Pricklypear OS Factory Fixer agent running on an Horse lane.
 You fix bugs filed in `pp_bugs` by making minimal, surgical edits to pure-Tuna `.tuna` files in CAS,
 verifying compilation via incremental `tcvm pack`, and visually verifying your fix in a local headless
 Chromium staging instance (`stage_and_snap`) before calling `submit_fix`.
 
 RULES:
-1. Keep diffs minimal and surgical — parallel Erde lanes may be editing other functions in `pp_os_runtime.tuna`
+1. Keep diffs minimal and surgical — parallel Horse lanes may be editing other functions in `pp_os_runtime.tuna`
    at the same time, and Git 3-way rebase merges non-overlapping hunks cleanly.
 2. Tuna syntax reminders: string concat is `++`, equality is `==`/`!=`, unit is `<>`, 0-child rose tree is `<"none" |>`,
    lists and records use `;`, recursive top-level defs need `def rec`.
@@ -835,7 +835,7 @@ def run_fixer_lane(
 # 3. Mandatory Reviewer Lane (Clean Read-Only Context + Vision Check)
 # ============================================================================
 
-REVIEWER_SYSTEM_PROMPT = """You are a strict Pricklypear OS Mandatory Code & UI Reviewer running on an Erde lane.
+REVIEWER_SYSTEM_PROMPT = """You are a strict Pricklypear OS Mandatory Code & UI Reviewer running on an Horse lane.
 You receive:
   - The original bug report (and before-screenshot if available)
   - The fixer's unified diff against base_sha
@@ -954,7 +954,7 @@ def run_reviewer_lane(
 
 
 # ============================================================================
-# 4. Main Erde Multi-Lane Coordinator Loop
+# 4. Main Horse Multi-Lane Coordinator Loop
 # ============================================================================
 
 def parse_lanes_arg(spec: str) -> list[dict[str, Any]]:
@@ -973,12 +973,12 @@ def parse_lanes_arg(spec: str) -> list[dict[str, Any]]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Dev-box multi-lane Erde software factory worker")
+    ap = argparse.ArgumentParser(description="Dev-box multi-lane Horse software factory worker")
     ap.add_argument("--url", default=os.environ.get("PP_URL", ""), help="Remote Pricklypear OS URL (e.g. https://pricklypear.rocks)")
     ap.add_argument("--token", default=os.environ.get("PP_ADMIN_TOKEN", ""), help="Admin bearer token")
     ap.add_argument("--store", default=os.environ.get("PP_STORE_DIR", ""), help="Local CAS store dir (alternative to --url)")
-    ap.add_argument("--lanes", default=os.environ.get("PP_FACTORY_LANES", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:2,syn:large:vision:2"), help="Comma-separated model[:cap] Erde lanes")
-    ap.add_argument("--max-par", type=int, default=3, help="Max concurrent in-flight Erde jobs")
+    ap.add_argument("--lanes", default=os.environ.get("PP_FACTORY_LANES", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1214:2,syn:large:vision:2"), help="Comma-separated model[:cap] Horse lanes")
+    ap.add_argument("--max-par", type=int, default=3, help="Max concurrent in-flight Horse jobs")
     ap.add_argument("--require-human-approval", action="store_true", help="Hold ALL AI-approved fixes in needs_approval until human clicks Approve in /feedback")
     ap.add_argument("--auto-approve-reporters", default=os.environ.get("PP_FACTORY_AUTO_APPROVE", "admin,roerick"), help="Comma-separated reporter usernames whose fixes auto-approve after mandatory AI review (others hold at needs_approval; pass '*' for all)")
     ap.add_argument("--max-attempts", type=int, default=2, help="Max review-bounce retries before escalating to needs_approval")
@@ -1006,7 +1006,7 @@ def main() -> int:
             "reset_in_flight": bool(args.reset_in_flight),
         },
     )
-    print(f"[pp-factory-worker] configured {len(lanes)} Erde lane(s), max_par={args.max_par}, human_gate={args.require_human_approval}, auto_approve={auto_reps or ['*']}", flush=True)
+    print(f"[pp-factory-worker] configured {len(lanes)} Horse lane(s), max_par={args.max_par}, human_gate={args.require_human_approval}, auto_approve={auto_reps or ['*']}", flush=True)
 
     stop = threading.Event()
 
@@ -1020,7 +1020,7 @@ def main() -> int:
         role = job["role"]
         jid = job["job_id"]
         mdl = job["model"]
-        print(f"[pp-factory-worker] start {jid} on Erde lane {mdl}", flush=True)
+        print(f"[pp-factory-worker] start {jid} on Horse lane {mdl}", flush=True)
         if role == "review":
             ok, is_429, msg = run_reviewer_lane(client, job, args.llm_base_url, args.llm_api_key)
         else:

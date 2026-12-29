@@ -16,7 +16,7 @@ RUN mkdir -p /opt/pricklypear-os \
 # ---------------------------------------------------------------------------
 FROM alpine:3.21 AS web
 LABEL org.opencontainers.image.title="Pricklypear OS" \
-      org.opencontainers.image.description="Minimal Tree-Calculus OS, Filmstrip Shell & Erde Agent Habitat" \
+      org.opencontainers.image.description="Minimal Tree-Calculus OS, Filmstrip Shell & Horse Agent Habitat" \
       org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
 
 RUN apk add --no-cache bash ca-certificates curl jq openssl socat \
@@ -48,10 +48,10 @@ HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=5 \
 ENTRYPOINT ["/usr/local/bin/entrypoint-web.sh"]
 
 # ---------------------------------------------------------------------------
-# 2. Isolated Erde Worker Container (SOLE holder of vault.key & LLM API keys)
+# 2. Isolated Horse Worker Container (SOLE holder of vault.key & LLM API keys)
 # ---------------------------------------------------------------------------
 FROM alpine:3.21 AS worker
-LABEL org.opencontainers.image.title="Pricklypear OS Erde Worker" \
+LABEL org.opencontainers.image.title="Pricklypear OS Horse Worker" \
       org.opencontainers.image.description="Capability-separated X25519 sealed-box unsealer & LLM runner" \
       org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
 
@@ -65,10 +65,10 @@ RUN apk add --no-cache bash ca-certificates python3 py3-cryptography \
 COPY --from=extract /opt/pricklypear-os/tpacks /opt/pricklypear-os/tpacks
 COPY --from=extract /opt/pricklypear-os/catalog /opt/pricklypear-os/catalog
 COPY --from=extract /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
-COPY --from=extract /opt/pricklypear-os/bin/pp-erde-worker-run /usr/local/bin/pp-erde-worker-run
+COPY --from=extract /opt/pricklypear-os/bin/pp-horse-worker-run /usr/local/bin/pp-horse-worker-run
 COPY --from=extract /opt/pricklypear-os/bin/pp-syncd /usr/local/bin/pp-syncd
 COPY docker/entrypoint-worker.sh /usr/local/bin/entrypoint-worker.sh
-RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-erde-worker-run /usr/local/bin/pp-syncd /usr/local/bin/entrypoint-worker.sh \
+RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-horse-worker-run /usr/local/bin/pp-syncd /usr/local/bin/entrypoint-worker.sh \
  && chmod -R go-w /opt/pricklypear-os/tpacks /opt/pricklypear-os/catalog
 
 ENV PP_TCVM_BIN=/usr/local/bin/tcvm \

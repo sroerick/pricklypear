@@ -667,7 +667,7 @@ def run_sync_cycle(
     chunks_ul = 0
 
     for rname in all_roots:
-        if rname == "system/main" or rname.startswith("erde/"):
+        if rname == "system/main" or rname.startswith("horse/"):
             continue
         lh = read_local_root(STORE, rname)
         rh = remote_map.get(rname, "")
@@ -759,7 +759,7 @@ def run_promote(user: str, st: dict[str, Any], sec: dict[str, Any], local_roots_
     chunks_ul = 0
     new_heads: dict[str, str] = {}
     for rname, _ in sorted(local_roots_map.items()):
-        if rname == "system/main" or rname.startswith("erde/"):
+        if rname == "system/main" or rname.startswith("horse/"):
             continue
         lh = read_local_root(STORE, rname)
         if not is_hex64(lh):

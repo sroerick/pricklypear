@@ -1,12 +1,12 @@
--- pkg/pp_factory: CAS-Native Software Factory over Erde Lanes & Threads (caps [store]).
--- Connects `pkg/pp_bugs` (work queue), `core/erde_schedule` (sliding-window multi-lane
--- allocator + AIMD 429 backoff), and `pkg/tcvm_erde_thread` (persisted agent threads &
+-- pkg/pp_factory: CAS-Native Software Factory over Horse Lanes & Threads (caps [store]).
+-- Connects `pkg/pp_bugs` (work queue), `core/horse_schedule` (sliding-window multi-lane
+-- allocator + AIMD 429 backoff), and `pkg/tcvm_horse_thread` (persisted agent threads &
 -- traces under `erde/factory`) into a self-contained in-image bug-fixing factory:
 --   - `factory/src/meta` & `factory/src/file/<key>`: Git base SHA + `.tuna` source blobs
---   - `factory/lanes`: Erde `pick_sliding_slot` / `aimd_update_one` scheduler state
+--   - `factory/lanes`: Horse `pick_sliding_slot` / `aimd_update_one` scheduler state
 --   - `factory/candidate/<bug_id>`: immutable per-ticket edits, diff, PNGs, review verdict
 --   - `factory/checkpoints`: bundled release checkpoints & deployed ticket index
---   - `erde/factory/thread/<tid>`: real Erde threads for every fixer & reviewer run
+--   - `erde/factory/thread/<tid>`: real Horse threads for every fixer & reviewer run
 
 import "core/std" [
   list_len, list_rev, list_append, list_map, list_filter, list_fold, list_mem,
@@ -18,17 +18,17 @@ import "core/json" [
   json_parse, json_encode, json_get, json_as_str, json_as_bool,
   jobj, jstr, jint, jbool, jarr, jget_str, jget_int, jget_arr
 ]
-import "core/erde_schedule" [
+import "core/horse_schedule" [
   pick_sliding_slot,
   aimd_update_one
 ]
-import "pkg/tcvm_erde_thread" [
-  erde_thread_load,
-  erde_thread_post_user,
-  erde_thread_set_status,
-  erde_thread_append_trace,
-  erde_thread_complete,
-  erde_thread_fail
+import "pkg/tcvm_horse_thread" [
+  horse_thread_load,
+  horse_thread_post_user,
+  horse_thread_set_status,
+  horse_thread_append_trace,
+  horse_thread_complete,
+  horse_thread_fail
 ]
 import "pkg/pp_bugs" [
   pp_bugs_is_hex64,
@@ -47,7 +47,7 @@ export def pp_factory_src_meta_root = "factory/src/meta"
 export def pp_factory_lanes_root = "factory/lanes"
 export def pp_factory_candidates_idx_root = "factory/candidates/index"
 export def pp_factory_checkpoints_root = "factory/checkpoints"
-export def pp_factory_erde_ns = "erde/factory"
+export def pp_factory_horse_ns = "erde/factory"
 
 def pp_factory_clock_root = "os/clock_ns"
 def max_src_file_bytes = 2097152
@@ -248,7 +248,7 @@ export def pp_factory_seed_src doc =
     <"ok" | meta>
 
 -- ============================================================================
--- 3. Erde Lane Scheduler State (`factory/lanes` over `core/erde_schedule`)
+-- 3. Horse Lane Scheduler State (`factory/lanes` over `core/horse_schedule`)
 -- ============================================================================
 
 def default_lanes_state =
@@ -471,7 +471,7 @@ export def pp_factory_put_candidate actor doc =
         <"ok" | cand>
 
 -- ============================================================================
--- 5. Erde Lane Scheduling (`pick_sliding_slot` + `aimd_update_one` + Threads)
+-- 5. Horse Lane Scheduling (`pick_sliding_slot` + `aimd_update_one` + Threads)
 -- ============================================================================
 
 def is_job_in_flight jid in_flight =
@@ -558,11 +558,11 @@ export def pp_factory_schedule_next actor =
             let tid = thread_id_for_job jid in
             let act = non_empty_or actor "pp-factory" in
             let prompt = role ++ " " ++ bid ++ " on lane " ++ model in
-            let _ = erde_thread_post_user pp_factory_erde_ns tid prompt in
-            let _ = erde_thread_set_status pp_factory_erde_ns tid "running" ("Running " ++ role ++ " on " ++ model) in
+            let _ = horse_thread_post_user pp_factory_horse_ns tid prompt in
+            let _ = horse_thread_set_status pp_factory_horse_ns tid "running" ("Running " ++ role ++ " on " ++ model) in
             let _ =
               if role == "fix" then
-                let _ = pp_bugs_set_status act bid "in_progress" ("Claimed by Erde lane " ++ model) "" jid in
+                let _ = pp_bugs_set_status act bid "in_progress" ("Claimed by Horse lane " ++ model) "" jid in
                 <>
               else <>
             in
@@ -612,8 +612,8 @@ export def pp_factory_release_slot actor job_id model ok_b is_429 reply_text =
           let tid = thread_id_for_job jid in
           let txt = non_empty_or reply_text (if ok_b then "completed" else "failed") in
           let _ =
-            if ok_b then erde_thread_complete pp_factory_erde_ns tid txt
-            else erde_thread_fail pp_factory_erde_ns tid txt
+            if ok_b then horse_thread_complete pp_factory_horse_ns tid txt
+            else horse_thread_fail pp_factory_horse_ns tid txt
           in
           <"ok" | next_st>
         else loop (tries - 1)
@@ -623,10 +623,10 @@ export def pp_factory_release_slot actor job_id model ok_b is_429 reply_text =
 export def pp_factory_append_trace tid kind label detail =
   let t = bytes_trim tid in
   if t == "" then false
-  else erde_thread_append_trace pp_factory_erde_ns t (non_empty_or kind "tool") label detail
+  else horse_thread_append_trace pp_factory_horse_ns t (non_empty_or kind "tool") label detail
 
 export def pp_factory_get_thread tid =
-  erde_thread_load pp_factory_erde_ns (bytes_trim tid)
+  horse_thread_load pp_factory_horse_ns (bytes_trim tid)
 
 -- ============================================================================
 -- 6. Mandatory Review, Human Approval, Landed & Needs-Rebase Transitions
@@ -1094,10 +1094,10 @@ def test_factory_lifecycle_step _ =
   let? seed_doc = json_parse "{\"git_sha\":\"abc1234\",\"branch\":\"main\",\"files\":[{\"path\":\"packages/pp_bugs/pp_bugs.tuna\",\"content\":\"-- v1\"}]}" in
   let? meta = pp_factory_seed_src seed_doc in
   let? sf = pp_factory_get_src_file "packages/pp_bugs/pp_bugs.tuna" in
-  -- 2. Configure 2 Erde lanes (auto-approve after mandatory review)
+  -- 2. Configure 2 Horse lanes (auto-approve after mandatory review)
   let? lcfg_doc = json_parse "{\"max_par\":2,\"require_human_approval\":false,\"max_attempts\":2,\"lanes\":[{\"model\":\"lane-a\",\"max_cap\":2},{\"model\":\"lane-b\",\"max_cap\":2}]}" in
   let? _lst = pp_factory_lanes_configure lcfg_doc in
-  -- 3. Create 2 bugs simultaneously and schedule both onto Erde lanes
+  -- 3. Create 2 bugs simultaneously and schedule both onto Horse lanes
   let? b1_doc = json_parse "{\"app\":\"pricklypear-os\",\"title\":\"Bug one\",\"notes\":\"fix 1\",\"verdict\":\"bug\"}" in
   let? b2_doc = json_parse "{\"app\":\"pricklypear-os\",\"title\":\"Bug two\",\"notes\":\"fix 2\",\"verdict\":\"bug\"}" in
   let? e1 = pp_bugs_create_from_json "roerick" b1_doc in
@@ -1148,8 +1148,8 @@ def test_factory_lifecycle _ =
   | _ -> false
 
 spec pp_factory_schedule_next
-  "Schedules concurrent bug fixes and mandatory reviews across Erde lanes via pick_sliding_slot + aimd_update_one + tcvm_erde_thread."
+  "Schedules concurrent bug fixes and mandatory reviews across Horse lanes via pick_sliding_slot + aimd_update_one + tcvm_horse_thread."
   status implemented
   caps [store]
-  accept [store] "seeds CAS source, spreads concurrent fixes across Erde lanes, runs mandatory review, lands, checkpoints, and applies 429 AIMD backoff" =
+  accept [store] "seeds CAS source, spreads concurrent fixes across Horse lanes, runs mandatory review, lands, checkpoints, and applies 429 AIMD backoff" =
     test_factory_lifecycle <>

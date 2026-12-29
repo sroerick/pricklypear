@@ -1094,7 +1094,7 @@ services:
     depends_on:
       - pricklypear
 
-  erde-worker:
+  horse-worker:
     image: ghcr.io/sroerick/pricklypear:worker
     platform: linux/amd64
     restart: unless-stopped

@@ -82,7 +82,7 @@ def seed_mail() -> None:
     print("[seed] delivering 4 sample emails into Tuna Mail INBOX via /send...")
     messages = [
         (
-            "erde@pricklypear.rocks",
+            "horse@pricklypear.rocks",
             "Welcome to Pricklypear Mail (Batch 1 Showcase)",
             "Welcome to Tuna Clay Webmail running natively on Tree Calculus!\n\n"
             "Things to try during your Filmstrip review:\n"

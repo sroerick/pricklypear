@@ -57,13 +57,13 @@ boot_image() {
     "$BASE_DIR/tpacks/pp_os_runtime.tpack"
     "$BASE_DIR/tpacks/core_journal.tpack"
     "$BASE_DIR/tpacks/core_grants.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_prompt.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_turn.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_park.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_schedule.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_thread.tpack"
-    "$BASE_DIR/tpacks/tcvm_erde_runner.tpack"
-    "$BASE_DIR/tpacks/pp_os_erde_worker.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_prompt.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_turn.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_park.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_schedule.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_thread.tpack"
+    "$BASE_DIR/tpacks/tcvm_horse_runner.tpack"
+    "$BASE_DIR/tpacks/pp_os_horse_worker.tpack"
   )
   shopt -s nullglob
   for p in "$PLUGINS_DIR"/*.tpack; do
@@ -146,7 +146,7 @@ if [[ -n "$ADMIN_PASS" ]]; then
   fi
 fi
 
-# Ensure group-writable permissions so the isolated erde-worker (same GID 1000) can
+# Ensure group-writable permissions so the isolated horse-worker (same GID 1000) can
 # access CAS objects while web stays completely isolated from /secrets/vault.key.
 chmod -R g+rwX "$STORE_DIR" 2>/dev/null || true
 

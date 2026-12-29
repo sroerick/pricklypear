@@ -84,7 +84,7 @@ if [[ ! -f "$RUNTIME_DIR/.extracted-${SELF_SIG}" ]]; then
   mkdir -p "$RUNTIME_DIR"
   tail -n "+${PAYLOAD_LINE}" "$SELF" | tar -xzf - -C "$RUNTIME_DIR"
   chmod 0755 "$RUNTIME_DIR/bin/tcvm" 2>/dev/null || true
-  chmod 0755 "$RUNTIME_DIR/bin/pp-blobd" "$RUNTIME_DIR/bin/pp-erde-worker-run" "$RUNTIME_DIR/bin/pp-syncd" 2>/dev/null || true
+  chmod 0755 "$RUNTIME_DIR/bin/pp-blobd" "$RUNTIME_DIR/bin/pp-horse-worker-run" "$RUNTIME_DIR/bin/pp-syncd" 2>/dev/null || true
   touch "$RUNTIME_DIR/.extracted-${SELF_SIG}"
 fi
 
@@ -135,13 +135,13 @@ if [[ ! -f "$STORE_DIR/.pp_local_initialized" ]]; then
       "$TPACKS_DIR/pp_os_runtime.tpack" \
       "$TPACKS_DIR/core_journal.tpack" \
       "$TPACKS_DIR/core_grants.tpack" \
-      "$TPACKS_DIR/tcvm_erde_prompt.tpack" \
-      "$TPACKS_DIR/tcvm_erde_turn.tpack" \
-      "$TPACKS_DIR/tcvm_erde_park.tpack" \
-      "$TPACKS_DIR/tcvm_erde_schedule.tpack" \
-      "$TPACKS_DIR/tcvm_erde_thread.tpack" \
-      "$TPACKS_DIR/tcvm_erde_runner.tpack" \
-      "$TPACKS_DIR/pp_os_erde_worker.tpack" >/dev/null
+      "$TPACKS_DIR/tcvm_horse_prompt.tpack" \
+      "$TPACKS_DIR/tcvm_horse_turn.tpack" \
+      "$TPACKS_DIR/tcvm_horse_park.tpack" \
+      "$TPACKS_DIR/tcvm_horse_schedule.tpack" \
+      "$TPACKS_DIR/tcvm_horse_thread.tpack" \
+      "$TPACKS_DIR/tcvm_horse_runner.tpack" \
+      "$TPACKS_DIR/pp_os_horse_worker.tpack" >/dev/null
   fi
 
   # Seed local sovereign admin account (random password stored 0600 for optional later VPS/login use)
@@ -248,14 +248,14 @@ if [[ -x "$RUNTIME_DIR/bin/pp-syncd" ]] && command -v python3 >/dev/null 2>&1; t
   PIDS+=("$!")
 fi
 
-# Start optional local Erde worker loop if python3 + cryptography are available
-if [[ -x "$RUNTIME_DIR/bin/pp-erde-worker-run" && -f "$SECRETS_DIR/vault.key" ]] && command -v python3 >/dev/null 2>&1; then
+# Start optional local Horse worker loop if python3 + cryptography are available
+if [[ -x "$RUNTIME_DIR/bin/pp-horse-worker-run" && -f "$SECRETS_DIR/vault.key" ]] && command -v python3 >/dev/null 2>&1; then
   if python3 -c "import cryptography" >/dev/null 2>&1; then
     (
       while true; do
         PP_TCVM_BIN="$TCVM" PP_STORE_DIR="$STORE_DIR" PP_VAULT_KEY="$SECRETS_DIR/vault.key" \
           PP_VAULT_PUB="$SECRETS_DIR/vault.pub" \
-          "$RUNTIME_DIR/bin/pp-erde-worker-run" >/dev/null 2>&1 || true
+          "$RUNTIME_DIR/bin/pp-horse-worker-run" >/dev/null 2>&1 || true
         sleep 3
       done
     ) &
