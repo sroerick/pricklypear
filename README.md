@@ -7,7 +7,30 @@
 
 **Self-hosted Pi + Roam on a better architecture — a personal knowledge workspace and agentic OS that can edit itself.**
 
-Deploy it on your own hardware in one command (`docker compose up -d`). You get a rose-tree outliner (`/notes`), structured pads (`/pads`), a live 2-pane **Studio** (`/`), multi-user accounts with 1-click invite links (`/users`), and **Horse** — a capability-separated AI agent that can read/write your Roam graph and compile + self-test new persistent web apps live into your running OS at `/live/<you>/<app>` with zero restarts.
+Get a rose-tree outliner (`/notes`), a Niri-style **Filmstrip** workspace (`/`), CAS-native **Sync, Time-Travel & 3-Way Merge** (`/sync`), multi-user accounts with 1-click invite links (`/users`), and **Horse** — a capability-separated AI agent that reads/writes your Roam graph and compiles + self-tests new persistent web apps live into your running OS at `/live/<you>/<app>` with zero restarts.
+
+---
+
+## Install in 10 Seconds
+
+### Option 1 — Tell Your Agent
+Paste this into Claude Code, Codex, Antigravity, Cursor, or OpenCode:
+
+> `Read https://pricklypear.rocks/llms.txt and install Pricklypear OS locally on my machine (using https://pricklypear.rocks/install.sh for Docker, or the 19 MB single-file binary on Linux), verify it's healthy, and give me the login URL and admin password.`
+
+### Option 2 — One-Line Docker Install (macOS, Linux, Windows WSL2)
+```sh
+curl -fsSL https://pricklypear.rocks/install.sh | sh
+```
+Boots Pricklypear on **`http://127.0.0.1:8080`** and prints your generated `admin` password. Pass `--domain example.com` for automatic Let's Encrypt HTTPS or `--showcase` for the 5 pure-Tuna showcase apps.
+
+### Option 3 — 19 MB Single-File Binary (Linux, No Docker)
+```sh
+curl -fsSL https://pricklypear.rocks/download/pricklypear-linux-x86_64 -o pricklypear && chmod +x pricklypear && ./pricklypear
+```
+Zero external database, no Node, no Electron — auto-opens your browser with a single-use loopback login token. *(On Linux `aarch64`, installs cleanly with `qemu-user-static` / `box64`.)*
+
+---
 
 ```mermaid
 flowchart LR
@@ -24,11 +47,12 @@ flowchart LR
 
 Most "AI workspace / PKM" stacks bolt Electron, Node, Postgres, Redis, and raw API keys in `.env` together. Pricklypear is built from scratch on [Tuna](https://github.com/sroerick/tuna) and Barry Jay's Tree Calculus VM (`tcvm`):
 
-1. **Roam Outliner in Content-Addressed Trees (`/notes`, `/pads`)**
-   - Multi-document rose-tree outlines with folding, `TODO`/`DONE` states, `#tags`, and immutable CAS history — stored directly in a 293 KB static x86-64 VM (`tcvm`) with zero external database.
-2. **Pi-Style Self-Extending OS (`/`, `/repl`, `/live/<user>/<app>`)**
-   - Welcome screen drops you into the **Pi + Roam Studio**: your Roam canvas on the left and **Horse** on the right asking *"What do you want to create?"*
-   - Horse ships with 10 built-in tools (`notes_list`, `notes_read`, `notes_write`, `tuna_compile`, `live_test`, `live_list`, `tuna_eval`, `image_defs`, `image_call`, `cas_get`) and a built-in Tuna App-Building Protocol: it compiles your app, executes a simulated GET/POST via `live_test` to verify it works, and mounts it immediately at `/live/<user>/<app>`.
+1. **Roam Outliner in Content-Addressed Trees (`/notes`)**
+   - Multi-document rose-tree outlines with folding, `TODO`/`DONE` states, `#tags`, and immutable CAS history — stored directly in a 300 KB static x86-64 VM (`tcvm`) with zero external database.
+2. **Pi-Style Self-Extending OS (`/`, `/repl`, `/browser`, `/live/<user>/<app>`)**
+   - Drops you into the **Filmstrip OS** shell with your Roam notes, live apps, Smalltalk System Browser (`/browser`), and **Horse** side-by-side.
+   - Horse ships with 17 built-in tools (`docs_read`, `image_browse`, `notes_*`, `tuna_compile`, `live_test`, `live_list`, `live_delete`, `app_install`, `open_pane`, `tuna_eval`, `cas_get`, etc.) and auto-binds `core/std` + `core/json` so it compiles, tests, and mounts persistent TEA web apps at `/live/<user>/<app>` with zero restarts.
+   - **CAS Sync, Time-Travel & 3-Way Merge (`/sync`):** Download a 19 MB pre-paired personal binary of just your workspace, work offline, time-travel both state & UI code, Push & Promote to your own server, and visually 3-way merge diverged apps.
    - Extend the OS further at runtime with opt-in `.tpack` bundles without rebuilding.
 3. **True Multi-User Isolation (`/users`, `/invites/redeem`)**
    - Admins mint 1-click invite links (`/invites/redeem?token=...`).
@@ -52,7 +76,7 @@ docker compose logs pricklypear   # prints the generated admin password on first
 ```
 
 1. Open **`http://localhost:8080`** and sign in (`admin` + generated password, or set `PP_ADMIN_PASS` in `.env`).
-2. Add an OpenAI / Anthropic / OpenRouter / Synthetic key at **Keys (`/profile`)** (sealed with X25519 and auto-wired to Horse) — or set `TCVM_VAULT_*` in `.env`.
+2. Add a Fireworks / Synthetic / OpenAI / Anthropic / OpenRouter key at **Keys (`/profile`)** (sealed with X25519 and auto-wired to Horse) — or set `TCVM_VAULT_*` in `.env`.
 3. Ask Horse in the Studio: *"Build a personal habit tracker app"* or *"Create a daily Roam note"*.
 4. Invite friends/teammates at **Users (`/users`)** → **Create Invite Link**.
 
