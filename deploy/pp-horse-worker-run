@@ -28,6 +28,7 @@ import datetime
 import fcntl
 import hashlib
 import html
+import hmac
 import http.client
 import http.server
 import json
@@ -44,11 +45,121 @@ import threading
 import time
 import urllib.parse
 
-from cryptography.hazmat.primitives.asymmetric.x25519 import (
-    X25519PrivateKey,
-    X25519PublicKey,
-)
-from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+try:
+    from cryptography.hazmat.primitives.asymmetric.x25519 import (
+        X25519PrivateKey as _CryptoX25519PrivateKey,
+        X25519PublicKey as _CryptoX25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305 as _CryptoChaCha20Poly1305
+    _HAS_CRYPTOGRAPHY = True
+except ImportError:
+    _HAS_CRYPTOGRAPHY = False
+
+_X25519_P = (1 << 255) - 19
+_X25519_BASE = bytes([9]) + bytes(31)
+
+
+def _x25519_scalarmult(scalar_bytes: bytes, u_bytes: bytes) -> bytes:
+    if len(scalar_bytes) != 32 or len(u_bytes) != 32:
+        raise ValueError("x25519 requires 32-byte inputs")
+    kb = bytearray(scalar_bytes)
+    kb[0] &= 248
+    kb[31] &= 127
+    kb[31] |= 64
+    k = int.from_bytes(kb, "little")
+    u = int.from_bytes(u_bytes, "little") & ((1 << 255) - 1)
+    p = _X25519_P
+    x_1 = u
+    x_2, z_2, x_3, z_3 = 1, 0, u, 1
+    swap = 0
+    for t in range(254, -1, -1):
+        k_t = (k >> t) & 1
+        swap ^= k_t
+        if swap:
+            x_2, x_3 = x_3, x_2
+            z_2, z_3 = z_3, z_2
+        swap = k_t
+        A = (x_2 + z_2) % p
+        AA = (A * A) % p
+        B = (x_2 - z_2) % p
+        BB = (B * B) % p
+        E = (AA - BB) % p
+        C = (x_3 + z_3) % p
+        D = (x_3 - z_3) % p
+        DA = (D * A) % p
+        CB = (C * B) % p
+        x_3 = pow(DA + CB, 2, p)
+        z_3 = (x_1 * pow(DA - CB, 2, p)) % p
+        x_2 = (AA * BB) % p
+        z_2 = (E * (AA + 121665 * E)) % p
+    if swap:
+        x_2, x_3 = x_3, x_2
+        z_2, z_3 = z_3, z_2
+    return ((x_2 * pow(z_2, p - 2, p)) % p).to_bytes(32, "little")
+
+
+def _x25519_public(priv_bytes: bytes) -> bytes:
+    if _HAS_CRYPTOGRAPHY:
+        return _CryptoX25519PrivateKey.from_private_bytes(priv_bytes).public_key().public_bytes_raw()
+    return _x25519_scalarmult(priv_bytes, _X25519_BASE)
+
+
+def _x25519_exchange(priv_bytes: bytes, peer_pub: bytes) -> bytes:
+    if _HAS_CRYPTOGRAPHY:
+        return _CryptoX25519PrivateKey.from_private_bytes(priv_bytes).exchange(
+            _CryptoX25519PublicKey.from_public_bytes(peer_pub)
+        )
+    return _x25519_scalarmult(priv_bytes, peer_pub)
+
+
+def _chacha20_block(key: bytes, counter: int, nonce: bytes) -> bytes:
+    st = list(struct.unpack("<4I8I1I3I", b"expand 32-byte k" + key + struct.pack("<I", counter) + nonce))
+    w = list(st)
+
+    def qr(a: int, b: int, c: int, d: int) -> None:
+        w[a] = (w[a] + w[b]) & 0xFFFFFFFF; x = w[d] ^ w[a]; w[d] = ((x << 16) | (x >> 16)) & 0xFFFFFFFF
+        w[c] = (w[c] + w[d]) & 0xFFFFFFFF; x = w[b] ^ w[c]; w[b] = ((x << 12) | (x >> 20)) & 0xFFFFFFFF
+        w[a] = (w[a] + w[b]) & 0xFFFFFFFF; x = w[d] ^ w[a]; w[d] = ((x << 8) | (x >> 24)) & 0xFFFFFFFF
+        w[c] = (w[c] + w[d]) & 0xFFFFFFFF; x = w[b] ^ w[c]; w[b] = ((x << 7) | (x >> 25)) & 0xFFFFFFFF
+
+    for _ in range(10):
+        qr(0, 4, 8, 12); qr(1, 5, 9, 13); qr(2, 6, 10, 14); qr(3, 7, 11, 15)
+        qr(0, 5, 10, 15); qr(1, 6, 11, 12); qr(2, 7, 8, 13); qr(3, 4, 9, 14)
+    return struct.pack("<16I", *((w[i] + st[i]) & 0xFFFFFFFF for i in range(16)))
+
+
+def _poly1305_mac(otk: bytes, msg: bytes) -> bytes:
+    r = int.from_bytes(otk[:16], "little") & 0x0FFFFFFC0FFFFFFC0FFFFFFC0FFFFFFF
+    s = int.from_bytes(otk[16:32], "little")
+    p = (1 << 130) - 5
+    acc = 0
+    for i in range(0, len(msg), 16):
+        blk = msg[i : i + 16]
+        n = int.from_bytes(blk + b"\x01", "little")
+        acc = ((acc + n) * r) % p
+    return ((acc + s) & ((1 << 128) - 1)).to_bytes(16, "little")
+
+
+def _aead_chacha20_poly1305_decrypt(key: bytes, nonce: bytes, ct_and_tag: bytes, aad: bytes) -> bytes:
+    if _HAS_CRYPTOGRAPHY:
+        return _CryptoChaCha20Poly1305(key).decrypt(nonce, ct_and_tag, aad)
+    if len(key) != 32 or len(nonce) != 12 or len(ct_and_tag) < 16:
+        raise ValueError("invalid ChaCha20-Poly1305 parameters")
+    ct, tag = ct_and_tag[:-16], ct_and_tag[-16:]
+    otk = _chacha20_block(key, 0, nonce)[:32]
+    pad_aad = b"\x00" * ((16 - (len(aad) % 16)) % 16)
+    pad_ct = b"\x00" * ((16 - (len(ct) % 16)) % 16)
+    mac_data = aad + pad_aad + ct + pad_ct + struct.pack("<QQ", len(aad), len(ct))
+    expected_tag = _poly1305_mac(otk, mac_data)
+    if not hmac.compare_digest(expected_tag, tag):
+        raise ValueError("ChaCha20-Poly1305 authentication tag mismatch")
+    out = bytearray(len(ct))
+    for i in range(0, len(ct), 64):
+        ks = _chacha20_block(key, 1 + (i // 64), nonce)
+        chunk = ct[i : i + 64]
+        for j, b in enumerate(chunk):
+            out[i + j] = b ^ ks[j]
+    return bytes(out)
 
 TCVM = os.environ.get("PP_TCVM_BIN", "/usr/local/bin/tcvm")
 STORE = os.environ.get("PP_STORE_DIR", "/var/lib/pricklypear/store")
@@ -383,6 +494,7 @@ def _discover_trusted_tpack_dirs() -> tuple[list[str], list[str]]:
     tuna_native = os.environ.get("TUNA_NATIVE", os.path.join(repo_root, "tuna-native"))
     tpack_repos = os.environ.get("TPACK_REPOS", os.path.join(repo_root, "tpack-repos"))
     candidates = [
+        os.path.join(root, "tpacks"),
         os.path.join(root, "bundles"),
         os.path.join(tuna_native, "libraries"),
         os.path.join(tuna_native, "seed"),
@@ -812,8 +924,8 @@ def load_host_vault_env(path: str) -> dict[str, str]:
 def unseal_envelope(priv_hex: str, env_doc: dict, expected_user: str, expected_slot: str) -> str:
     if env_doc.get("version") != "v1":
         raise ValueError(f"unsupported sealed envelope version: {env_doc.get('version')!r}")
-    priv = X25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex.strip()))
-    host_pub = priv.public_key().public_bytes_raw()
+    priv_bytes = bytes.fromhex(priv_hex.strip())
+    host_pub = _x25519_public(priv_bytes)
     if env_doc.get("host_pub_hex", "").lower() != host_pub.hex():
         raise ValueError("sealed envelope host_pub mismatch")
     expected_aad = f"pp-key:v1:{expected_user}:{expected_slot}".encode("utf-8")
@@ -826,11 +938,11 @@ def unseal_envelope(priv_hex: str, env_doc: dict, expected_user: str, expected_s
         raise ValueError("sealed envelope eph_pub invalid length")
     if len(nonce) != 12:
         raise ValueError("sealed envelope nonce invalid length")
-    shared = priv.exchange(X25519PublicKey.from_public_bytes(eph_pub))
+    shared = _x25519_exchange(priv_bytes, eph_pub)
     if not any(shared):
         raise ValueError("sealed envelope produced all-zero X25519 shared secret")
     aead_key = hashlib.sha256(b"pp-sealed-key:v1:" + shared + eph_pub + host_pub).digest()
-    pt = ChaCha20Poly1305(aead_key).decrypt(nonce, ct, expected_aad)
+    pt = _aead_chacha20_poly1305_decrypt(aead_key, nonce, ct, expected_aad)
     return pt.decode("utf-8")
 
 
@@ -938,9 +1050,9 @@ def drain_user(user: str, key_env: str, base_url: str | None = None) -> str:
 
 def cmd_init_vault(key_path: str, pub_path: str) -> int:
     if not os.path.exists(key_path):
-        priv = X25519PrivateKey.generate()
-        priv_hex = priv.private_bytes_raw().hex()
-        pub_hex = priv.public_key().public_bytes_raw().hex()
+        priv_bytes = os.urandom(32)
+        priv_hex = priv_bytes.hex()
+        pub_hex = _x25519_public(priv_bytes).hex()
         os.makedirs(os.path.dirname(key_path) or ".", exist_ok=True)
         fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         try:
@@ -959,8 +1071,7 @@ def cmd_init_vault(key_path: str, pub_path: str) -> int:
         os.chmod(pub_path, 0o644)
     else:
         priv_hex = read_vault_private_key(key_path)
-        priv = X25519PrivateKey.from_private_bytes(bytes.fromhex(priv_hex))
-        pub_hex = priv.public_key().public_bytes_raw().hex()
+        pub_hex = _x25519_public(bytes.fromhex(priv_hex)).hex()
         with open(pub_path, "w", encoding="utf-8") as fp:
             fp.write(pub_hex + "\n")
         os.chmod(pub_path, 0o644)

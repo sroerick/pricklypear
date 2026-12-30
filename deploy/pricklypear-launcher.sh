@@ -272,19 +272,23 @@ if [[ -x "$RUNTIME_DIR/bin/pp-syncd" ]] && command -v python3 >/dev/null 2>&1; t
   PIDS+=("$!")
 fi
 
-# Start optional local Horse worker loop if python3 + cryptography are available
+# Start local streaming Horse worker (zero external Python deps — uses stdlib X25519+ChaCha20-Poly1305)
+HORSE_NOTE=""
 if [[ -x "$RUNTIME_DIR/bin/pp-horse-worker-run" && -f "$SECRETS_DIR/vault.key" ]] && command -v python3 >/dev/null 2>&1; then
-  if python3 -c "import cryptography" >/dev/null 2>&1; then
-    (
-      while true; do
-        PP_TCVM_BIN="$TCVM" PP_STORE_DIR="$STORE_DIR" PP_VAULT_KEY="$SECRETS_DIR/vault.key" \
-          PP_VAULT_PUB="$SECRETS_DIR/vault.pub" \
-          "$RUNTIME_DIR/bin/pp-horse-worker-run" >/dev/null 2>&1 || true
-        sleep 3
-      done
-    ) &
-    PIDS+=("$!")
-  fi
+  WORKER_PORT="$(pick_port 18087)"
+  PP_TCVM_BIN="$TCVM" \
+    PP_STORE_DIR="$STORE_DIR" \
+    PP_VAULT_KEY="$SECRETS_DIR/vault.key" \
+    PP_VAULT_PUB="$SECRETS_DIR/vault.pub" \
+    PP_TRUSTED_TPACKS_DIR="$TPACKS_DIR" \
+    PP_WORKER_BIND="127.0.0.1" \
+    PP_WORKER_PORT="$WORKER_PORT" \
+    PP_WORKER_INTERVAL="${PP_WORKER_INTERVAL:-1}" \
+    python3 "$RUNTIME_DIR/bin/pp-horse-worker-run" --serve >>"$DATA_DIR/horse-worker.log" 2>&1 &
+  PIDS+=("$!")
+  HORSE_NOTE="running (http://127.0.0.1:${WORKER_PORT}, log: ${DATA_DIR}/horse-worker.log)"
+else
+  HORSE_NOTE="disabled (missing python3 or vault.key)"
 fi
 
 # Mint single-use 60-second loopback bootstrap login token
@@ -304,6 +308,7 @@ echo ""
 echo "=================================================================="
 echo "  Pricklypear OS is running locally! (user: ${USER_NAME})"
 echo "  Data:  ${DATA_DIR}"
+echo "  Horse: ${HORSE_NOTE}"
 echo "  Open:  ${LOGIN_URL}"
 echo "  Stop:  Press Ctrl+C"
 echo "=================================================================="
