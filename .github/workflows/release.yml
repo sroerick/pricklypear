@@ -41,10 +41,13 @@ jobs:
           bash -n docker/entrypoint-worker.sh
           bash -n docker/entrypoint-showcase.sh
           bash -n docker/pp-docker-ctl
+          sh -n deploy/pp-syncd
+          sh -n deploy/pp-horse-worker-run
+          sh -n deploy/pp-blobd
 
       - name: Check Python script syntax
         run: |
-          python3 -m py_compile deploy/pp-blobd deploy/pp-horse-worker-run deploy/seed-showcase.py deploy/bt-demo-swarm.py scripts/test_pricklypear_os.py scripts/test_public_signups.py scripts/test_download_and_run.py
+          python3 -m py_compile deploy/seed-showcase.py deploy/bt-demo-swarm.py scripts/test_pricklypear_os.py scripts/test_public_signups.py scripts/test_download_and_run.py
 
       - name: Validate compose.yml (default, tls, and showcase profiles)
         run: |
@@ -159,7 +162,7 @@ jobs:
           curl -fsS -H "Authorization: Bearer ci-tok-123" -H "Content-Type: application/json" \
             -d "{\"slot\":\"openai\",\"provider\":\"openai\",\"api_key\":\"${secret}\"}" \
             http://127.0.0.1:18080/api/profile/keys | grep -q "USER:openai"
-          unsealed="$(docker exec -e PP_ALLOW_UNSEAL_TEST=1 pp-worker python3 /usr/local/bin/pp-horse-worker-run --unseal-test admin openai)"
+          unsealed="$(docker exec -e PP_ALLOW_UNSEAL_TEST=1 pp-worker /usr/local/bin/pp-horse-worker-run --unseal-test admin openai)"
           test "$unsealed" = "$secret"
 
           # Verify cross-container Horse notes_write -> web /notes

@@ -229,7 +229,6 @@ def test_worker_speedups_and_guards() -> None:
 def run_all_tests() -> None:
     test_worker_speedups_and_guards()
     rel_mod = load_module("pp_factory_release_mod", SCRIPT_DIR / "pp-factory-release")
-    worker_run_mod = load_module("pp_horse_worker_run_mod", PP_ROOT / "deploy" / "pp-horse-worker-run")
 
     with tempfile.TemporaryDirectory(prefix="pp-factory-e2e-") as tmp:
         tmp_dir = Path(tmp)
@@ -241,10 +240,16 @@ def run_all_tests() -> None:
         tpacks = [str(p) for p in base_tpack_list(PP_ROOT / "bundles")]
         subprocess.run([str(TCVM_BIN), "boot", str(store_dir), *tpacks], check=True, stdout=subprocess.DEVNULL)
 
-        # Verify worker image integrity stays 100% green with pp_factory.tpack in system/main
-        pkgs = worker_run_mod.verify_worker_image_integrity(str(store_dir))
+        # Verify pure-Tuna worker image integrity stays 100% green with pp_factory.tpack in system/main
+        vi_env = dict(os.environ)
+        vi_env["PP_STORE_DIR"] = str(store_dir)
+        vi_out = subprocess.check_output(
+            [str(PP_ROOT / "deploy" / "pp-horse-worker-run"), "--verify-integrity"],
+            env=vi_env, text=True,
+        )
+        pkgs = json.loads(vi_out).get("packages") or {}
         assert "pkg/pp_factory" in pkgs, f"pkg/pp_factory missing from system/main: {sorted(pkgs.keys())}"
-        print("PASS 1: booted image with pkg/pp_factory & verify_worker_image_integrity passed")
+        print("PASS 1: booted image with pkg/pp_factory & pure-Tuna verify-integrity passed")
 
         admin_pass = "fact-" + secrets.token_hex(8)
         admin_tok = "tok-" + secrets.token_hex(16)

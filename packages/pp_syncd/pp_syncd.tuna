@@ -1,0 +1,1545 @@
+-- pkg/pp_syncd: 100% Pure-Tuna Capability-Separated Merkle CAS Sync Sidecar.
+--
+-- Zero-Python replacement for `deploy/pp-syncd`, compiled via `tcvm build` into
+-- a standalone static zero-libc x86-64 ELF binary.
+--
+-- Responsibilities:
+--   1. Bootstraps pre-paired remote sync credentials from `$PP_SECRETS_DIR/sync.json`
+--      when launched from a personal exported executable.
+--   2. Reads the CAS sync mailbox (`sync/system/users`, `sync/u/<user>/{config,cmd,status}`)
+--      and unseals X25519 + RFC 8439 ChaCha20-Poly1305 envelopes purely in Tuna
+--      using `pkg/tcvm_crypto_aead` and `$PP_VAULT_KEY` (0600).
+--   3. Runs bidirectional Merkle CAS sync (`/api/sync/*`) using native `store.get_raw`
+--      and `pkg/pp_cas_sync` with SHA-256 verification and non-destructive divergence
+--      reporting (`sync/u/<user>/remote_heads` + `diverged_roots`) for visual 3-way merge.
+--   4. Executes 1-click "Push & Promote to Self-Hosted Server" via `POST /api/sync/claim`.
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold, list_take,
+  list_mem, kv_get, kv_set, kv_del, kv_keys, dedup, sort_bytes,
+  bytes_len, bytes_slice, bytes_slice_from, bytes_at, bytes_find, bytes_trim,
+  bytes_join, bytes_split, bytes_replace, bytes_starts_with, bytes_contains,
+  bytes_sha256, int_to_bytes, bytes_to_int, ascii_lower,
+  is_digit, is_upper, is_lower, is_alnum, is_hex
+]
+import "core/bytes" [
+  byte_of, hex_encode, hex_decode, base64_encode, base64_decode
+]
+import "core/json" [
+  json_parse, json_encode, json_get, json_as_str, json_as_int, json_as_bool,
+  json_as_arr, json_as_obj, jobj, jstr, jint, jbool, jnull, jarr,
+  jget_str, jget_int, jget_bool, jget_arr, jget_obj
+]
+import "core/fs" [
+  fs_exists, fs_list, fs_mkdir_p, fs_read_text, fs_write_file_atomic, fs_unlink
+]
+import "pkg/tcvm_crypto_aead" [
+  tcvm_crypto_aead_ct_eq,
+  tcvm_crypto_aead_is_all_zero,
+  tcvm_crypto_aead_hex_decode,
+  tcvm_crypto_aead_hex_encode,
+  tcvm_crypto_aead_aead_encrypt,
+  tcvm_crypto_aead_aead_decrypt,
+  tcvm_crypto_aead_x25519_public,
+  tcvm_crypto_aead_x25519_shared_secret
+]
+import "pkg/pp_cas_sync" [
+  pp_cas_sync_is_hex64,
+  pp_cas_sync_tpk3_decode,
+  pp_cas_sync_extract_refs,
+  pp_cas_sync_get_object,
+  pp_cas_sync_put_object_raw,
+  pp_cas_sync_put_object_b64
+]
+
+-- ============================================================================
+-- 1. Pure String, Hex, URL, Root Naming & Validation Helpers (caps [])
+-- ============================================================================
+
+def syncd_max_log_entries = 30
+def syncd_max_closure_nodes = 4096
+def syncd_max_reach_nodes = 4096
+
+def syncd_hex_digit n =
+  match n with
+  | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+  | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+  | 8 -> "8" | 9 -> "9" | 10 -> "a" | 11 -> "b"
+  | 12 -> "c" | 13 -> "d" | 14 -> "e" | _ -> "f"
+
+def syncd_hex_byte b =
+  syncd_hex_digit (b / 16) ++ syncd_hex_digit (b % 16)
+
+def syncd_hex_upper_digit n =
+  match n with
+  | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+  | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+  | 8 -> "8" | 9 -> "9" | 10 -> "A" | 11 -> "B"
+  | 12 -> "C" | 13 -> "D" | 14 -> "E" | _ -> "F"
+
+def syncd_hex_upper_byte b =
+  syncd_hex_upper_digit (b / 16) ++ syncd_hex_upper_digit (b % 16)
+
+def syncd_is_unreserved_url_byte b =
+  is_alnum b || b == 45 || b == 46 || b == 95 || b == 126
+
+export def pp_syncd_url_encode s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at s i in
+      let piece =
+        if syncd_is_unreserved_url_byte b then byte_of b
+        else "%" ++ syncd_hex_upper_byte b
+      in
+      go (i + 1) (piece :: acc)
+  in
+  go 0 []
+
+export def pp_syncd_encode_root_filename name =
+  let n = bytes_len name in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev (".root" :: acc))
+    else
+      let b = bytes_at name i in
+      let piece =
+        if is_alnum b || b == 45 || b == 95 then byte_of b
+        else "_" ++ syncd_hex_byte b
+      in
+      go (i + 1) (piece :: acc)
+  in
+  go 0 []
+
+export def pp_syncd_decode_root_filename fname =
+  let n = bytes_len fname in
+  if n <= 5 || bytes_slice fname (n - 5) 5 != ".root" then <"none" |>
+  else
+    let stem = bytes_slice fname 0 (n - 5) in
+    let r1 = bytes_replace "_2f" "/" stem in
+    let r2 = bytes_replace "_2e" "." r1 in
+    <"some" | r2>
+
+export def pp_syncd_safe_slug s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at s i in
+      let piece =
+        if is_alnum b || b == 46 || b == 95 || b == 45 then byte_of b
+        else "_"
+      in
+      go (i + 1) (piece :: acc)
+  in
+  go 0 []
+
+export def pp_syncd_strip_trailing_slashes url =
+  let s = bytes_trim url in
+  let rec go cur =
+    let n = bytes_len cur in
+    if n > 0 && bytes_at cur (n - 1) == 47 then go (bytes_slice cur 0 (n - 1))
+    else cur
+  in
+  go s
+
+export def pp_syncd_join_url base path =
+  let b = pp_syncd_strip_trailing_slashes base in
+  if bytes_starts_with "/" path then b ++ path else b ++ "/" ++ path
+
+export def pp_syncd_ends_with sfx s =
+  let n = bytes_len s in
+  let m = bytes_len sfx in
+  n >= m && bytes_slice s (n - m) m == sfx
+
+export def pp_syncd_root_shape_ok name =
+  let n = bytes_len name in
+  if n == 0 || n > 128 then false
+  else
+    let rec chk i =
+      if i >= n then true
+      else
+        let b = bytes_at name i in
+        if is_alnum b || b == 45 || b == 95 || b == 46 then chk (i + 1)
+        else false
+    in
+    chk 0
+
+export def pp_syncd_is_syncable_root rname =
+  if rname == "" || rname == "system/main" then false
+  else if bytes_starts_with "erde/" rname || bytes_starts_with "horse/" rname then false
+  else if bytes_starts_with "vault/" rname || bytes_starts_with "os/" rname then false
+  else if bytes_starts_with "sync/" rname then false
+  else true
+
+export def pp_syncd_is_personal_root user rname =
+  if not (pp_syncd_is_syncable_root rname) || user == "" then false
+  else
+    bytes_starts_with ("branch/" ++ user ++ "/") rname
+    || bytes_starts_with ("repl/" ++ user ++ "/") rname
+    || bytes_starts_with ("data/u/" ++ user ++ "/") rname
+    || bytes_starts_with ("data.u." ++ user ++ ".") rname
+    || bytes_starts_with ("live/" ++ user ++ "/") rname
+
+def syncd_str_or k obj fallback =
+  match jget_str k obj with
+  | <"some" | s> -> if s == "" then fallback else s
+  | _ -> fallback
+
+def syncd_str_exact k obj fallback =
+  match jget_str k obj with
+  | <"some" | s> -> s
+  | _ -> fallback
+
+def syncd_bool_or k obj fallback =
+  match jget_bool k obj with
+  | <"some" | b> -> b
+  | _ -> fallback
+
+def syncd_int_or k obj fallback =
+  match jget_int k obj with
+  | <"some" | n> -> n
+  | _ -> fallback
+
+export def pp_syncd_parse_hex_lines raw =
+  let lines = bytes_split "\n" raw in
+  let rec go xs acc =
+    match xs with
+    | [] -> list_rev acc
+    | ln :: rest ->
+        let h = bytes_trim ln in
+        if pp_cas_sync_is_hex64 h then go rest (h :: acc)
+        else go rest acc
+  in
+  go lines []
+
+export def pp_syncd_parse_status_lines user raw =
+  let lines = bytes_split "\n" raw in
+  let rec go xs acc =
+    match xs with
+    | [] -> acc
+    | ln :: rest ->
+        let t = bytes_trim ln in
+        let sp = bytes_find t " " in
+        if sp > 0 then
+          let rn = bytes_trim (bytes_slice t 0 sp) in
+          let rh = bytes_trim (bytes_slice_from t (sp + 1)) in
+          if pp_syncd_is_personal_root user rn && pp_cas_sync_is_hex64 rh then
+            go rest (kv_set rn rh acc)
+          else go rest acc
+        else go rest acc
+  in
+  go lines []
+
+export def pp_syncd_kv_from_jobj obj_opt =
+  match obj_opt with
+  | <"some" | kvs> ->
+      list_fold (fn acc pair ->
+        match pair with
+        | <k, v> ->
+            (match json_as_str (<"some" | v>) with
+             | <"some" | s> when pp_cas_sync_is_hex64 s -> kv_set k s acc
+             | _ -> acc)
+        | _ -> acc) [] kvs
+  | _ -> []
+
+export def pp_syncd_kv_to_jobj kv =
+  jobj (list_map (fn pair ->
+    match pair with
+    | <k, v> -> <k, jstr v>
+    | _ -> <"", jstr "">) kv)
+
+export def pp_syncd_append_log ts_label msg entries =
+  let line = "[" ++ ts_label ++ "] " ++ msg in
+  list_take syncd_max_log_entries (line :: entries)
+
+export def pp_syncd_pad2 n =
+  let s = int_to_bytes n in
+  if bytes_len s < 2 then "0" ++ s else s
+
+export def pp_syncd_fmt_hms unix_sec =
+  let day_s = unix_sec % 86400 in
+  let hh = day_s / 3600 in
+  let mm = (day_s % 3600) / 60 in
+  let ss = day_s % 60 in
+  pp_syncd_pad2 hh ++ ":" ++ pp_syncd_pad2 mm ++ ":" ++ pp_syncd_pad2 ss
+
+-- ============================================================================
+-- 2. Pure-Tuna X25519 + RFC 8439 ChaCha20-Poly1305 Envelope Codec (caps [])
+-- ============================================================================
+
+export def pp_syncd_vault_aad user slot =
+  "pp-sync:v1:" ++ user ++ ":" ++ slot
+
+export def pp_syncd_derive_aead_key shared32 eph_pub32 host_pub32 =
+  let k_hex = bytes_sha256 ("pp-sealed-key:v1:" ++ shared32 ++ eph_pub32 ++ host_pub32) in
+  tcvm_crypto_aead_hex_decode k_hex
+
+export def pp_syncd_seal_envelope_pure eph_priv32 nonce12 host_pub_hex user slot plaintext =
+  if bytes_len eph_priv32 != 32 then <"err" | "bad_eph_priv">
+  else if bytes_len nonce12 != 12 then <"err" | "bad_nonce">
+  else
+    let? host_pub32 = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim host_pub_hex)) in
+    if bytes_len host_pub32 != 32 then <"err" | "bad_host_pub">
+    else
+      let? eph_pub32 = tcvm_crypto_aead_x25519_public eph_priv32 in
+      let? shared32 = tcvm_crypto_aead_x25519_shared_secret eph_priv32 host_pub32 in
+      if tcvm_crypto_aead_is_all_zero shared32 then <"err" | "zero_shared_secret">
+      else
+        let? aead_key = pp_syncd_derive_aead_key shared32 eph_pub32 host_pub32 in
+        let aad = pp_syncd_vault_aad user slot in
+        let? ct = tcvm_crypto_aead_aead_encrypt aead_key nonce12 aad plaintext in
+        <"ok" | <"sealed_sync" |
+          "v1",
+          slot,
+          tcvm_crypto_aead_hex_encode host_pub32,
+          tcvm_crypto_aead_hex_encode eph_pub32,
+          tcvm_crypto_aead_hex_encode nonce12,
+          tcvm_crypto_aead_hex_encode ct>>
+
+export def pp_syncd_unseal_aead_json aead_key nonce12 ct_raw expected_user expected_slot =
+  let aad = pp_syncd_vault_aad expected_user expected_slot in
+  let? pt = tcvm_crypto_aead_aead_decrypt ct_raw aead_key nonce12 aad in
+  match json_parse pt with
+  | <"ok" | doc> -> <"ok" | doc>
+  | _ -> <"err" | "invalid_secret_json">
+
+export def pp_syncd_unseal_envelope priv_hex env_val expected_user expected_slot =
+  match env_val with
+  | <"sealed_sync" | ver, slot, host_pub_hex, eph_pub_hex, nonce_hex, ct_hex> ->
+      if ver != "v1" then <"err" | "unsupported_version">
+      else if slot != expected_slot then <"err" | "slot_mismatch">
+      else
+        let? priv32 = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim priv_hex)) in
+        if bytes_len priv32 != 32 then <"err" | "bad_priv_key">
+        else
+          let? host_pub32 = tcvm_crypto_aead_x25519_public priv32 in
+          let host_pub_calc = tcvm_crypto_aead_hex_encode host_pub32 in
+          if not (tcvm_crypto_aead_ct_eq host_pub_calc (ascii_lower (bytes_trim host_pub_hex))) then
+            <"err" | "host_pub_mismatch">
+          else
+            let? eph_pub32 = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim eph_pub_hex)) in
+            let? nonce12 = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim nonce_hex)) in
+            let? ct_raw = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim ct_hex)) in
+            if bytes_len eph_pub32 != 32 then <"err" | "bad_eph_pub">
+            else if bytes_len nonce12 != 12 then <"err" | "bad_nonce">
+            else
+              let? shared32 = tcvm_crypto_aead_x25519_shared_secret priv32 eph_pub32 in
+              if tcvm_crypto_aead_is_all_zero shared32 then <"err" | "zero_shared_secret">
+              else
+                let? aead_key = pp_syncd_derive_aead_key shared32 eph_pub32 host_pub32 in
+                pp_syncd_unseal_aead_json aead_key nonce12 ct_raw expected_user expected_slot
+  | _ -> <"err" | "missing_sealed_envelope">
+
+-- ============================================================================
+-- 3. Pure 3-Way Sync Classification & State Serialization (caps [])
+-- ============================================================================
+
+-- Classifies a single root given (local_h, remote_h, last_synced_h):
+--   "skip"          : both empty
+--   "in_sync"       : local == remote (non-empty)
+--   "ff_push"       : remote empty or remote == last (only local moved)
+--   "ff_pull"       : local empty or local == last (only remote moved)
+--   "check_ancestry": both local & remote moved independently since last
+export def pp_syncd_classify_root local_h remote_h last_h =
+  if local_h == "" && remote_h == "" then "skip"
+  else if local_h == remote_h then "in_sync"
+  else if local_h != "" && (remote_h == "" || remote_h == last_h) then "ff_push"
+  else if remote_h != "" && (local_h == "" || local_h == last_h) then "ff_pull"
+  else "check_ancestry"
+
+export def pp_syncd_default_state user =
+  {
+    user = user;
+    remote_url = "";
+    remote_user = user;
+    token = "";
+    enabled = false;
+    last_seq = 0;
+    last_heads = [];
+    remote_heads = [];
+    log = []
+  }
+
+export def pp_syncd_state_to_json st =
+  json_encode (jobj [
+    <"user", jstr st.user>;
+    <"remote_url", jstr st.remote_url>;
+    <"remote_user", jstr st.remote_user>;
+    <"token", jstr st.token>;
+    <"enabled", jbool st.enabled>;
+    <"last_seq", jint st.last_seq>;
+    <"last_heads", pp_syncd_kv_to_jobj st.last_heads>;
+    <"remote_heads", pp_syncd_kv_to_jobj st.remote_heads>;
+    <"log", jarr (list_map jstr (list_take syncd_max_log_entries st.log))>
+  ])
+
+export def pp_syncd_state_from_json user raw =
+  match json_parse raw with
+  | <"err" | _> -> pp_syncd_default_state user
+  | <"ok" | doc> ->
+      let log_xs =
+        match jget_arr "log" doc with
+        | <"some" | arr> ->
+            list_filter (fn s -> s != "")
+              (list_map (fn item -> match json_as_str (<"some" | item>) with | <"some" | s> -> s | _ -> "") arr)
+        | _ -> []
+      in
+      {
+        user = syncd_str_or "user" doc user;
+        remote_url = pp_syncd_strip_trailing_slashes (syncd_str_exact "remote_url" doc "");
+        remote_user = syncd_str_or "remote_user" doc user;
+        token = syncd_str_exact "token" doc "";
+        enabled = syncd_bool_or "enabled" doc false;
+        last_seq = syncd_int_or "last_seq" doc 0;
+        last_heads = pp_syncd_kv_from_jobj (jget_obj "last_heads" doc);
+        remote_heads = pp_syncd_kv_from_jobj (jget_obj "remote_heads" doc);
+        log = list_take syncd_max_log_entries log_xs
+      }
+
+export def pp_syncd_parse_remote_roots_json user raw =
+  match json_parse raw with
+  | <"err" | _> -> <"err" | "invalid_roots_json">
+  | <"ok" | doc> ->
+      let arr = match jget_arr "roots" doc with | <"some" | xs> -> xs | _ -> [] in
+      let kvs =
+        list_fold (fn acc item ->
+          let rn = syncd_str_exact "root" item "" in
+          let rh = syncd_str_exact "hash" item "" in
+          if pp_syncd_is_personal_root user rn && pp_cas_sync_is_hex64 rh then
+            kv_set rn rh acc
+          else acc) [] arr
+      in
+      <"ok" | kvs>
+
+export def pp_syncd_parse_live_root_names user raw =
+  match json_parse raw with
+  | <"err" | _> -> []
+  | <"ok" | doc> ->
+      let apps = match jget_arr "apps" doc with | <"some" | xs> -> xs | _ -> [] in
+      let init = ["live/" ++ user ++ "/index"] in
+      let all =
+        list_fold (fn acc item ->
+          let an = bytes_trim (syncd_str_exact "name" item "") in
+          if not (pp_syncd_root_shape_ok an) then acc
+          else
+            let acc1 = ("live/" ++ user ++ "/def/" ++ an) :: acc in
+            if pp_syncd_ends_with "_view" an && bytes_len an > 5 then
+              let base = bytes_slice an 0 (bytes_len an - 5) in
+              ("data/u/" ++ user ++ "/app/" ++ base) :: acc1
+            else acc1) init apps
+      in
+      sort_bytes (dedup all)
+
+-- ============================================================================
+-- 4. Direct CAS Store & Sync Mailbox Operations (caps [store])
+-- ============================================================================
+
+def syncd_root_hex rname =
+  match prim("store.get_root", rname) with
+  | <true, h> -> if pp_cas_sync_is_hex64 h then h else ""
+  | _ -> ""
+
+def syncd_store_load rname =
+  match prim("store.get_root", rname) with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, v> -> <"some" | h, v>
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+def syncd_store_save rname val =
+  let h = prim("store.put", val) in
+  let prev = prim("store.get_root", rname) in
+  if prim("store.cas_root", rname, prev, h) then <"ok" | h>
+  else
+    let prev2 = prim("store.get_root", rname) in
+    if prim("store.cas_root", rname, prev2, h) then <"ok" | h>
+    else <"err" | "cas_conflict">
+
+def syncd_set_root_hash rname h =
+  if not (pp_cas_sync_is_hex64 h) then false
+  else
+    let prev = prim("store.get_root", rname) in
+    if prim("store.cas_root", rname, prev, h) then true
+    else
+      let prev2 = prim("store.get_root", rname) in
+      prim("store.cas_root", rname, prev2, h)
+
+def syncd_store_has_hash h =
+  if not (pp_cas_sync_is_hex64 h) then false
+  else
+    match prim("store.get", h) with
+    | <true, _> -> true
+    | _ -> false
+
+def syncd_register_user user =
+  let rname = "sync/system/users" in
+  let cur =
+    match syncd_store_load rname with
+    | <"some" | _, xs> -> xs
+    | _ -> []
+  in
+  if list_mem user cur then <>
+  else
+    let _ = syncd_store_save rname (user :: cur) in
+    <>
+
+def syncd_list_users _ =
+  let reg =
+    match syncd_store_load "sync/system/users" with
+    | <"some" | _, xs> -> xs
+    | _ -> []
+  in
+  let ids =
+    match syncd_store_load "os/identities" with
+    | <"some" | _, xs> -> list_map (fn id -> id.name) xs
+    | _ -> []
+  in
+  list_filter (fn u -> u != "") (dedup (list_append reg ids))
+
+def syncd_load_config user =
+  match syncd_store_load ("sync/u/" ++ user ++ "/config") with
+  | <"some" | _, cfg> -> cfg
+  | _ -> { enabled = false; remote_url = ""; remote_user = user; mode = "local_only"; label = ""; updated_ts = 0 }
+
+def syncd_load_status user =
+  match syncd_store_load ("sync/u/" ++ user ++ "/status") with
+  | <"some" | _, st> -> st
+  | _ ->
+      {
+        state = "idle";
+        message = "Not connected to a remote server yet.";
+        last_sync_ts = 0;
+        remote_url = "";
+        remote_user = user;
+        local_only = true;
+        diverged_roots = [];
+        promoted_url = "";
+        promoted_user = "";
+        promoted_pass = "";
+        log = []
+      }
+
+def syncd_load_cmd user =
+  match syncd_store_load ("sync/u/" ++ user ++ "/cmd") with
+  | <"some" | _, c> -> <"some" | c>
+  | _ -> <"none" |>
+
+def syncd_load_sealed user slot =
+  match syncd_store_load ("vault/u/" ++ user ++ "/sync/" ++ slot) with
+  | <"some" | _, v> -> <"some" | v>
+  | _ -> <"none" |>
+
+def syncd_clear_promote_secret user =
+  let _ = syncd_store_save ("vault/u/" ++ user ++ "/sync/promote") (<"cleared" |>) in
+  <>
+
+def syncd_save_remote_heads user kv =
+  let clean =
+    list_filter (fn pair ->
+      match pair with
+      | <k, v> -> k != "" && pp_cas_sync_is_hex64 v
+      | _ -> false) kv
+  in
+  let _ = syncd_store_save ("sync/u/" ++ user ++ "/remote_heads") clean in
+  <>
+
+def syncd_save_config user en rurl ruser mode lbl now_s =
+  let _ = syncd_register_user user in
+  let rec_v = { enabled = en; remote_url = rurl; remote_user = ruser; mode = mode; label = lbl; updated_ts = now_s } in
+  let _ = syncd_store_save ("sync/u/" ++ user ++ "/config") rec_v in
+  <>
+
+def syncd_save_status user next_st =
+  let _ = syncd_register_user user in
+  let _ = syncd_store_save ("sync/u/" ++ user ++ "/status") next_st in
+  <>
+
+def syncd_discover_local_roots store_dir user =
+  let base = [
+    "branch/" ++ user ++ "/personal";
+    "repl/" ++ user ++ "/last";
+    "live/" ++ user ++ "/index";
+    "data/u/" ++ user ++ "/drive";
+    "data/u/" ++ user ++ "/notes";
+    "data/u/" ++ user ++ "/finance";
+    "data/u/" ++ user ++ "/tables";
+    "data/u/" ++ user ++ "/flashcards";
+    "data/u/" ++ user ++ "/workout";
+    "data/u/" ++ user ++ "/songs";
+    "data/u/" ++ user ++ "/dabar";
+    "data/u/" ++ user ++ "/structed"
+  ] in
+  let live_idx =
+    match syncd_store_load ("live/" ++ user ++ "/index") with
+    | <"some" | _, kvs> -> kvs
+    | _ -> []
+  in
+  let live_and_apps =
+    list_fold (fn acc kv ->
+      match kv with
+      | <dn, _> when pp_syncd_root_shape_ok dn ->
+          let acc1 = ("live/" ++ user ++ "/def/" ++ dn) :: acc in
+          if pp_syncd_ends_with "_view" dn && bytes_len dn > 5 then
+            let app_nm = bytes_slice dn 0 (bytes_len dn - 5) in
+            ("data/u/" ++ user ++ "/app/" ++ app_nm) :: acc1
+          else acc1
+      | _ -> acc) [] live_idx
+  in
+  let disk_roots =
+    if store_dir == "" then []
+    else
+      match fs_list (store_dir ++ "/roots") with
+      | <"ok" | entries> ->
+          list_fold (fn acc e ->
+            match pp_syncd_decode_root_filename e.name with
+            | <"some" | rname> when pp_syncd_is_personal_root user rname && pp_syncd_is_syncable_root rname ->
+                rname :: acc
+            | _ -> acc) [] entries
+      | _ -> []
+  in
+  let all_cands = dedup (list_append base (list_append (list_rev live_and_apps) disk_roots)) in
+  list_fold (fn acc r ->
+    let h = syncd_root_hex r in
+    if h != "" then kv_set r h acc else acc) [] all_cands
+
+-- Local CAS DAG reachability & closure extraction (cycle-safe, bounded)
+def syncd_extract_refs_of_hash h =
+  match prim("store.get", h) with
+  | <true, tr> -> pp_cas_sync_extract_refs tr
+  | _ -> []
+
+export def pp_syncd_is_reachable start_h target_h =
+  if not (pp_cas_sync_is_hex64 start_h) || not (pp_cas_sync_is_hex64 target_h) then false
+  else if start_h == target_h then true
+  else
+    let rec bfs q seen rem =
+      if rem <= 0 then false
+      else
+        match q with
+        | [] -> false
+        | h :: rest ->
+            let refs = syncd_extract_refs_of_hash h in
+            let rec scan rs q2 s2 =
+              match rs with
+              | [] -> <false, q2, s2>
+              | r :: rt ->
+                  if r == target_h then <true, q2, s2>
+                  else if list_mem r s2 then scan rt q2 s2
+                  else scan rt (r :: q2) (r :: s2)
+            in
+            let <hit, q2, s2> = scan refs rest seen in
+            if hit then true
+            else bfs q2 s2 (rem - 1)
+    in
+    bfs [start_h] [start_h] syncd_max_reach_nodes
+
+export def pp_syncd_collect_local_closure root_h =
+  if not (pp_cas_sync_is_hex64 root_h) || not (syncd_store_has_hash root_h) then []
+  else
+    let rec bfs q seen out rem =
+      if rem <= 0 then list_rev out
+      else
+        match q with
+        | [] -> list_rev out
+        | h :: rest ->
+            let refs = syncd_extract_refs_of_hash h in
+            let rec add_refs rs q2 s2 =
+              match rs with
+              | [] -> <q2, s2>
+              | r :: rt ->
+                  if list_mem r s2 || not (syncd_store_has_hash r) then add_refs rt q2 s2
+                  else add_refs rt (list_append q2 [r]) (r :: s2)
+            in
+            let <q2, s2> = add_refs refs rest seen in
+            bfs q2 s2 (h :: out) (rem - 1)
+    in
+    bfs [root_h] [root_h] [] syncd_max_closure_nodes
+
+-- ============================================================================
+-- 5. Filesystem State & Pre-Paired Personal Binary Bootstrap (caps [fs])
+-- ============================================================================
+
+def syncd_state_file secrets_dir user =
+  secrets_dir ++ "/sync-state." ++ pp_syncd_safe_slug user ++ ".json"
+
+def syncd_load_user_state secrets_dir user =
+  let p = syncd_state_file secrets_dir user in
+  match fs_read_text p 262144 with
+  | <"ok" | txt> -> pp_syncd_state_from_json user txt
+  | _ -> pp_syncd_default_state user
+
+def syncd_save_user_state secrets_dir user st =
+  let _ = fs_mkdir_p secrets_dir in
+  let p = syncd_state_file secrets_dir user in
+  let _ = fs_write_file_atomic p (pp_syncd_state_to_json st) in
+  <>
+
+def syncd_read_vault_key vault_key_path =
+  match fs_read_text vault_key_path 4096 with
+  | <"ok" | txt> ->
+      let h = ascii_lower (bytes_trim txt) in
+      if pp_cas_sync_is_hex64 h then <"ok" | h>
+      else <"err" | "invalid_vault_key">
+  | _ -> <"err" | "missing_vault_key">
+
+def syncd_bootstrap_prepaired secrets_dir now_s =
+  let p = secrets_dir ++ "/sync.json" in
+  let done_p = secrets_dir ++ "/.sync.json.imported" in
+  if not (fs_exists p) || fs_exists done_p then <>
+  else
+    match fs_read_text p 262144 with
+    | <"err" | _> -> <>
+    | <"ok" | raw> ->
+        (match json_parse raw with
+         | <"err" | _> -> <>
+         | <"ok" | doc> ->
+             let user = syncd_str_or "user" doc "admin" in
+             let rurl = pp_syncd_strip_trailing_slashes (syncd_str_exact "remote_url" doc "") in
+             let ruser = syncd_str_or "remote_user" doc user in
+             let tok = syncd_str_exact "token" doc "" in
+             let en = syncd_bool_or "enabled" doc true in
+             let lheads = pp_syncd_kv_from_jobj (jget_obj "last_heads" doc) in
+             if rurl == "" || not (bytes_starts_with "ppsync_" tok) then <>
+             else
+               let cur = syncd_load_user_state secrets_dir user in
+               let ts_lbl = pp_syncd_fmt_hms now_s in
+               let next_st = {
+                 user = user;
+                 remote_url = rurl;
+                 remote_user = ruser;
+                 token = tok;
+                 enabled = en;
+                 last_seq = cur.last_seq;
+                 last_heads = lheads;
+                 remote_heads = lheads;
+                 log = pp_syncd_append_log ts_lbl ("Pre-paired with " ++ rurl ++ " as '" ++ ruser ++ "'") cur.log
+               } in
+               let _ = syncd_save_user_state secrets_dir user next_st in
+               let _ = syncd_save_config user en rurl ruser (if en then "sync" else "local_only") "personal-binary" now_s in
+               let prev_cas = syncd_load_status user in
+               let _ = syncd_save_status user {
+                 state = if en then "synced" else "disconnected";
+                 message = "Pre-paired with " ++ rurl ++ " (ready to sync).";
+                 last_sync_ts = now_s;
+                 remote_url = rurl;
+                 remote_user = ruser;
+                 local_only = not en;
+                 diverged_roots = [];
+                 promoted_url = prev_cas.promoted_url;
+                 promoted_user = prev_cas.promoted_user;
+                 promoted_pass = prev_cas.promoted_pass;
+                 log = next_st.log
+               } in
+               let _ = syncd_save_remote_heads user lheads in
+               let _ = fs_write_file_atomic done_p "imported\n" in
+               <>)
+
+-- ============================================================================
+-- 6. HTTP Merkle Sync Client over `prim("http.fetch", ...)` (caps [http, store])
+-- ============================================================================
+
+def syncd_http_req method base_url path token body ctype =
+  let url = pp_syncd_join_url base_url path in
+  let h0 = [<"User-Agent", "pp-syncd-tuna/1.0">] in
+  let h1 = if token != "" then <"Authorization", "Bearer " ++ token> :: h0 else h0 in
+  let h2 = if ctype != "" then <"Content-Type", ctype> :: h1 else h1 in
+  match prim("http.fetch", method, url, h2, body) with
+  | <code, resp_body> -> <"ok" | code, resp_body>
+  | _ -> <"err" | "http_fetch_failed">
+
+def syncd_exchange_password base_url username password label =
+  let payload = json_encode (jobj [
+    <"username", jstr username>;
+    <"password", jstr password>;
+    <"label", jstr (if label == "" then "pp-syncd" else label)>
+  ]) in
+  match syncd_http_req "POST" base_url "/api/sync/token" "" payload "application/json" with
+  | <"err" | e> -> <"err" | e>
+  | <"ok" | code, body> ->
+      if code != 200 then <"err" | "mint_token_http_" ++ int_to_bytes code>
+      else
+        match json_parse body with
+        | <"ok" | doc> ->
+            let tok = syncd_str_exact "token" doc "" in
+            if bytes_starts_with "ppsync_" tok then <"ok" | tok>
+            else <"err" | "no_ppsync_token_returned">
+        | _ -> <"err" | "invalid_token_json">
+
+def syncd_discover_remote_roots base_url token user =
+  match syncd_http_req "GET" base_url "/api/sync/roots" token "" "" with
+  | <"err" | e> -> <"err" | e>
+  | <"ok" | code, body> ->
+      if code != 200 then <"err" | "remote_roots_http_" ++ int_to_bytes code>
+      else
+        let? base_map = pp_syncd_parse_remote_roots_json user body in
+        let merged =
+          match syncd_http_req "GET" base_url "/api/live" token "" "" with
+          | <"ok" | 200, lbody> ->
+              let live_names = pp_syncd_parse_live_root_names user lbody in
+              if live_names == [] then base_map
+              else
+                let qs = "roots=" ++ pp_syncd_url_encode (bytes_join "," live_names) in
+                (match syncd_http_req "GET" base_url ("/api/sync/status?" ++ qs) token "" "" with
+                 | <"ok" | 200, sbody> ->
+                     let live_map = pp_syncd_parse_status_lines user sbody in
+                     list_fold (fn acc pair ->
+                       match pair with
+                       | <k, v> -> kv_set k v acc
+                       | _ -> acc) base_map live_map
+                 | _ -> base_map)
+          | _ -> base_map
+        in
+        <"ok" | merged>
+
+def syncd_pull_closure base_url token rname remote_h =
+  if not (pp_cas_sync_is_hex64 remote_h) then <"ok" | 0>
+  else
+    let q_root = pp_syncd_url_encode rname in
+    let rec bfs q seen dl rem =
+      if rem <= 0 then <"ok" | dl>
+      else
+        match q with
+        | [] -> <"ok" | dl>
+        | h :: rest ->
+            let step_res =
+              if syncd_store_has_hash h then <"ok" | dl>
+              else
+                let path = "/api/sync/object/" ++ h ++ "?root=" ++ q_root ++ "&format=b64" in
+                match syncd_http_req "GET" base_url path token "" "" with
+                | <"err" | e> -> <"err" | e>
+                | <"ok" | code, body> ->
+                    if code != 200 then <"err" | "get_object_" ++ bytes_slice h 0 12 ++ "_http_" ++ int_to_bytes code>
+                    else
+                      match pp_cas_sync_put_object_b64 body with
+                      | <"err" | e> -> <"err" | "ingest_" ++ bytes_slice h 0 12 ++ ":" ++ e>
+                      | <"ok" | stored_h> ->
+                          if stored_h != h then <"err" | "hash_mismatch_" ++ bytes_slice h 0 12>
+                          else <"ok" | dl + 1>
+            in
+            match step_res with
+            | <"err" | e> -> <"err" | e>
+            | <"ok" | dl2> ->
+                let refs = syncd_extract_refs_of_hash h in
+                let rec enq rs q2 s2 =
+                  match rs with
+                  | [] -> <q2, s2>
+                  | r :: rt ->
+                      if list_mem r s2 then enq rt q2 s2
+                      else enq rt (list_append q2 [r]) (r :: s2)
+                in
+                let <q2, s2> = enq refs rest seen in
+                bfs q2 s2 dl2 (rem - 1)
+    in
+    bfs [remote_h] [remote_h] 0 syncd_max_closure_nodes
+
+def syncd_upload_missing_chunks base_url token missing_hs =
+  let rec go xs ul =
+    match xs with
+    | [] -> <"ok" | ul>
+    | mh :: rest ->
+        match pp_cas_sync_get_object mh with
+        | <"err" | _> -> go rest ul
+        | <"ok" | raw_tpk3> ->
+            let b64 = base64_encode raw_tpk3 in
+            match syncd_http_req "POST" base_url "/api/sync/object" token b64 "text/plain" with
+            | <"err" | e> -> <"err" | e>
+            | <"ok" | code, _> ->
+                if code == 200 || code == 201 then go rest (ul + 1)
+                else <"err" | "upload_object_" ++ bytes_slice mh 0 8 ++ "_http_" ++ int_to_bytes code>
+  in
+  go (list_rev missing_hs) 0
+
+def syncd_push_root base_url token rname local_h prev_remote_h =
+  let closure = pp_syncd_collect_local_closure local_h in
+  if closure == [] then <"err" | "empty_closure", 0>
+  else
+    let mbody = bytes_join "\n" closure ++ "\n" in
+    match syncd_http_req "POST" base_url "/api/sync/missing" token mbody "text/plain" with
+    | <"err" | e> -> <"err" | e, 0>
+    | <"ok" | code, mraw> ->
+        if code != 200 then <"err" | "missing_check_http_" ++ int_to_bytes code, 0>
+        else
+          let missing = pp_syncd_parse_hex_lines mraw in
+          match syncd_upload_missing_chunks base_url token missing with
+          | <"err" | e> -> <"err" | e, 0>
+          | <"ok" | ul> ->
+              let prev_q = if pp_cas_sync_is_hex64 prev_remote_h then prev_remote_h else "-" in
+              let qs = "root=" ++ pp_syncd_url_encode rname ++ "&prev=" ++ pp_syncd_url_encode prev_q in
+              match syncd_http_req "POST" base_url ("/api/sync/advance?" ++ qs) token local_h "text/plain" with
+              | <"err" | e> -> <"err" | e, ul>
+              | <"ok" | 200, _> -> <"ok" | ul>
+              | <"ok" | code3, r3> ->
+                  let clip = if bytes_len r3 > 100 then bytes_slice r3 0 100 else r3 in
+                  <"err" | "advance_http_" ++ int_to_bytes code3 ++ ":" ++ clip, ul>
+
+-- ============================================================================
+-- 7. Bidirectional Sync & Push/Promote Orchestration (caps [store, http, fs, host])
+-- ============================================================================
+
+def syncd_sync_one_root user force_code rurl tok rname lh rh prev_h acc =
+  let <lheads, rheads, pushed, pulled, divs, logs> = acc in
+  let cls = pp_syncd_classify_root lh rh prev_h in
+  let is_code_root = bytes_starts_with ("live/" ++ user ++ "/") rname in
+  match cls with
+  | "skip" -> acc
+  | "in_sync" ->
+      <kv_set rname lh lheads, kv_set rname rh rheads, pushed, pulled, divs, logs>
+  | "ff_push" ->
+      (match syncd_push_root rurl tok rname lh rh with
+       | <"ok" | ul> ->
+           let logs2 =
+             if ul > 0 then ("↑ Pushed " ++ rname ++ " (" ++ int_to_bytes ul ++ " chunks)") :: logs
+             else logs
+           in
+           <kv_set rname lh lheads, kv_set rname lh rheads, pushed + 1, pulled, divs, logs2>
+       | <"err" | err, _> ->
+           <lheads, rheads, pushed, pulled, divs, ("Push " ++ rname ++ " deferred: " ++ err) :: logs>)
+  | "ff_pull" ->
+      (match syncd_pull_closure rurl tok rname rh with
+       | <"ok" | dl> ->
+           let _ = syncd_set_root_hash rname rh in
+           let logs2 = ("↓ Pulled " ++ rname ++ " (" ++ int_to_bytes dl ++ " chunks)") :: logs in
+           <kv_set rname rh lheads, kv_set rname rh rheads, pushed, pulled + 1, divs, logs2>
+       | <"err" | err> ->
+           <lheads, rheads, pushed, pulled, divs, ("Pull " ++ rname ++ " failed: " ++ err) :: logs>)
+  | _ ->
+      -- Both local and remote moved: download remote closure first and test ancestry
+      (match syncd_pull_closure rurl tok rname rh with
+       | <"err" | err> ->
+           <lheads, rheads, pushed, pulled, divs, ("Diverged pull " ++ rname ++ " failed: " ++ err) :: logs>
+       | <"ok" | _> ->
+           if pp_syncd_is_reachable rh lh then
+             let _ = syncd_set_root_hash rname rh in
+             <kv_set rname rh lheads, kv_set rname rh rheads, pushed, pulled + 1, divs, ("↓ Fast-forwarded " ++ rname) :: logs>
+           else if pp_syncd_is_reachable lh rh || (force_code && is_code_root) then
+             (match syncd_push_root rurl tok rname lh rh with
+              | <"ok" | _> ->
+                  <kv_set rname lh lheads, kv_set rname lh rheads, pushed + 1, pulled, divs, ("↑ Fast-forwarded " ++ rname ++ " on remote") :: logs>
+              | <"err" | err, _> ->
+                  <lheads, kv_set rname rh rheads, pushed, pulled, rname :: divs, ("Push ff " ++ rname ++ " deferred: " ++ err) :: logs>)
+           else
+             <lheads, kv_set rname rh rheads, pushed, pulled, rname :: divs, ("⚡ Diverged " ++ rname ++ " — ready for 3-way merge") :: logs>)
+
+def syncd_run_sync user st local_roots now_s force_code =
+  let rurl = pp_syncd_strip_trailing_slashes st.remote_url in
+  let tok = st.token in
+  let ruser = if st.remote_user == "" then user else st.remote_user in
+  if rurl == "" || tok == "" then
+    <"err" | "Missing remote URL or sync token", st>
+  else
+    match syncd_discover_remote_roots rurl tok ruser with
+    | <"err" | e> -> <"err" | e, st>
+    | <"ok" | remote_map> ->
+        let all_keys = sort_bytes (dedup (list_append (kv_keys local_roots) (kv_keys remote_map))) in
+        let sync_keys = list_filter pp_syncd_is_syncable_root all_keys in
+        let init_acc = <st.last_heads, st.remote_heads, 0, 0, [], []> in
+        let <lh2, rh2, pushed, pulled, divs_rev, logs_rev> =
+          list_fold (fn acc rn ->
+            let lh = match kv_get rn local_roots with | <"some" | h> -> h | _ -> "" in
+            let rh = match kv_get rn remote_map with | <"some" | h> -> h | _ -> "" in
+            let ph = match kv_get rn st.last_heads with | <"some" | h> -> h | _ -> "" in
+            syncd_sync_one_root user force_code rurl tok rn lh rh ph acc) init_acc sync_keys
+        in
+        let divs = list_rev divs_rev in
+        let ts_lbl = pp_syncd_fmt_hms now_s in
+        let log2 =
+          list_fold (fn lg msg -> pp_syncd_append_log ts_lbl msg lg) st.log (list_rev logs_rev)
+        in
+        let next_st = {
+          user = st.user;
+          remote_url = rurl;
+          remote_user = ruser;
+          token = tok;
+          enabled = st.enabled;
+          last_seq = st.last_seq;
+          last_heads = lh2;
+          remote_heads = rh2;
+          log = log2
+        } in
+        let state_str = if divs != [] then "diverged" else "synced" in
+        let msg_str =
+          if divs != [] then
+            int_to_bytes (list_len divs) ++ " diverged root(s) — open 3-Way Merge below."
+          else
+            "In sync with " ++ rurl ++ " (↑" ++ int_to_bytes pushed ++ " pushed, ↓" ++ int_to_bytes pulled ++ " pulled)."
+        in
+        <"ok" | state_str, msg_str, divs, next_st>
+
+def syncd_run_promote user st sec_doc local_roots now_s =
+  let turl = pp_syncd_strip_trailing_slashes (syncd_str_exact "target_url" sec_doc "") in
+  let auser = syncd_str_or "admin_user" sec_doc "admin" in
+  let apass = syncd_str_exact "admin_password" sec_doc "" in
+  let atok = syncd_str_exact "admin_token" sec_doc "" in
+  let switch_rem = syncd_bool_or "switch_remote" sec_doc false in
+  if turl == "" then <"err" | "missing_target_url">
+  else
+    let claim_body =
+      if atok != "" then
+        json_encode (jobj [<"user", jstr user>; <"label", jstr "promoted-from-local">])
+      else
+        json_encode (jobj [
+          <"admin_user", jstr auser>;
+          <"admin_password", jstr apass>;
+          <"user", jstr user>;
+          <"label", jstr "promoted-from-local">
+        ])
+    in
+    match syncd_http_req "POST" turl "/api/sync/claim" atok claim_body "application/json" with
+    | <"err" | e> -> <"err" | e>
+    | <"ok" | code, cbody> ->
+        if code != 200 then
+          let clip = if bytes_len cbody > 140 then bytes_slice cbody 0 140 else cbody in
+          <"err" | "target_claim_http_" ++ int_to_bytes code ++ ":" ++ clip>
+        else
+          match json_parse cbody with
+          | <"err" | _> -> <"err" | "invalid_claim_json">
+          | <"ok" | cdoc> ->
+              let stok = syncd_str_exact "sync_token" cdoc "" in
+              let created_pw = syncd_str_exact "password" cdoc "" in
+              if stok == "" then <"err" | "claim_returned_no_sync_token">
+              else
+                let target_map =
+                  match syncd_discover_remote_roots turl stok user with
+                  | <"ok" | m> -> m
+                  | _ -> []
+                in
+                let keys = sort_bytes (list_filter pp_syncd_is_syncable_root (kv_keys local_roots)) in
+                let <pushed, ul_tot, new_heads, errs> =
+                  list_fold (fn acc rn ->
+                    let <p, u, nh, es> = acc in
+                    let lh = match kv_get rn local_roots with | <"some" | h> -> h | _ -> "" in
+                    if not (pp_cas_sync_is_hex64 lh) then acc
+                    else
+                      let prh = match kv_get rn target_map with | <"some" | h> -> h | _ -> "" in
+                      match syncd_push_root turl stok rn lh prh with
+                      | <"ok" | ul> -> <p + 1, u + ul, kv_set rn lh nh, es>
+                      | <"err" | e, ul> -> <p, u + ul, nh, ("Promote skip " ++ rn ++ ": " ++ e) :: es>)
+                    <0, 0, [], []> keys
+                in
+                let ts_lbl = pp_syncd_fmt_hms now_s in
+                let log1 = list_fold (fn lg e -> pp_syncd_append_log ts_lbl e lg) st.log (list_rev errs) in
+                let log2 = pp_syncd_append_log ts_lbl ("Promoted " ++ int_to_bytes pushed ++ " roots (" ++ int_to_bytes ul_tot ++ " Merkle chunks) to " ++ turl ++ " as '" ++ user ++ "'") log1 in
+                let next_st =
+                  if switch_rem then
+                    {
+                      user = st.user;
+                      remote_url = turl;
+                      remote_user = user;
+                      token = stok;
+                      enabled = true;
+                      last_seq = st.last_seq;
+                      last_heads = new_heads;
+                      remote_heads = new_heads;
+                      log = log2
+                    }
+                  else
+                    {
+                      user = st.user;
+                      remote_url = st.remote_url;
+                      remote_user = st.remote_user;
+                      token = st.token;
+                      enabled = st.enabled;
+                      last_seq = st.last_seq;
+                      last_heads = st.last_heads;
+                      remote_heads = st.remote_heads;
+                      log = log2
+                    }
+                in
+                <"ok" | turl, created_pw, pushed, ul_tot, switch_rem, next_st>
+
+def syncd_process_user store_dir secrets_dir vault_key_path now_s user =
+  let cfg = syncd_load_config user in
+  let st0 = syncd_load_user_state secrets_dir user in
+  let st1 =
+    if st0.remote_url == "" && cfg.remote_url != "" then
+      {
+        user = st0.user;
+        remote_url = pp_syncd_strip_trailing_slashes cfg.remote_url;
+        remote_user = if cfg.remote_user != "" then cfg.remote_user else st0.remote_user;
+        token = st0.token;
+        enabled = st0.enabled;
+        last_seq = st0.last_seq;
+        last_heads = st0.last_heads;
+        remote_heads = st0.remote_heads;
+        log = st0.log
+      }
+    else st0
+  in
+  let local_roots = syncd_discover_local_roots store_dir user in
+  let cmd_opt = syncd_load_cmd user in
+  let <has_cmd, cmd_seq, cmd_act, cmd_payload> =
+    match cmd_opt with
+    | <"some" | c> when c.seq > st1.last_seq -> <true, c.seq, ascii_lower (bytes_trim c.action), c.payload>
+    | _ -> <false, st1.last_seq, "", "">
+  in
+  let prev_cas = syncd_load_status user in
+  let ts_lbl = pp_syncd_fmt_hms now_s in
+  if has_cmd then
+    let st_seq = {
+      user = st1.user; remote_url = st1.remote_url; remote_user = st1.remote_user;
+      token = st1.token; enabled = st1.enabled; last_seq = cmd_seq;
+      last_heads = st1.last_heads; remote_heads = st1.remote_heads; log = st1.log
+    } in
+    match cmd_act with
+    | "disconnect" ->
+        let log2 = pp_syncd_append_log ts_lbl "Disconnected -> Local-Only mode" st_seq.log in
+        let st_done = {
+          user = st_seq.user; remote_url = st_seq.remote_url; remote_user = st_seq.remote_user;
+          token = st_seq.token; enabled = false; last_seq = cmd_seq;
+          last_heads = st_seq.last_heads; remote_heads = st_seq.remote_heads; log = log2
+        } in
+        let _ = syncd_save_user_state secrets_dir user st_done in
+        let _ = syncd_save_config user false st_done.remote_url st_done.remote_user "local_only" cfg.label now_s in
+        let _ = syncd_save_status user {
+          state = "disconnected"; message = "Local-Only mode (sync paused)."; last_sync_ts = now_s;
+          remote_url = st_done.remote_url; remote_user = st_done.remote_user; local_only = true;
+          diverged_roots = prev_cas.diverged_roots;
+          promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+          log = log2
+        } in
+        "disconnected"
+    | "reconnect" | "sync_now" | "fetch" | "push" ->
+        let force_code =
+          cmd_act == "push"
+          || (match json_parse cmd_payload with
+              | <"ok" | pdoc> -> syncd_bool_or "force_remote" pdoc false
+              | _ -> false)
+        in
+        let st_en = {
+          user = st_seq.user; remote_url = st_seq.remote_url; remote_user = st_seq.remote_user;
+          token = st_seq.token; enabled = if cmd_act == "reconnect" then true else st_seq.enabled;
+          last_seq = cmd_seq; last_heads = st_seq.last_heads; remote_heads = st_seq.remote_heads; log = st_seq.log
+        } in
+        (match syncd_run_sync user st_en local_roots now_s force_code with
+         | <"ok" | sstr, msg, divs, st_done> ->
+             let _ = syncd_save_user_state secrets_dir user st_done in
+             let _ = if cmd_act == "reconnect" then syncd_save_config user true st_done.remote_url st_done.remote_user "sync" cfg.label now_s else <> in
+             let _ = syncd_save_remote_heads user st_done.remote_heads in
+             let _ = syncd_save_status user {
+               state = sstr; message = msg; last_sync_ts = now_s;
+               remote_url = st_done.remote_url; remote_user = st_done.remote_user; local_only = not st_done.enabled;
+               diverged_roots = divs;
+               promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+               log = st_done.log
+             } in
+             sstr
+         | <"err" | e, st_err> ->
+             let log2 = pp_syncd_append_log ts_lbl ("Error: " ++ e) st_err.log in
+             let st_e2 = {
+               user = st_err.user; remote_url = st_err.remote_url; remote_user = st_err.remote_user;
+               token = st_err.token; enabled = st_err.enabled; last_seq = cmd_seq;
+               last_heads = st_err.last_heads; remote_heads = st_err.remote_heads; log = log2
+             } in
+             let _ = syncd_save_user_state secrets_dir user st_e2 in
+             let _ = syncd_save_status user {
+               state = "error"; message = e; last_sync_ts = now_s;
+               remote_url = st_e2.remote_url; remote_user = st_e2.remote_user; local_only = not st_e2.enabled;
+               diverged_roots = prev_cas.diverged_roots;
+               promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+               log = log2
+             } in
+             "error:" ++ e)
+    | "connect" ->
+        let conn_res =
+          let? priv_hex = syncd_read_vault_key vault_key_path in
+          let? env_v =
+            match syncd_load_sealed user "remote" with
+            | <"some" | v> -> <"ok" | v>
+            | _ -> <"err" | "missing_sealed_remote">
+          in
+          let? sec = pp_syncd_unseal_envelope priv_hex env_v user "remote" in
+          let rurl = pp_syncd_strip_trailing_slashes (syncd_str_exact "remote_url" sec "") in
+          let ruser = syncd_str_or "remote_user" sec user in
+          let tok0 = syncd_str_exact "token" sec "" in
+          let pw = syncd_str_exact "password" sec "" in
+          if rurl == "" then <"err" | "missing_remote_url">
+          else
+            let? tok =
+              if bytes_starts_with "ppsync_" tok0 then <"ok" | tok0>
+              else if pw != "" then syncd_exchange_password rurl ruser pw ("pp-syncd:" ++ user)
+              else <"err" | "provide_token_or_password">
+            in
+            let log1 = pp_syncd_append_log ts_lbl ("Connected to " ++ rurl ++ " as '" ++ ruser ++ "'") st_seq.log in
+            let st_c = {
+              user = user; remote_url = rurl; remote_user = ruser; token = tok;
+              enabled = true; last_seq = cmd_seq;
+              last_heads = []; remote_heads = []; log = log1
+            } in
+            <"ok" | st_c>
+        in
+        (match conn_res with
+         | <"err" | e> ->
+             let log2 = pp_syncd_append_log ts_lbl ("Connect error: " ++ e) st_seq.log in
+             let st_e = {
+               user = st_seq.user; remote_url = st_seq.remote_url; remote_user = st_seq.remote_user;
+               token = st_seq.token; enabled = st_seq.enabled; last_seq = cmd_seq;
+               last_heads = st_seq.last_heads; remote_heads = st_seq.remote_heads; log = log2
+             } in
+             let _ = syncd_save_user_state secrets_dir user st_e in
+             let _ = syncd_save_status user {
+               state = "error"; message = e; last_sync_ts = now_s;
+               remote_url = st_e.remote_url; remote_user = st_e.remote_user; local_only = not st_e.enabled;
+               diverged_roots = prev_cas.diverged_roots;
+               promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+               log = log2
+             } in
+             "error:" ++ e
+         | <"ok" | st_c> ->
+             (match syncd_run_sync user st_c local_roots now_s false with
+              | <"ok" | sstr, msg, divs, st_done> ->
+                  let _ = syncd_save_user_state secrets_dir user st_done in
+                  let _ = syncd_save_config user true st_done.remote_url st_done.remote_user "sync" cfg.label now_s in
+                  let _ = syncd_save_remote_heads user st_done.remote_heads in
+                  let _ = syncd_save_status user {
+                    state = sstr; message = msg; last_sync_ts = now_s;
+                    remote_url = st_done.remote_url; remote_user = st_done.remote_user; local_only = false;
+                    diverged_roots = divs;
+                    promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+                    log = st_done.log
+                  } in
+                  sstr
+              | <"err" | e, st_err> ->
+                  let log2 = pp_syncd_append_log ts_lbl ("Sync error: " ++ e) st_err.log in
+                  let st_e2 = {
+                    user = st_err.user; remote_url = st_err.remote_url; remote_user = st_err.remote_user;
+                    token = st_err.token; enabled = true; last_seq = cmd_seq;
+                    last_heads = st_err.last_heads; remote_heads = st_err.remote_heads; log = log2
+                  } in
+                  let _ = syncd_save_user_state secrets_dir user st_e2 in
+                  let _ = syncd_save_status user {
+                    state = "error"; message = e; last_sync_ts = now_s;
+                    remote_url = st_e2.remote_url; remote_user = st_e2.remote_user; local_only = false;
+                    diverged_roots = prev_cas.diverged_roots;
+                    promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+                    log = log2
+                  } in
+                  "error:" ++ e))
+    | "promote" ->
+        let prom_res =
+          let? priv_hex = syncd_read_vault_key vault_key_path in
+          let? env_v =
+            match syncd_load_sealed user "promote" with
+            | <"some" | v> -> <"ok" | v>
+            | _ -> <"err" | "missing_sealed_promote">
+          in
+          let? sec = pp_syncd_unseal_envelope priv_hex env_v user "promote" in
+          let _ = syncd_clear_promote_secret user in
+          syncd_run_promote user st_seq sec local_roots now_s
+        in
+        (match prom_res with
+         | <"ok" | turl, cpw, pushed, ul_tot, sw_rem, st_done> ->
+             let _ = syncd_save_user_state secrets_dir user st_done in
+             let _ = if sw_rem then syncd_save_config user true turl user "sync" "promoted" now_s else <> in
+             let _ = syncd_save_remote_heads user st_done.remote_heads in
+             let _ = syncd_save_status user {
+               state = if sw_rem || st_done.enabled then "synced" else "disconnected";
+               message = "Promoted " ++ int_to_bytes pushed ++ " roots (" ++ int_to_bytes ul_tot ++ " chunks) to " ++ turl ++ "!";
+               last_sync_ts = now_s;
+               remote_url = st_done.remote_url;
+               remote_user = st_done.remote_user;
+               local_only = not st_done.enabled;
+               diverged_roots = prev_cas.diverged_roots;
+               promoted_url = turl;
+               promoted_user = user;
+               promoted_pass = cpw;
+               log = st_done.log
+             } in
+             "promoted:" ++ int_to_bytes pushed
+         | <"err" | e> ->
+             let log2 = pp_syncd_append_log ts_lbl ("Promote error: " ++ e) st_seq.log in
+             let st_e = {
+               user = st_seq.user; remote_url = st_seq.remote_url; remote_user = st_seq.remote_user;
+               token = st_seq.token; enabled = st_seq.enabled; last_seq = cmd_seq;
+               last_heads = st_seq.last_heads; remote_heads = st_seq.remote_heads; log = log2
+             } in
+             let _ = syncd_save_user_state secrets_dir user st_e in
+             let _ = syncd_save_status user {
+               state = "error"; message = e; last_sync_ts = now_s;
+               remote_url = st_e.remote_url; remote_user = st_e.remote_user; local_only = not st_e.enabled;
+               diverged_roots = prev_cas.diverged_roots;
+               promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+               log = log2
+             } in
+             "error:" ++ e)
+    | _ ->
+        let _ = syncd_save_user_state secrets_dir user st_seq in
+        "ignored_cmd"
+  else if st1.enabled && st1.remote_url != "" && st1.token != "" then
+    match syncd_run_sync user st1 local_roots now_s false with
+    | <"ok" | sstr, msg, divs, st_done> ->
+        let _ = syncd_save_user_state secrets_dir user st_done in
+        let _ = syncd_save_remote_heads user st_done.remote_heads in
+        let _ = syncd_save_status user {
+          state = sstr; message = msg; last_sync_ts = now_s;
+          remote_url = st_done.remote_url; remote_user = st_done.remote_user; local_only = false;
+          diverged_roots = divs;
+          promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+          log = st_done.log
+        } in
+        sstr
+    | <"err" | e, st_err> ->
+        let log2 = pp_syncd_append_log ts_lbl ("Sync error: " ++ e) st_err.log in
+        let st_e2 = {
+          user = st_err.user; remote_url = st_err.remote_url; remote_user = st_err.remote_user;
+          token = st_err.token; enabled = st_err.enabled; last_seq = st_err.last_seq;
+          last_heads = st_err.last_heads; remote_heads = st_err.remote_heads; log = log2
+        } in
+        let _ = syncd_save_user_state secrets_dir user st_e2 in
+        let _ = syncd_save_status user {
+          state = "error"; message = e; last_sync_ts = now_s;
+          remote_url = st_e2.remote_url; remote_user = st_e2.remote_user; local_only = not st_e2.enabled;
+          diverged_roots = prev_cas.diverged_roots;
+          promoted_url = prev_cas.promoted_url; promoted_user = prev_cas.promoted_user; promoted_pass = prev_cas.promoted_pass;
+          log = log2
+        } in
+        "error:" ++ e
+  else "idle"
+
+def syncd_env_or name fallback =
+  match prim("host.env_get", name) with
+  | <true, v> when bytes_trim v != "" -> bytes_trim v
+  | _ -> fallback
+
+export def pp_syncd_tick _ =
+  let store_dir = syncd_env_or "PP_STORE_DIR" "" in
+  let secrets_dir = syncd_env_or "PP_SECRETS_DIR" "/secrets" in
+  let vault_key = syncd_env_or "PP_VAULT_KEY" (secrets_dir ++ "/vault.key") in
+  let now_s = prim("host.now_ns", <>) / 1000000000 in
+  let _ = syncd_bootstrap_prepaired secrets_dir now_s in
+  let users = syncd_list_users <> in
+  let results = list_map (fn u -> u ++ ":" ++ syncd_process_user store_dir secrets_dir vault_key now_s u) users in
+  if results == [] then "idle" else bytes_join " " results
+
+-- ============================================================================
+-- 8. Comprehensive Pure Acceptance Specs (`tcvm verify`)
+-- ============================================================================
+
+def test_hex_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+def test_hex_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+def test_hex_c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+
+def test_url_and_root_encoding _ =
+  pp_syncd_url_encode "data/u/alice/app/todo" == "data%2Fu%2Falice%2Fapp%2Ftodo"
+  && pp_syncd_url_encode "a-b_c.d~e" == "a-b_c.d~e"
+  && pp_syncd_encode_root_filename "data/u/alice/app/todo" == "data_2fu_2falice_2fapp_2ftodo.root"
+  && pp_syncd_encode_root_filename "branch/demo/personal" == "branch_2fdemo_2fpersonal.root"
+  && pp_syncd_decode_root_filename "data_2fu_2falice_2fapp_2ftodo.root" == <"some" | "data/u/alice/app/todo">
+  && pp_syncd_decode_root_filename "data_2eu_2ealice_2enotes_2edocs.root" == <"some" | "data.u.alice.notes.docs">
+  && pp_syncd_decode_root_filename "not_a_root.txt" == <"none" |>
+  && pp_syncd_safe_slug "alice.dev-1" == "alice.dev-1"
+  && pp_syncd_safe_slug "../bad/user" == ".._bad_user"
+  && pp_syncd_strip_trailing_slashes "https://pricklypear.rocks///" == "https://pricklypear.rocks"
+  && pp_syncd_join_url "https://pricklypear.rocks/" "/api/sync/roots" == "https://pricklypear.rocks/api/sync/roots"
+  && pp_syncd_join_url "http://127.0.0.1:8080" "api/sync/token" == "http://127.0.0.1:8080/api/sync/token"
+  && pp_syncd_ends_with "_view" "todo_view"
+  && not (pp_syncd_ends_with "_view" "todo")
+  && pp_syncd_fmt_hms 3661 == "01:01:01"
+  && pp_syncd_fmt_hms 0 == "00:00:00"
+
+def test_root_filtering _ =
+  pp_syncd_is_syncable_root "data/u/alice/app/todo"
+  && pp_syncd_is_syncable_root "live/alice/def/todo_view"
+  && pp_syncd_is_syncable_root "branch/alice/personal"
+  && not (pp_syncd_is_syncable_root "system/main")
+  && not (pp_syncd_is_syncable_root "erde/u/alice/thread/alice")
+  && not (pp_syncd_is_syncable_root "horse/u/alice/meta")
+  && not (pp_syncd_is_syncable_root "vault/u/alice/slot/fireworks")
+  && not (pp_syncd_is_syncable_root "os/identities")
+  && not (pp_syncd_is_syncable_root "sync/u/alice/status")
+  && pp_syncd_is_personal_root "alice" "data/u/alice/app/todo"
+  && pp_syncd_is_personal_root "alice" "data.u.alice.notes.docs"
+  && pp_syncd_is_personal_root "alice" "live/alice/index"
+  && not (pp_syncd_is_personal_root "alice" "data/u/bob/app/todo")
+  && not (pp_syncd_is_personal_root "alice" "vault/u/alice/sync/remote")
+  && pp_syncd_root_shape_ok "todo_view"
+  && not (pp_syncd_root_shape_ok "../evil")
+
+def test_three_way_classification _ =
+  pp_syncd_classify_root "" "" "" == "skip"
+  && pp_syncd_classify_root test_hex_a test_hex_a test_hex_a == "in_sync"
+  && pp_syncd_classify_root test_hex_a test_hex_a "" == "in_sync"
+  && pp_syncd_classify_root test_hex_a "" "" == "ff_push"
+  && pp_syncd_classify_root test_hex_b test_hex_a test_hex_a == "ff_push"
+  && pp_syncd_classify_root "" test_hex_a "" == "ff_pull"
+  && pp_syncd_classify_root test_hex_a test_hex_b test_hex_a == "ff_pull"
+  && pp_syncd_classify_root test_hex_b test_hex_c test_hex_a == "check_ancestry"
+  && pp_syncd_classify_root test_hex_b test_hex_c "" == "check_ancestry"
+
+def test_state_and_protocol_parsers _ =
+  let st = {
+    user = "alice";
+    remote_url = "https://pricklypear.rocks/";
+    remote_user = "alice";
+    token = "ppsync_0123456789abcdef";
+    enabled = true;
+    last_seq = 7;
+    last_heads = [<"data/u/alice/app/todo", test_hex_a>];
+    remote_heads = [<"data/u/alice/app/todo", test_hex_b>];
+    log = ["[01:02:03] Synced cleanly"]
+  } in
+  let rt = pp_syncd_state_from_json "alice" (pp_syncd_state_to_json st) in
+  let roots_json = "{\"ok\":true,\"roots\":[{\"root\":\"data/u/alice/app/todo\",\"hash\":\"" ++ test_hex_a ++ "\"},{\"root\":\"data/u/bob/app/todo\",\"hash\":\"" ++ test_hex_b ++ "\"},{\"root\":\"vault/u/alice/index\",\"hash\":\"" ++ test_hex_c ++ "\"}]}" in
+  let live_json = "{\"apps\":[{\"name\":\"todo_init\"},{\"name\":\"todo_view\"},{\"name\":\"../bad\"}]}" in
+  let status_txt = "data/u/alice/app/todo " ++ test_hex_a ++ "\nlive/alice/def/todo_view " ++ test_hex_b ++ "\n" in
+  let hex_lines = pp_syncd_parse_hex_lines (test_hex_a ++ "\ninvalid\n  " ++ test_hex_b ++ "  \n") in
+  let st_map = pp_syncd_parse_status_lines "alice" status_txt in
+  let live_names = pp_syncd_parse_live_root_names "alice" live_json in
+  rt.user == "alice"
+  && rt.remote_url == "https://pricklypear.rocks"
+  && rt.token == "ppsync_0123456789abcdef"
+  && rt.enabled
+  && rt.last_seq == 7
+  && kv_get "data/u/alice/app/todo" rt.last_heads == <"some" | test_hex_a>
+  && kv_get "data/u/alice/app/todo" rt.remote_heads == <"some" | test_hex_b>
+  && hex_lines == [test_hex_a; test_hex_b]
+  && kv_get "data/u/alice/app/todo" st_map == <"some" | test_hex_a>
+  && kv_get "live/alice/def/todo_view" st_map == <"some" | test_hex_b>
+  && list_mem "data/u/alice/app/todo" live_names
+  && list_mem "live/alice/def/todo_view" live_names
+  && list_mem "live/alice/index" live_names
+  && not (list_mem "live/alice/def/../bad" live_names)
+  && (match pp_syncd_parse_remote_roots_json "alice" roots_json with
+      | <"ok" | m> ->
+          kv_get "data/u/alice/app/todo" m == <"some" | test_hex_a>
+          && kv_get "data/u/bob/app/todo" m == <"none" |>
+          && kv_get "vault/u/alice/index" m == <"none" |>
+      | _ -> false)
+
+def test_aead_envelope_fast _ =
+  let shared_hex = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742" in
+  let eph_hex    = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f" in
+  let host_hex   = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a" in
+  let nonce_hex  = "070000004041424344454647" in
+  let secret_json = "{\"remote_url\":\"https://pricklypear.rocks\",\"remote_user\":\"demo\",\"token\":\"ppsync_abc\"}" in
+  match <tcvm_crypto_aead_hex_decode shared_hex, tcvm_crypto_aead_hex_decode eph_hex, tcvm_crypto_aead_hex_decode host_hex, tcvm_crypto_aead_hex_decode nonce_hex> with
+  | << "ok" | sh32>, <"ok" | ep32>, <"ok" | hp32>, <"ok" | nonce12>> ->
+      (match pp_syncd_derive_aead_key sh32 ep32 hp32 with
+       | <"ok" | aead_key> ->
+           let aad = pp_syncd_vault_aad "demo" "remote" in
+           (match tcvm_crypto_aead_aead_encrypt aead_key nonce12 aad secret_json with
+            | <"ok" | ct> ->
+                let ok_unseal =
+                  match pp_syncd_unseal_aead_json aead_key nonce12 ct "demo" "remote" with
+                  | <"ok" | doc> ->
+                      syncd_str_exact "remote_url" doc "" == "https://pricklypear.rocks"
+                      && syncd_str_exact "token" doc "" == "ppsync_abc"
+                  | _ -> false
+                in
+                let rej_wrong_user =
+                  match pp_syncd_unseal_aead_json aead_key nonce12 ct "eve" "remote" with
+                  | <"err" | _> -> true
+                  | _ -> false
+                in
+                let rej_wrong_slot =
+                  match pp_syncd_unseal_aead_json aead_key nonce12 ct "demo" "promote" with
+                  | <"err" | _> -> true
+                  | _ -> false
+                in
+                let tampered =
+                  if bytes_len ct > 2 then
+                    bytes_slice ct 0 (bytes_len ct - 1) ++ "\x00"
+                  else ct
+                in
+                let rej_tampered =
+                  match pp_syncd_unseal_aead_json aead_key nonce12 tampered "demo" "remote" with
+                  | <"err" | _> -> true
+                  | _ -> false
+                in
+                let rej_bad_ver =
+                  match pp_syncd_unseal_envelope host_hex <"sealed_sync" | "v2", "remote", host_hex, eph_hex, nonce_hex, ""> "demo" "remote" with
+                  | <"err" | "unsupported_version"> -> true
+                  | _ -> false
+                in
+                let rej_slot_hdr =
+                  match pp_syncd_unseal_envelope host_hex <"sealed_sync" | "v1", "promote", host_hex, eph_hex, nonce_hex, ""> "demo" "remote" with
+                  | <"err" | "slot_mismatch"> -> true
+                  | _ -> false
+                in
+                let rej_missing =
+                  match pp_syncd_unseal_envelope host_hex <> "demo" "remote" with
+                  | <"err" | "missing_sealed_envelope"> -> true
+                  | _ -> false
+                in
+                ok_unseal && rej_wrong_user && rej_wrong_slot && rej_tampered
+                && rej_bad_ver && rej_slot_hdr && rej_missing
+            | _ -> false)
+       | _ -> false)
+  | _ -> false
+
+export def pp_syncd_self_test_x25519 _ =
+  let host_priv_hex = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a" in
+  let eph_priv_hex  = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb" in
+  let nonce_hex     = "070000004041424344454647" in
+  let secret_json   = "{\"remote_url\":\"https://pricklypear.rocks\",\"remote_user\":\"demo\",\"token\":\"ppsync_abc\"}" in
+  match <tcvm_crypto_aead_hex_decode host_priv_hex, tcvm_crypto_aead_hex_decode eph_priv_hex, tcvm_crypto_aead_hex_decode nonce_hex> with
+  | << "ok" | hpriv>, <"ok" | epriv>, <"ok" | nonce>> ->
+      (match tcvm_crypto_aead_x25519_public hpriv with
+       | <"ok" | hpub> ->
+           let hpub_hex = tcvm_crypto_aead_hex_encode hpub in
+           (match pp_syncd_seal_envelope_pure epriv nonce hpub_hex "demo" "remote" secret_json with
+            | <"ok" | env_v> ->
+                let ok_unseal =
+                  match pp_syncd_unseal_envelope host_priv_hex env_v "demo" "remote" with
+                  | <"ok" | doc> ->
+                      syncd_str_exact "remote_url" doc "" == "https://pricklypear.rocks"
+                      && syncd_str_exact "token" doc "" == "ppsync_abc"
+                  | _ -> false
+                in
+                let rej_wrong_user =
+                  match pp_syncd_unseal_envelope host_priv_hex env_v "eve" "remote" with
+                  | <"err" | _> -> true
+                  | _ -> false
+                in
+                let rej_wrong_slot =
+                  match pp_syncd_unseal_envelope host_priv_hex env_v "demo" "promote" with
+                  | <"err" | _> -> true
+                  | _ -> false
+                in
+                let rej_wrong_key =
+                  match pp_syncd_unseal_envelope eph_priv_hex env_v "demo" "remote" with
+                  | <"err" | _> -> true
+                  | _ -> false
+                in
+                if ok_unseal && rej_wrong_user && rej_wrong_slot && rej_wrong_key then "ok"
+                else "fail"
+            | _ -> "fail_seal")
+       | _ -> "fail_pub")
+  | _ -> "fail_hex"
+
+export def main arg =
+  match bytes_trim arg with
+  | "selftest" -> pp_syncd_self_test_x25519 <>
+  | _ -> pp_syncd_tick <>
+
+def test_log_capping _ =
+  let rec fill k acc =
+    if k <= 0 then acc
+    else fill (k - 1) (pp_syncd_append_log "12:00:00" ("msg-" ++ int_to_bytes k) acc)
+  in
+  let lg = fill 45 [] in
+  list_len lg == syncd_max_log_entries
+  && (match lg with | hd :: _ -> hd == "[12:00:00] msg-1" | _ -> false)
+
+spec pp_syncd_classify_root
+  "Pure-Tuna Merkle CAS sync engine: URL/root encoding, strict personal-root filtering, 3-way sync classification, JSON state persistence, and log capping."
+  status implemented
+  caps []
+  accept "encodes URLs, root filenames, slugs, and HH:MM:SS timestamps accurately" =
+    test_url_and_root_encoding <>
+  accept "filters system, vault, Horse, and cross-tenant roots fail-closed" =
+    test_root_filtering <>
+  accept "classifies in-sync, fast-forward push/pull, and true divergence cleanly" =
+    test_three_way_classification <>
+  accept "round-trips JSON sync state and parses remote roots, live apps, and status maps" =
+    test_state_and_protocol_parsers <>
+  accept "caps activity log at 30 newest entries" =
+    test_log_capping <>
+
+spec pp_syncd_unseal_envelope
+  "Pure-Tuna X25519 + RFC 8439 ChaCha20-Poly1305 sync credential unsealer with strict AAD, header, and tamper validation."
+  status implemented
+  caps []
+  accept "round-trips RFC 8439 ChaCha20-Poly1305 sealed sync credentials and rejects wrong user, slot, version, or tampered ciphertext" =
+    test_aead_envelope_fast <>

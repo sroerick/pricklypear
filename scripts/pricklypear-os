@@ -126,6 +126,15 @@ cmd_build() {
 
   env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
     --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    pkg/pp_plans 0.1.0 \
+    "$ROOT/packages/pp_plans/pp_plans.tuna" \
+    "$ROOT/bundles/pp_plans.tpack" \
+    > "$ROOT/bundles/pp_plans.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_plans.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
     --dep "$LIBS/core_bytes.tpack" \
     --dep "$LIBS/core_json.tpack" \
     --dep "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" \
@@ -139,6 +148,7 @@ cmd_build() {
     --dep "$ROOT/bundles/pp_drive.tpack" \
     --dep "$ROOT/bundles/pp_htmx.tpack" \
     --dep "$ROOT/bundles/pp_docs.tpack" \
+    --dep "$ROOT/bundles/pp_plans.tpack" \
     pkg/pp_os_runtime 0.11.0 \
     "$ROOT/packages/pp_os_runtime/pp_os_runtime.tuna" \
     "$ROOT/bundles/pp_os_runtime.tpack" \
@@ -154,11 +164,71 @@ cmd_build() {
     --dep "$HORSE_BUNDLES/tcvm_horse_runner.tpack" \
     --dep "$ROOT/bundles/pp_bugs.tpack" \
     --dep "$ROOT/bundles/pp_docs.tpack" \
+    --dep "$ROOT/bundles/pp_plans.tpack" \
     pkg/pp_os_horse_worker 0.11.0 \
     "$ROOT/packages/pp_os_horse_worker/pp_os_horse_worker.tuna" \
     "$ROOT/bundles/pp_os_horse_worker.tpack" \
     > "$ROOT/bundles/pp_os_horse_worker.manifest"
   "$TCVM" verify "$ROOT/bundles/pp_os_horse_worker.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    --dep "$LIBS/core_fs.tpack" \
+    --dep "$LIBS/core_crypto.tpack" \
+    --dep "$ROOT/bundles/tcvm_crypto_aead.tpack" \
+    --dep "$ROOT/bundles/pp_cas_sync.tpack" \
+    pkg/pp_syncd 0.1.0 \
+    "$ROOT/packages/pp_syncd/pp_syncd.tuna" \
+    "$ROOT/bundles/pp_syncd.tpack" \
+    > "$ROOT/bundles/pp_syncd.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_syncd.tpack"
+  "$TCVM" build --self "$ROOT/bundles/pp_syncd.tpack" main "$ROOT/bundles/pp-syncd-bin"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    --dep "$LIBS/core_fs.tpack" \
+    --dep "$LIBS/core_crypto.tpack" \
+    --dep "$ROOT/bundles/tcvm_crypto_aead.tpack" \
+    pkg/pp_horse_worker 0.1.0 \
+    "$ROOT/packages/pp_horse_worker/pp_horse_worker.tuna" \
+    "$ROOT/bundles/pp_horse_worker.tpack" \
+    > "$ROOT/bundles/pp_horse_worker.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_horse_worker.tpack"
+  "$TCVM" build --self "$ROOT/bundles/pp_horse_worker.tpack" main "$ROOT/bundles/pp-horse-worker-bin"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    --dep "$LIBS/core_fs.tpack" \
+    --dep "$LIBS/core_http.tpack" \
+    --dep "$ROOT/bundles/pp_horse_worker.tpack" \
+    --dep "$ROOT/bundles/pp_os_horse_worker.tpack" \
+    pkg/pp_horse_server 0.1.0 \
+    "$ROOT/packages/pp_horse_server/pp_horse_server.tuna" \
+    "$ROOT/bundles/pp_horse_server.tpack" \
+    > "$ROOT/bundles/pp_horse_server.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_horse_server.tpack"
+
+  env TCVM_SELFHOST_FUEL=100000000000 "$TCVM" pack --no-stdlib --toolchain "$SEED" \
+    --dep "$LIBS/core_std.tpack" \
+    --dep "$LIBS/core_bytes.tpack" \
+    --dep "$LIBS/core_json.tpack" \
+    --dep "$LIBS/core_fs.tpack" \
+    --dep "$LIBS/core_http.tpack" \
+    --dep "$LIBS/core_crypto.tpack" \
+    --dep "$LIBS/core_date.tpack" \
+    --dep "$LIBS/core_deflate.tpack" \
+    pkg/pp_blobd 0.1.0 \
+    "$ROOT/packages/pp_blobd/pp_blobd.tuna" \
+    "$ROOT/bundles/pp_blobd.tpack" \
+    > "$ROOT/bundles/pp_blobd.manifest"
+  "$TCVM" verify "$ROOT/bundles/pp_blobd.tpack"
+  "$TCVM" build --self "$ROOT/bundles/pp_blobd.tpack" main "$ROOT/bundles/pp-blobd-bin"
 }
 
 minimal_base_tpacks() {
@@ -176,6 +246,7 @@ minimal_base_tpacks() {
     "$ROOT/bundles/pp_drive.tpack"
     "$ROOT/bundles/pp_htmx.tpack"
     "$ROOT/bundles/pp_docs.tpack"
+    "$ROOT/bundles/pp_plans.tpack"
     "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack"
     "$ROOT/bundles/pp_os_runtime.tpack"
     "$HORSE_BUNDLES/core_journal.tpack"
@@ -187,6 +258,8 @@ minimal_base_tpacks() {
     "$HORSE_BUNDLES/tcvm_horse_thread.tpack"
     "$HORSE_BUNDLES/tcvm_horse_runner.tpack"
     "$ROOT/bundles/pp_os_horse_worker.tpack"
+    "$ROOT/bundles/pp_horse_worker.tpack"
+    "$ROOT/bundles/pp_horse_server.tpack"
   )
   printf '%s\n' "${list[@]}"
 }
@@ -223,7 +296,7 @@ cmd_init_vault() {
   local key_file="${2:?missing key_file}"
   local pub_file="${key_file%.key}.pub"
   env PP_TCVM_BIN="$TCVM" PP_STORE_DIR="$store" \
-    python3 "$ROOT/deploy/pp-horse-worker-run" --init-vault "$key_file" "$pub_file"
+    "$ROOT/deploy/pp-horse-worker-run" --init-vault "$key_file" "$pub_file"
 }
 
 cmd_seed_admin() {

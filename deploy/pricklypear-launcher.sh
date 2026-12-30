@@ -82,14 +82,26 @@ if [[ ! -f "$RUNTIME_DIR/.extracted-${SELF_SIG}" ]]; then
   echo "==> Unpacking Pricklypear OS runtime into ${DATA_DIR}..."
   rm -rf "$RUNTIME_DIR"
   mkdir -p "$RUNTIME_DIR"
-  tail -n "+${PAYLOAD_LINE}" "$SELF" | tar -xzf - -C "$RUNTIME_DIR"
+  SNAP_LEN="$(tail -c 64 "$SELF" | tr '\0' ' ' | awk '/__PP_SNAP_LEN__:[0-9]+$/{sub(/.*__PP_SNAP_LEN__:/, ""); print; exit}')"
+  if [[ -n "$SNAP_LEN" && "$SNAP_LEN" =~ ^[0-9]+$ && "$SNAP_LEN" -gt 0 ]]; then
+    PAYLOAD_OFF="$(head -n "$((PAYLOAD_LINE - 1))" "$SELF" | wc -c | tr -d ' ')"
+    TOTAL_SIZE="$(wc -c < "$SELF" | tr -d ' ')"
+    FOOTER_LEN="$(printf '\n__PP_SNAP_LEN__:%s\n' "$SNAP_LEN" | wc -c | tr -d ' ')"
+    SNAP_OFF="$((TOTAL_SIZE - SNAP_LEN - FOOTER_LEN))"
+    BASE_LEN="$((SNAP_OFF - PAYLOAD_OFF))"
+    tail -c +"$((PAYLOAD_OFF + 1))" "$SELF" | head -c "$BASE_LEN" | tar -xzf - -C "$RUNTIME_DIR"
+    tail -c +"$((SNAP_OFF + 1))" "$SELF" | head -c "$SNAP_LEN" | tar -xzf - -C "$RUNTIME_DIR"
+  else
+    tail -n "+${PAYLOAD_LINE}" "$SELF" | tar -xzf - -C "$RUNTIME_DIR"
+  fi
   chmod 0755 "$RUNTIME_DIR/bin/tcvm" 2>/dev/null || true
-  chmod 0755 "$RUNTIME_DIR/bin/pp-blobd" "$RUNTIME_DIR/bin/pp-horse-worker-run" "$RUNTIME_DIR/bin/pp-syncd" 2>/dev/null || true
+  chmod 0755 "$RUNTIME_DIR/bin/pp-blobd" "$RUNTIME_DIR/bin/pp-blobd-bin" "$RUNTIME_DIR/bin/pp-horse-worker-run" "$RUNTIME_DIR/bin/pp-horse-worker-bin" "$RUNTIME_DIR/bin/pp-syncd" "$RUNTIME_DIR/bin/pp-syncd-bin" 2>/dev/null || true
   touch "$RUNTIME_DIR/.extracted-${SELF_SIG}"
 fi
 
 TCVM="$RUNTIME_DIR/bin/tcvm"
 TPACKS_DIR="$RUNTIME_DIR/tpacks"
+EMU=""
 
 if [[ "$ARCH" != "x86_64" ]]; then
   if ("$TCVM" 2>&1 || true) | grep -q "usage: tcvm"; then
@@ -155,6 +167,7 @@ if [[ ! -f "$STORE_DIR/.pp_local_initialized" ]]; then
       "$TPACKS_DIR/pp_drive.tpack" \
       "$TPACKS_DIR/pp_htmx.tpack" \
       "$TPACKS_DIR/pp_docs.tpack" \
+      "$TPACKS_DIR/pp_plans.tpack" \
       "$TPACKS_DIR/tcvm_pricklypear.tpack" \
       "$TPACKS_DIR/pp_os_runtime.tpack" \
       "$TPACKS_DIR/core_journal.tpack" \
@@ -165,7 +178,9 @@ if [[ ! -f "$STORE_DIR/.pp_local_initialized" ]]; then
       "$TPACKS_DIR/tcvm_horse_schedule.tpack" \
       "$TPACKS_DIR/tcvm_horse_thread.tpack" \
       "$TPACKS_DIR/tcvm_horse_runner.tpack" \
-      "$TPACKS_DIR/pp_os_horse_worker.tpack" >/dev/null
+      "$TPACKS_DIR/pp_os_horse_worker.tpack" \
+      "$TPACKS_DIR/pp_horse_worker.tpack" \
+      "$TPACKS_DIR/pp_horse_server.tpack" >/dev/null
   fi
 
   # Seed local sovereign admin account (random password stored 0600 for optional later VPS/login use)
@@ -201,23 +216,15 @@ fi
 # Pick an open loopback port starting at 18080 unless explicitly passed
 pick_port() {
   local cand="${1:-18080}"
-  if command -v python3 >/dev/null 2>&1; then
-    python3 - "$cand" <<'PY'
-import socket, sys
-start = int(sys.argv[1])
-for p in range(start, start + 100):
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        try:
-            s.bind(("127.0.0.1", p))
-            print(p)
-            raise SystemExit(0)
-        except OSError:
-            continue
-raise SystemExit(1)
-PY
-  else
-    printf '%s\n' "$cand"
-  fi
+  local p
+  for p in $(seq "$cand" "$((cand + 100))"); do
+    if ! (exec 3<>/dev/tcp/127.0.0.1/"$p") 2>/dev/null; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+    exec 3>&- 2>/dev/null || true
+  done
+  printf '%s\n' "$cand"
 }
 
 if [[ -z "$PORT" ]]; then
@@ -264,19 +271,22 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-# Start capability-separated local pp-syncd sidecar if python3 is available
-if [[ -x "$RUNTIME_DIR/bin/pp-syncd" ]] && command -v python3 >/dev/null 2>&1; then
-  PP_TCVM_BIN="$TCVM" PP_STORE_DIR="$STORE_DIR" PP_SECRETS_DIR="$SECRETS_DIR" \
+# Start capability-separated local pure-Tuna pp-syncd sidecar (zero Python!)
+if [[ -x "$RUNTIME_DIR/bin/pp-syncd" && -x "$RUNTIME_DIR/bin/pp-syncd-bin" ]]; then
+  PP_EMU="$EMU" PP_SYNCD_BIN="$RUNTIME_DIR/bin/pp-syncd-bin" \
+    PP_STORE_DIR="$STORE_DIR" PP_SECRETS_DIR="$SECRETS_DIR" \
     PP_VAULT_KEY="$SECRETS_DIR/vault.key" PP_SYNC_INTERVAL="${PP_SYNC_INTERVAL:-2}" \
-    python3 "$RUNTIME_DIR/bin/pp-syncd" >/dev/null 2>&1 &
+    "$RUNTIME_DIR/bin/pp-syncd" >>"$DATA_DIR/syncd.log" 2>&1 &
   PIDS+=("$!")
 fi
 
-# Start local streaming Horse worker (zero external Python deps — uses stdlib X25519+ChaCha20-Poly1305)
+# Start local pure-Tuna streaming Horse worker (zero Python!)
 HORSE_NOTE=""
-if [[ -x "$RUNTIME_DIR/bin/pp-horse-worker-run" && -f "$SECRETS_DIR/vault.key" ]] && command -v python3 >/dev/null 2>&1; then
+if [[ -x "$RUNTIME_DIR/bin/pp-horse-worker-run" && -x "$RUNTIME_DIR/bin/pp-horse-worker-bin" && -f "$SECRETS_DIR/vault.key" ]]; then
   WORKER_PORT="$(pick_port 18087)"
-  PP_TCVM_BIN="$TCVM" \
+  PP_EMU="$EMU" \
+    PP_TCVM_BIN="$TCVM" \
+    PP_HORSE_WORKER_BIN="$RUNTIME_DIR/bin/pp-horse-worker-bin" \
     PP_STORE_DIR="$STORE_DIR" \
     PP_VAULT_KEY="$SECRETS_DIR/vault.key" \
     PP_VAULT_PUB="$SECRETS_DIR/vault.pub" \
@@ -284,11 +294,11 @@ if [[ -x "$RUNTIME_DIR/bin/pp-horse-worker-run" && -f "$SECRETS_DIR/vault.key" ]
     PP_WORKER_BIND="127.0.0.1" \
     PP_WORKER_PORT="$WORKER_PORT" \
     PP_WORKER_INTERVAL="${PP_WORKER_INTERVAL:-1}" \
-    python3 "$RUNTIME_DIR/bin/pp-horse-worker-run" --serve >>"$DATA_DIR/horse-worker.log" 2>&1 &
+    "$RUNTIME_DIR/bin/pp-horse-worker-run" --serve >>"$DATA_DIR/horse-worker.log" 2>&1 &
   PIDS+=("$!")
   HORSE_NOTE="running (http://127.0.0.1:${WORKER_PORT}, log: ${DATA_DIR}/horse-worker.log)"
 else
-  HORSE_NOTE="disabled (missing python3 or vault.key)"
+  HORSE_NOTE="disabled (missing vault.key)"
 fi
 
 # Mint single-use 60-second loopback bootstrap login token

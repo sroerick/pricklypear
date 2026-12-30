@@ -1,0 +1,1020 @@
+-- pkg/pp_horse_server: 100% Pure-Tuna BEAM-Actor Horse Streaming Server & LLM Runner.
+--
+-- Zero-Python replacement for `deploy/pp-horse-worker-run --serve` and one-shot drain.
+-- Runs inside `tcvm call <store> --caps store,tcp,http,host,fs,compile,image,cli`
+-- ONLY AFTER the external standalone ELF `pp-horse-worker-bin --verify-integrity`
+-- has cryptographically verified `system/main` against read-only disk `.tpack`s.
+--
+-- Capabilities & Isolation:
+--   - Listens on `$PP_WORKER_BIND:$PP_WORKER_PORT` (default 127.0.0.1:18087) using
+--     native `tcp.listen` + `tcp.accept` + `actor.spawn`.
+--   - Serves `GET /health`, `GET /horse/stream?s=<tid>`, and `GET /erde/stream?s=<tid>`
+--     with RFC 2046 `multipart/mixed; boundary=pp-horse-stream` over HTTP/1.1 chunked
+--     encoding directly via `tcp.write`.
+--   - Unseals `USER:<slot>` X25519 + RFC 8439 ChaCha20-Poly1305 envelopes purely in
+--     Tuna via `pkg/pp_horse_worker`, validates `base_url` against the strict HTTPS
+--     provider allowlist, scrubs secrets from all replies/errors, and executes sandbox
+--     tools (`tuna_eval`, `tuna_compile`, `notes_*`, `onetree_*`, `bug_*`, `app_install`)
+--     in-process (~1ms!) via `pkg/pp_os_horse_worker`.
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold, list_take,
+  list_mem, kv_get, kv_set, dedup, sort_bytes,
+  bytes_len, bytes_slice, bytes_slice_from, bytes_at, bytes_find, bytes_trim,
+  bytes_join, bytes_split, bytes_split_once, bytes_replace, bytes_starts_with,
+  bytes_contains, int_to_bytes, bytes_to_int, ascii_lower
+]
+import "core/bytes" [
+  byte_of
+]
+import "core/json" [
+  json_parse, json_encode, json_get, json_as_str, json_as_int, json_as_bool,
+  json_as_arr, json_as_obj, jobj, jstr, jint, jbool, jnull, jarr,
+  jget_str, jget_int, jget_bool, jget_arr, jget_obj
+]
+import "core/fs" [
+  fs_exists, fs_list, fs_read_text
+]
+import "core/http" [
+  parse_request, header_get, req_method, req_path, req_query_param,
+  format_response_headers, json_response
+]
+import "pkg/pp_horse_worker" [
+  pp_hw_valid_user,
+  pp_hw_valid_session,
+  pp_hw_valid_key_env,
+  pp_hw_validate_base_url,
+  pp_hw_scrub_secret,
+  pp_hw_parse_llm_env_text,
+  pp_hw_unseal_slot
+]
+import "pkg/pp_os_horse_worker" [
+  pp_os_horse_worker_claim_json,
+  pp_os_horse_worker_status_json,
+  pp_os_horse_worker_recover_json,
+  pp_os_horse_worker_ack_followups_json,
+  pp_os_horse_worker_finish_json,
+  pp_os_horse_worker_fail_pending,
+  pp_os_horse_exec_tool_json
+]
+
+def hs_boundary = "pp-horse-stream"
+def hs_max_steps = 14
+
+-- ============================================================================
+-- 1. Pure Formatting, HTML Escaping & RFC 2046 Multipart Framing (caps [])
+-- ============================================================================
+
+export def pp_hs_html_esc s =
+  let s1 = bytes_replace "&" "&amp;" s in
+  let s2 = bytes_replace "<" "&lt;" s1 in
+  let s3 = bytes_replace ">" "&gt;" s2 in
+  let s4 = bytes_replace "\"" "&quot;" s3 in
+  bytes_replace "'" "&#39;" s4
+
+def hs_hex_digit d =
+  match d with
+  | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+  | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+  | 8 -> "8" | 9 -> "9" | 10 -> "a" | 11 -> "b"
+  | 12 -> "c" | 13 -> "d" | 14 -> "e" | _ -> "f"
+
+export def pp_hs_int_to_hex n =
+  if n <= 0 then "0"
+  else
+    let rec go v acc =
+      if v <= 0 then bytes_join "" acc
+      else go (v / 16) (hs_hex_digit (v % 16) :: acc)
+    in
+    go n []
+
+export def pp_hs_chunk_encode data =
+  let n = bytes_len data in
+  if n <= 0 then ""
+  else pp_hs_int_to_hex n ++ "\r\n" ++ data ++ "\r\n"
+
+export def pp_hs_multipart_part started target swap body ctype trigger =
+  let prefix =
+    if started then "\r\n--" ++ hs_boundary ++ "\r\n"
+    else "--" ++ hs_boundary ++ "\r\n"
+  in
+  let h0 = [
+    "Content-Type: " ++ ctype;
+    "Content-Length: " ++ int_to_bytes (bytes_len body);
+    "HX-Target: " ++ target;
+    "HX-Swap: " ++ swap
+  ] in
+  let hdrs = if trigger != "" then list_append h0 ["HX-Trigger: " ++ trigger] else h0 in
+  prefix ++ bytes_join "\r\n" hdrs ++ "\r\n\r\n" ++ body
+
+export def pp_hs_render_tool_chips_html items =
+  if items == [] then ""
+  else
+    let rows =
+      list_map (fn t ->
+        let st_cls =
+          match t.status with
+          | "running" -> "is-running"
+          | "err" -> "is-err"
+          | _ -> "is-done"
+        in
+        let icon =
+          match t.status with
+          | "running" -> "⏳"
+          | "err" -> "✗"
+          | _ -> "✓"
+        in
+        "<div class=\"horse-tool-chip " ++ st_cls ++ "\">"
+        ++ "<span class=\"horse-tool-ic\">" ++ icon ++ "</span> "
+        ++ "<strong>" ++ pp_hs_html_esc t.name ++ "</strong>"
+        ++ "<span class=\"horse-tool-sum\">" ++ pp_hs_html_esc t.summary ++ "</span>"
+        ++ "</div>") items
+    in
+    let cnt = list_len items in
+    let noun = if cnt == 1 then "tool call" else "tool calls" in
+    let running_name =
+      list_fold (fn acc t -> if t.status == "running" then t.name else acc) "" items
+    in
+    let names = list_filter (fn s -> s != "") (list_map (fn t -> t.name) items) in
+    let summary =
+      if running_name != "" then
+        "<span class=\"horse-dot\"></span> Running <strong>" ++ pp_hs_html_esc running_name ++ "</strong>… (" ++ int_to_bytes cnt ++ " " ++ noun ++ ")"
+      else
+        let top4 = list_map pp_hs_html_esc (list_take 4 names) in
+        let extra = if list_len names > 4 then " +" ++ int_to_bytes (list_len names - 4) else "" in
+        "🔧 " ++ int_to_bytes cnt ++ " " ++ noun ++ " · <span class=\"horse-tools-names\">" ++ bytes_join ", " top4 ++ extra ++ "</span>"
+    in
+    "<details class=\"horse-tools-box\"><summary>" ++ summary ++ "</summary><div class=\"horse-tools-list\">"
+    ++ bytes_join "" rows ++ "</div></details>"
+
+export def pp_hs_render_final_msg_html reply segs =
+  let <parts_rev, has_text> =
+    list_fold (fn acc seg ->
+      let <ps, ht> = acc in
+      match seg with
+      | <"thinking" | txt> ->
+          let t = bytes_trim txt in
+          if t == "" then acc
+          else
+            let h = "<details class=\"horse-thinking\"><summary>Thought process</summary><div class=\"horse-think-txt\">" ++ pp_hs_html_esc t ++ "</div></details>" in
+            <h :: ps, ht>
+      | <"tools" | items> ->
+          if items == [] then acc
+          else
+            let h = "<div class=\"horse-live-tools\">" ++ pp_hs_render_tool_chips_html items ++ "</div>" in
+            <h :: ps, ht>
+      | <"text" | txt> ->
+          let t = bytes_trim txt in
+          if t == "" then acc
+          else
+            let h = "<div class=\"horse-txt\">" ++ pp_hs_html_esc t ++ "</div>" in
+            <h :: ps, true>
+      | _ -> acc) (<[], false>) segs
+  in
+  let parts_rev2 =
+    if not has_text && bytes_trim reply != "" then
+      ("<div class=\"horse-txt\">" ++ pp_hs_html_esc (bytes_trim reply) ++ "</div>") :: parts_rev
+    else parts_rev
+  in
+  "<div class=\"horse-msg is-agent\"><div class=\"horse-role\"><span class=\"horse-av\"></span>Horse</div><div class=\"horse-live-body\">"
+  ++ bytes_join "" (list_rev parts_rev2) ++ "</div></div>"
+
+export def pp_hs_compact_segments_json segs =
+  let mk_item it =
+    let sm = if bytes_len it.summary > 160 then bytes_slice it.summary 0 160 ++ "…" else it.summary in
+    let nm = if bytes_len it.name > 64 then bytes_slice it.name 0 64 else it.name in
+    jobj [
+      <"name", jstr nm>;
+      <"status", jstr it.status>;
+      <"summary", jstr sm>
+    ]
+  in
+  let enc include_thinking =
+    let js =
+      list_fold (fn acc seg ->
+        match seg with
+        | <"thinking" | txt> ->
+            if not include_thinking then acc
+            else
+              let t0 = bytes_trim txt in
+              if t0 == "" then acc
+              else
+                let t = if bytes_len t0 > 600 then bytes_slice t0 0 600 ++ "…" else t0 in
+                jobj [<"kind", jstr "thinking">; <"text", jstr t>] :: acc
+        | <"tools" | items> ->
+            if items == [] then acc
+            else
+              let is = list_map mk_item (list_take 24 items) in
+              jobj [<"kind", jstr "tools">; <"items", jarr is>] :: acc
+        | <"text" | txt> ->
+            let t0 = bytes_trim txt in
+            if t0 == "" then acc
+            else
+              let t = if bytes_len t0 > 4000 then bytes_slice t0 0 4000 else t0 in
+              jobj [<"kind", jstr "text">; <"text", jstr t>] :: acc
+        | _ -> acc) [] segs
+    in
+    json_encode (jarr (list_rev js))
+  in
+  let s1 = enc true in
+  if bytes_len s1 <= 6000 then s1
+  else
+    let s2 = enc false in
+    if bytes_len s2 <= 8000 then s2 else ""
+
+-- ============================================================================
+-- 2. Pure LLM Wire Builders & Response Parsers (OpenAI / Anthropic) (caps [])
+-- ============================================================================
+
+def hs_jstr_or key obj fallback =
+  match jget_str key obj with
+  | <"some" | s> -> s
+  | _ -> fallback
+
+def hs_jint_or key obj fallback =
+  match jget_int key obj with
+  | <"some" | n> -> n
+  | _ -> fallback
+
+def hs_jarr key obj =
+  match jget_arr key obj with
+  | <"some" | xs> -> xs
+  | _ -> []
+
+def hs_strip_trailing_slashes s =
+  let rec go cur =
+    let n = bytes_len cur in
+    if n > 0 && bytes_at cur (n - 1) == 47 then go (bytes_slice cur 0 (n - 1))
+    else cur
+  in
+  go (bytes_trim s)
+
+def hs_ends_with suf s =
+  let ns = bytes_len s in
+  let nf = bytes_len suf in
+  nf <= ns && bytes_slice s (ns - nf) nf == suf
+
+export def pp_hs_openai_chat_url base_url =
+  let b = hs_strip_trailing_slashes base_url in
+  if hs_ends_with "/chat/completions" b then b
+  else b ++ "/chat/completions"
+
+export def pp_hs_anthropic_msg_url base_url =
+  let b = hs_strip_trailing_slashes base_url in
+  if hs_ends_with "/messages" b then b
+  else if hs_ends_with "/v1" b then b ++ "/messages"
+  else b ++ "/v1/messages"
+
+def hs_extract_http_err status raw_body secret =
+  let msg =
+    match json_parse raw_body with
+    | <"ok" | doc> ->
+        let e1 =
+          match json_get "error" doc with
+          | <"some" | ev> ->
+              (match json_as_str ev with
+               | <"some" | s> -> s
+               | _ -> hs_jstr_or "message" ev "")
+          | _ -> ""
+        in
+        if e1 != "" then e1 else hs_jstr_or "message" doc ""
+    | _ -> ""
+  in
+  let raw_clean = if msg != "" then msg else bytes_trim raw_body in
+  let clipped = if bytes_len raw_clean > 240 then bytes_slice raw_clean 0 240 else raw_clean in
+  let clean = pp_hw_scrub_secret clipped secret in
+  "HTTP " ++ int_to_bytes status ++ (if clean != "" then ": " ++ clean else "")
+
+def hs_convert_openai_tools tools_jarr =
+  list_fold (fn acc tj ->
+    let nm = hs_jstr_or "name" tj "" in
+    if nm == "" then acc
+    else
+      let desc = hs_jstr_or "description" tj "" in
+      let schema =
+        match json_get "input_schema" tj with
+        | <"some" | sc> -> sc
+        | _ -> jobj [<"type", jstr "object">; <"properties", jobj []>]
+      in
+      let fn_obj = jobj [
+        <"name", jstr nm>;
+        <"description", jstr desc>;
+        <"parameters", schema>
+      ] in
+      jobj [<"type", jstr "function">; <"function", fn_obj>] :: acc) [] tools_jarr
+  |> list_rev
+
+export def pp_hs_parse_openai_resp raw_body secret =
+  match json_parse raw_body with
+  | <"err" | _> -> <"err" | "invalid_openai_json">
+  | <"ok" | doc> ->
+      let choices = hs_jarr "choices" doc in
+      (match choices with
+       | [] -> <"err" | "openai_empty_choices">
+       | c0 :: _ ->
+           let msg = match json_get "message" c0 with | <"some" | m> -> m | _ -> jobj [] in
+           let r1 = hs_jstr_or "reasoning_content" msg "" in
+           let r2 = if r1 != "" then r1 else hs_jstr_or "reasoning" msg "" in
+           let thinking = pp_hw_scrub_secret r2 secret in
+           let text = pp_hw_scrub_secret (hs_jstr_or "content" msg "") secret in
+           let tcs_raw = hs_jarr "tool_calls" msg in
+           let tcs =
+             list_fold (fn acc tc ->
+               let id = hs_jstr_or "id" tc "tc_0" in
+               let fobj = match json_get "function" tc with | <"some" | f> -> f | _ -> jobj [] in
+               let nm = hs_jstr_or "name" fobj "" in
+               let args = hs_jstr_or "arguments" fobj "{}" in
+               if nm == "" then acc
+               else { id = id; name = nm; arguments = if args == "" then "{}" else args } :: acc) [] tcs_raw
+             |> list_rev
+           in
+           <"ok" | { thinking = thinking; text = text; tool_calls = tcs }>)
+
+export def pp_hs_parse_anthropic_resp raw_body secret =
+  match json_parse raw_body with
+  | <"err" | _> -> <"err" | "invalid_anthropic_json">
+  | <"ok" | doc> ->
+      let content = hs_jarr "content" doc in
+      let <th_rev, tx_rev, tc_rev> =
+        list_fold (fn acc blk ->
+          let <ths, txs, tcs> = acc in
+          match hs_jstr_or "type" blk "" with
+          | "thinking" ->
+              let t = pp_hw_scrub_secret (hs_jstr_or "thinking" blk "") secret in
+              <(if t == "" then ths else t :: ths), txs, tcs>
+          | "text" ->
+              let t = pp_hw_scrub_secret (hs_jstr_or "text" blk "") secret in
+              <ths, (if t == "" then txs else t :: txs), tcs>
+          | "tool_use" ->
+              let id = hs_jstr_or "id" blk "tu_0" in
+              let nm = hs_jstr_or "name" blk "" in
+              let inp = match json_get "input" blk with | <"some" | v> -> json_encode v | _ -> "{}" in
+              if nm == "" then acc
+              else <ths, txs, { id = id; name = nm; arguments = inp } :: tcs>
+          | _ -> acc) (<[], [], []>) content
+      in
+      <"ok" | {
+        thinking = bytes_join "\n" (list_rev th_rev);
+        text = bytes_join "" (list_rev tx_rev);
+        tool_calls = list_rev tc_rev
+      }>
+
+export def pp_hs_build_ui_action user tname inp_doc =
+  if tname == "app_install" then
+    let slug = ascii_lower (bytes_trim (hs_jstr_or "slug" inp_doc "")) in
+    let url = bytes_trim (hs_jstr_or "url" inp_doc ("/live/" ++ user ++ "/" ++ slug)) in
+    let name = bytes_trim (hs_jstr_or "name" inp_doc slug) in
+    let sub = bytes_trim (hs_jstr_or "subtitle" inp_doc "Live app") in
+    let desk = bytes_trim (hs_jstr_or "desktop" inp_doc "Workspace") in
+    if slug != "" && bytes_starts_with "/" url then
+      <"some" | jobj [
+        <"action", jstr "open_pane">;
+        <"install", jbool true>;
+        <"slug", jstr slug>;
+        <"name", jstr (if name == "" then slug else name)>;
+        <"url", jstr url>;
+        <"subtitle", jstr sub>;
+        <"desktop", jstr desk>
+      ]>
+    else <"none" |>
+  else if tname == "open_pane" then
+    let url = bytes_trim (hs_jstr_or "url" inp_doc "") in
+    let slug0 = ascii_lower (bytes_trim (hs_jstr_or "slug" inp_doc "")) in
+    let name = bytes_trim (hs_jstr_or "name" inp_doc (if slug0 != "" then slug0 else url)) in
+    if bytes_starts_with "/" url then
+      <"some" | jobj [
+        <"action", jstr "open_pane">;
+        <"install", jbool false>;
+        <"slug", jstr slug0>;
+        <"name", jstr name>;
+        <"url", jstr url>
+      ]>
+    else <"none" |>
+  else <"none" |>
+
+-- ============================================================================
+-- 3. TCP Chunked Streaming Writer & Secret Resolver (caps [tcp, fs, store, host])
+-- ============================================================================
+
+def hs_tcp_write_all cfd data =
+  let total = bytes_len data in
+  let rec go off =
+    if off >= total then true
+    else
+      let rem = total - off in
+      let ask = if rem > 8192 then 8192 else rem in
+      let n = prim("tcp.write", cfd, bytes_slice data off ask) in
+      if n <= 0 then false else go (off + n)
+  in
+  go 0
+
+def hs_stream_send_opt opt_cfd started target swap body ctype trigger =
+  match opt_cfd with
+  | <"none" |> -> started
+  | <"some" | cfd> ->
+      let frame = pp_hs_multipart_part started target swap body ctype trigger in
+      let _ = hs_tcp_write_all cfd (pp_hs_chunk_encode frame) in
+      true
+
+def hs_stream_close cfd started =
+  let end_bnd =
+    if started then "\r\n--" ++ hs_boundary ++ "--\r\n"
+    else "--" ++ hs_boundary ++ "--\r\n"
+  in
+  let _ = hs_tcp_write_all cfd (pp_hs_chunk_encode end_bnd ++ "0\r\n\r\n") in
+  <>
+
+def hs_env_or name fallback =
+  match prim("host.env_get", name) with
+  | <true, v> when bytes_trim v != "" -> bytes_trim v
+  | _ -> fallback
+
+def hs_resolve_secret user eff_key_env =
+  if not (pp_hw_valid_key_env eff_key_env) then <"err" | "invalid_key_env">
+  else if bytes_starts_with "USER:" eff_key_env then
+    let slot = bytes_slice_from eff_key_env 5 in
+    let vk_path = hs_env_or "PP_VAULT_KEY" "/etc/pricklypear/vault.key" in
+    if not (fs_exists vk_path) then <"err" | "missing_vault_key">
+    else pp_hw_unseal_slot vk_path user slot
+  else
+    let target_var = "TCVM_VAULT_" ++ eff_key_env in
+    let llm_env_p = hs_env_or "PP_LLM_ENV" "/etc/pricklypear/llm.env" in
+    let from_file =
+      match fs_read_text llm_env_p 65536 with
+      | <"ok" | txt> ->
+          (match kv_get target_var (pp_hw_parse_llm_env_text txt) with
+           | <"some" | v> -> v
+           | _ -> "")
+      | _ -> ""
+    in
+    if from_file != "" then <"ok" | from_file>
+    else <"err" | "missing_host_key">
+
+def hs_secret_error_message err_code =
+  match err_code with
+  | "missing_vault_key" -> "Vault private key is not configured on the worker."
+  | "sealed_key_not_found" -> "Selected API key slot was not found in your profile vault."
+  | "invalid_key_env" -> "Configured LLM key_env name is invalid."
+  | "missing_host_key" -> "Configured host fallback API key is not available on the worker."
+  | "insecure_vault_key_perms" -> "Worker vault key file permissions are misconfigured."
+  | _ -> "Could not decrypt your sealed API key (" ++ err_code ++ "). Please re-save it in /profile."
+
+-- ============================================================================
+-- 4. Live Multi-Step Horse Turn Engine (OpenAI + Anthropic + In-Process Tools)
+-- ============================================================================
+
+def hs_call_openai base_url model secret max_tokens oai_msgs tools_jarr =
+  let url = pp_hs_openai_chat_url base_url in
+  let oai_tools = hs_convert_openai_tools tools_jarr in
+  let base_fields = [
+    <"model", jstr model>;
+    <"max_tokens", jint max_tokens>;
+    <"messages", jarr oai_msgs>;
+    <"stream", jbool false>
+  ] in
+  let fields =
+    if oai_tools != [] then list_append base_fields [<"tools", jarr oai_tools>; <"tool_choice", jstr "auto">]
+    else base_fields
+  in
+  let payload = json_encode (jobj fields) in
+  let hdrs = [
+    <"Content-Type", "application/json">;
+    <"Authorization", "Bearer " ++ secret>;
+    <"User-Agent", "pricklypear-horse-tuna/1.0">
+  ] in
+  match prim("http.fetch", "POST", url, hdrs, payload) with
+  | <code, resp_body> ->
+      if code < 200 || code >= 300 then <"err" | hs_extract_http_err code resp_body secret>
+      else pp_hs_parse_openai_resp resp_body secret
+  | _ -> <"err" | "llm_http_fetch_failed">
+
+def hs_call_anthropic base_url model secret max_tokens policy ant_msgs tools_jarr =
+  let url = pp_hs_anthropic_msg_url base_url in
+  let base_fields = [
+    <"model", jstr model>;
+    <"max_tokens", jint max_tokens>;
+    <"messages", jarr ant_msgs>;
+    <"stream", jbool false>
+  ] in
+  let f1 = if policy != "" then list_append base_fields [<"system", jstr policy>] else base_fields in
+  let f2 = if tools_jarr != [] then list_append f1 [<"tools", jarr tools_jarr>] else f1 in
+  let payload = json_encode (jobj f2) in
+  let hdrs = [
+    <"Content-Type", "application/json">;
+    <"x-api-key", secret>;
+    <"anthropic-version", "2023-06-01">;
+    <"User-Agent", "pricklypear-horse-tuna/1.0">
+  ] in
+  match prim("http.fetch", "POST", url, hdrs, payload) with
+  | <code, resp_body> ->
+      if code < 200 || code >= 300 then <"err" | hs_extract_http_err code resp_body secret>
+      else pp_hs_parse_anthropic_resp resp_body secret
+  | _ -> <"err" | "llm_http_fetch_failed">
+
+def hs_check_followups user tid =
+  let raw = pp_os_horse_worker_ack_followups_json (json_encode (jobj [<"user", jstr user>; <"thread_id", jstr tid>])) in
+  match json_parse raw with
+  | <"ok" | doc> ->
+      let stopped = match jget_bool "stopped" doc with | <"some" | b> -> b | _ -> false in
+      let fups =
+        list_fold (fn acc it ->
+          match json_as_str it with
+          | <"some" | s> when bytes_trim s != "" -> bytes_trim s :: acc
+          | _ -> acc) [] (hs_jarr "followups" doc)
+        |> list_rev
+      in
+      <stopped, fups>
+  | _ -> <false, []>
+
+def hs_exec_tool_inproc user tname args_str =
+  let inp_doc =
+    match json_parse args_str with
+    | <"ok" | d> -> d
+    | _ -> jobj []
+  in
+  let payload = json_encode (jobj [
+    <"user", jstr user>;
+    <"tool", jstr tname>;
+    <"input", inp_doc>
+  ]) in
+  let raw = pp_os_horse_exec_tool_json payload in
+  match json_parse raw with
+  | <"ok" | doc> ->
+      let is_ok = match jget_bool "ok" doc with | <"some" | b> -> b | _ -> false in
+      if is_ok then
+        let out = hs_jstr_or "output" doc "" in
+        <true, out, pp_hs_build_ui_action user tname inp_doc>
+      else
+        <false, hs_jstr_or "error" doc "tool_failed", <"none" |>>
+  | _ -> <false, "invalid_tool_json", <"none" |>>
+
+def hs_commit_finish user tid kind text segs =
+  let seg_json = pp_hs_compact_segments_json segs in
+  let base = [
+    <"user", jstr user>;
+    <"thread_id", jstr tid>;
+    <"kind", jstr kind>;
+    <"text", jstr text>
+  ] in
+  let fields = if seg_json != "" then list_append base [<"segments", jstr seg_json>] else base in
+  let _ = pp_os_horse_worker_finish_json (json_encode (jobj fields)) in
+  <>
+
+def hs_emit_live_seg opt_cfd started sidx seg =
+  match seg with
+  | <"thinking" | txt> ->
+      let box =
+        "<div id=\"horse-seg-" ++ int_to_bytes sidx ++ "\"><details class=\"horse-thinking\" open><summary>Thinking…</summary><div class=\"horse-think-txt\">"
+        ++ pp_hs_html_esc txt ++ "</div></details></div>"
+      in
+      hs_stream_send_opt opt_cfd started "#horse-live-body" "beforeend" box "text/html; charset=utf-8" ""
+  | <"text" | txt> ->
+      let box = "<div id=\"horse-seg-" ++ int_to_bytes sidx ++ "\" class=\"horse-txt\">" ++ pp_hs_html_esc txt ++ "</div>" in
+      hs_stream_send_opt opt_cfd started "#horse-live-body" "beforeend" box "text/html; charset=utf-8" ""
+  | <"tools" | items> ->
+      let box = "<div id=\"horse-seg-" ++ int_to_bytes sidx ++ "\" class=\"horse-live-tools\">" ++ pp_hs_render_tool_chips_html items ++ "</div>" in
+      hs_stream_send_opt opt_cfd started "#horse-live-body" "beforeend" box "text/html; charset=utf-8" ""
+  | _ -> started
+
+def hs_run_tools_batch user opt_cfd st0 tcs =
+  let <started0, sidx0, act_id0> = st0 in
+  let tool_sidx = sidx0 in
+  let rec go xs started items_rev results_rev act_id =
+    match xs with
+    | [] -> <started, list_rev items_rev, list_rev results_rev, sidx0 + 1, act_id>
+    | tc :: rest ->
+        let st1 = hs_stream_send_opt opt_cfd started "#horse-live-phase" "textContent" ("running " ++ tc.name ++ "…") "text/plain; charset=utf-8" "" in
+        let running_item = { name = tc.name; status = "running"; summary = "running…" } in
+        let cur_items = list_rev (running_item :: items_rev) in
+        let st2 =
+          if items_rev == [] then
+            hs_emit_live_seg opt_cfd st1 tool_sidx (<"tools" | cur_items>)
+          else
+            hs_stream_send_opt opt_cfd st1 ("#horse-seg-" ++ int_to_bytes tool_sidx) "innerHTML" (pp_hs_render_tool_chips_html cur_items) "text/html; charset=utf-8" ""
+        in
+        let <ok_t, out_s, ui_opt> = hs_exec_tool_inproc user tc.name tc.arguments in
+        let sum0 = if ok_t then out_s else "err: " ++ out_s in
+        let sum = if bytes_len sum0 > 140 then bytes_slice sum0 0 140 else sum0 in
+        let done_item = { name = tc.name; status = if ok_t then "ok" else "err"; summary = sum } in
+        let done_items = list_rev (done_item :: items_rev) in
+        let st3 = hs_stream_send_opt opt_cfd st2 ("#horse-seg-" ++ int_to_bytes tool_sidx) "innerHTML" (pp_hs_render_tool_chips_html done_items) "text/html; charset=utf-8" "" in
+        let <st4, act_id2> =
+          match ui_opt with
+          | <"some" | aj> ->
+              let safe_js = bytes_replace "</" "<\\/" (json_encode aj) in
+              let script = "<script>window.__ppHorseAction&&window.__ppHorseAction(" ++ safe_js ++ ");</script>" in
+              <hs_stream_send_opt opt_cfd st3 "#horse-live-actions" "innerHTML" script "text/html; charset=utf-8" "", act_id + 1>
+          | _ -> <st3, act_id>
+        in
+        go rest st4 (done_item :: items_rev) ((<tc, ok_t, out_s>) :: results_rev) act_id2
+  in
+  go tcs started0 [] [] act_id0
+
+def hs_run_turn_loop user tid wire base_url model secret max_tokens policy tools_jarr init_msgs opt_cfd started0 =
+  let rec step k msgs segs_rev reply_parts started sidx act_id =
+    if k >= hs_max_steps then
+      let final_txt = bytes_trim (bytes_join "\n\n" (list_rev reply_parts)) in
+      <"ok" | (if final_txt != "" then final_txt else "(max tool steps reached)"), list_rev segs_rev, started>
+    else
+      let <stopped, fups> = if k > 0 then hs_check_followups user tid else <false, []> in
+      if stopped then <"stopped" | list_rev segs_rev, started>
+      else
+        let msgs1 =
+          list_fold (fn acc fx -> list_append acc [jobj [<"role", jstr "user">; <"content", jstr fx>]]) msgs fups
+        in
+        let st1 = hs_stream_send_opt opt_cfd started "#horse-live-phase" "textContent" ("waiting for " ++ model ++ "…") "text/plain; charset=utf-8" "" in
+        let call_res =
+          if wire == "anthropic" then hs_call_anthropic base_url model secret max_tokens policy msgs1 tools_jarr
+          else hs_call_openai base_url model secret max_tokens msgs1 tools_jarr
+        in
+        match call_res with
+        | <"err" | e> -> <"err" | e, list_rev segs_rev, st1>
+        | <"ok" | res> ->
+            let <st2, segs1, sidx1> =
+              if bytes_trim res.thinking != "" then
+                let seg = <"thinking" | res.thinking> in
+                <hs_emit_live_seg opt_cfd st1 sidx seg, seg :: segs_rev, sidx + 1>
+              else <st1, segs_rev, sidx>
+            in
+            let <st3, segs2, sidx2, rparts2> =
+              if bytes_trim res.text != "" then
+                let seg = <"text" | res.text> in
+                <hs_emit_live_seg opt_cfd st2 sidx1 seg, seg :: segs1, sidx1 + 1, res.text :: reply_parts>
+              else <st2, segs1, sidx1, reply_parts>
+            in
+            if res.tool_calls == [] then
+              let <st_end, fups_end> = hs_check_followups user tid in
+              if st_end then <"stopped" | list_rev segs2, st3>
+              else if fups_end != [] then
+                let msgs_a =
+                  if res.text != "" then list_append msgs1 [jobj [<"role", jstr "assistant">; <"content", jstr res.text>]]
+                  else msgs1
+                in
+                let msgs_b =
+                  list_fold (fn acc fx -> list_append acc [jobj [<"role", jstr "user">; <"content", jstr fx>]]) msgs_a fups_end
+                in
+                step (k + 1) msgs_b segs2 rparts2 st3 sidx2 act_id
+              else
+                let final_txt = bytes_trim (bytes_join "\n\n" (list_rev rparts2)) in
+                <"ok" | (if final_txt != "" then final_txt else "(empty reply)"), list_rev segs2, st3>
+            else
+              let <st4, tool_items, tool_results, sidx3, act_id2> =
+                hs_run_tools_batch user opt_cfd (<st3, sidx2, act_id>) res.tool_calls
+              in
+              let segs3 = (<"tools" | tool_items>) :: segs2 in
+              let next_msgs =
+                if wire == "anthropic" then
+                  let blk_txt = if res.text != "" then [jobj [<"type", jstr "text">; <"text", jstr res.text>]] else [] in
+                  let blk_tu =
+                    list_map (fn tc ->
+                      let inp_v = match json_parse tc.arguments with | <"ok" | v> -> v | _ -> jobj [] in
+                      jobj [<"type", jstr "tool_use">; <"id", jstr tc.id>; <"name", jstr tc.name>; <"input", inp_v>]) res.tool_calls
+                  in
+                  let res_blks =
+                    list_map (fn tr ->
+                      let <tc, ok_t, out_s> = tr in
+                      jobj [
+                        <"type", jstr "tool_result">;
+                        <"tool_use_id", jstr tc.id>;
+                        <"content", jstr out_s>;
+                        <"is_error", jbool (not ok_t)>
+                      ]) tool_results
+                  in
+                  list_append msgs1 [
+                    jobj [<"role", jstr "assistant">; <"content", jarr (list_append blk_txt blk_tu)>];
+                    jobj [<"role", jstr "user">; <"content", jarr res_blks>]
+                  ]
+                else
+                  let oai_tcs =
+                    list_map (fn tc ->
+                      jobj [
+                        <"id", jstr tc.id>;
+                        <"type", jstr "function">;
+                        <"function", jobj [<"name", jstr tc.name>; <"arguments", jstr tc.arguments>]>
+                      ]) res.tool_calls
+                  in
+                  let asst_m = jobj [<"role", jstr "assistant">; <"content", jstr res.text>; <"tool_calls", jarr oai_tcs>] in
+                  let tool_ms =
+                    list_map (fn tr ->
+                      let <tc, _, out_s> = tr in
+                      jobj [<"role", jstr "tool">; <"tool_call_id", jstr tc.id>; <"content", jstr out_s>]) tool_results
+                  in
+                  list_append msgs1 (asst_m :: tool_ms)
+              in
+              step (k + 1) next_msgs segs3 rparts2 st4 sidx3 act_id2
+  in
+  step 0 init_msgs [] [] started0 0 1
+
+def hs_finish_stream_error opt_cfd started err_msg segs =
+  let s1 = hs_stream_send_opt opt_cfd started "#horse-live" "outerHTML" (pp_hs_render_final_msg_html ("Error: " ++ err_msg) segs) "text/html; charset=utf-8" "" in
+  let s2 = hs_stream_send_opt opt_cfd s1 "#horse-status-badge" "textContent" "error" "text/plain; charset=utf-8" "" in
+  let banner = "<div class=\"horse-banner is-err\"><strong>Worker error:</strong> " ++ pp_hs_html_esc err_msg ++ " · <a href=\"/profile\">Configure API Key →</a></div>" in
+  let s3 = hs_stream_send_opt opt_cfd s2 "#horse-banner-slot" "innerHTML" banner "text/html; charset=utf-8" "" in
+  let s4 = hs_stream_send_opt opt_cfd s3 "#horse-stop-slot" "innerHTML" "" "text/html; charset=utf-8" "" in
+  hs_stream_send_opt opt_cfd s4 "#horse-stream-conn" "delete" "" "text/html; charset=utf-8" "horse:done"
+
+def hs_finish_stream_ok opt_cfd started final_reply segs =
+  let s1 = hs_stream_send_opt opt_cfd started "#horse-live" "outerHTML" (pp_hs_render_final_msg_html final_reply segs) "text/html; charset=utf-8" "" in
+  let s2 = hs_stream_send_opt opt_cfd s1 "#horse-status-badge" "textContent" "ready" "text/plain; charset=utf-8" "" in
+  let s3 = hs_stream_send_opt opt_cfd s2 "#horse-banner-slot" "innerHTML" "" "text/html; charset=utf-8" "" in
+  let s4 = hs_stream_send_opt opt_cfd s3 "#horse-stop-slot" "innerHTML" "" "text/html; charset=utf-8" "" in
+  hs_stream_send_opt opt_cfd s4 "#horse-stream-conn" "delete" "" "text/html; charset=utf-8" "horse:done"
+
+def hs_finish_stream_stopped opt_cfd started =
+  let s1 = hs_stream_send_opt opt_cfd started "#horse-live" "delete" "" "text/html; charset=utf-8" "" in
+  let s2 = hs_stream_send_opt opt_cfd s1 "#horse-status-badge" "textContent" "ready" "text/plain; charset=utf-8" "" in
+  let s3 = hs_stream_send_opt opt_cfd s2 "#horse-banner-slot" "innerHTML" "" "text/html; charset=utf-8" "" in
+  let s4 = hs_stream_send_opt opt_cfd s3 "#horse-stop-slot" "innerHTML" "" "text/html; charset=utf-8" "" in
+  hs_stream_send_opt opt_cfd s4 "#horse-stream-conn" "delete" "" "text/html; charset=utf-8" "horse:done"
+
+def hs_run_user_turn user opt_cfd started0 =
+  let raw_claim = pp_os_horse_worker_claim_json user in
+  match json_parse raw_claim with
+  | <"err" | _> -> <"err", hs_finish_stream_error opt_cfd started0 "Failed to parse claim response." []>
+  | <"ok" | claim> ->
+      let st_str = hs_jstr_or "status" claim "" in
+      if st_str == "idle" then <"idle", started0>
+      else if st_str != "claimed" then
+        let em = hs_jstr_or "error" claim "Failed to claim pending turn." in
+        <"err", hs_finish_stream_error opt_cfd started0 em []>
+      else
+        let tid = hs_jstr_or "thread_id" claim user in
+        let prompt = hs_jstr_or "prompt" claim "" in
+        let history = hs_jarr "history" claim in
+        let cfg = match json_get "llm_cfg" claim with | <"some" | c> -> c | _ -> jobj [] in
+        let policy = hs_jstr_or "policy" claim "" in
+        let tools = hs_jarr "tools" claim in
+        let wire = ascii_lower (hs_jstr_or "wire" cfg "openai") in
+        let base_url = hs_jstr_or "base_url" cfg "" in
+        let model = hs_jstr_or "model" cfg "" in
+        let key_env = hs_jstr_or "key_env" cfg "" in
+        let max_tokens = hs_jint_or "max_tokens" cfg 32768 in
+        let allow_local = hs_env_or "PP_ALLOW_LOCAL_LLM_TEST" "" == "1" in
+        if not (pp_hw_validate_base_url allow_local base_url) then
+          let em = "Configured LLM base_url is not on the approved HTTPS provider allowlist." in
+          let _ = hs_commit_finish user tid "error" em [] in
+          <"err", hs_finish_stream_error opt_cfd started0 em []>
+        else
+          match hs_resolve_secret user key_env with
+          | <"err" | ecode> ->
+              let em = hs_secret_error_message ecode in
+              let _ = hs_commit_finish user tid "error" em [] in
+              <"err", hs_finish_stream_error opt_cfd started0 em []>
+          | <"ok" | secret> ->
+              if wire != "openai" && wire != "anthropic" then
+                let em = "Unsupported wire '" ++ wire ++ "'; switch to openai or anthropic." in
+                let _ = hs_commit_finish user tid "error" em [] in
+                <"err", hs_finish_stream_error opt_cfd started0 em []>
+              else
+                let st1 = hs_stream_send_opt opt_cfd started0 "#horse-live-phase" "textContent" ("connecting to " ++ model ++ "…") "text/plain; charset=utf-8" "" in
+                let hist_msgs =
+                  list_fold (fn acc m ->
+                    let r = hs_jstr_or "role" m "user" in
+                    let c = hs_jstr_or "content" m "" in
+                    if r == "user" || r == "assistant" then
+                      jobj [<"role", jstr r>; <"content", jstr c>] :: acc
+                    else acc) [] history
+                  |> list_rev
+                in
+                let init_msgs =
+                  let with_prompt = list_append hist_msgs [jobj [<"role", jstr "user">; <"content", jstr prompt>]] in
+                  if wire == "openai" && policy != "" then
+                    jobj [<"role", jstr "system">; <"content", jstr policy>] :: with_prompt
+                  else with_prompt
+                in
+                match hs_run_turn_loop user tid wire base_url model secret max_tokens policy tools init_msgs opt_cfd st1 with
+                | <"stopped" | _, st_end> ->
+                    <"stopped", hs_finish_stream_stopped opt_cfd st_end>
+                | <"err" | err_m, segs, st_end> ->
+                    let clean_e = pp_hw_scrub_secret err_m secret in
+                    let _ = hs_commit_finish user tid "error" clean_e segs in
+                    <"err", hs_finish_stream_error opt_cfd st_end clean_e segs>
+                | <"ok" | final_txt, segs, st_end> ->
+                    let clean_f = pp_hw_scrub_secret final_txt secret in
+                    let _ = hs_commit_finish user tid "ok" clean_f segs in
+                    <"ok", hs_finish_stream_ok opt_cfd st_end clean_f segs>
+
+-- ============================================================================
+-- 5. BEAM-Actor HTTP Server (`/health`, `/horse/stream`, `/erde/stream`) & Drain
+-- ============================================================================
+
+def hs_read_http_req cfd =
+  let rec go rounds acc =
+    if rounds <= 0 then bytes_join "" (list_rev acc)
+    else
+      let chunk = prim("tcp.read", cfd, 8192) in
+      if bytes_len chunk <= 0 then bytes_join "" (list_rev acc)
+      else
+        let next = chunk :: acc in
+        let joined = bytes_join "" (list_rev next) in
+        if bytes_find joined "\r\n\r\n" >= 0 then joined
+        else go (rounds - 1) next
+  in
+  go 16 []
+
+def hs_handle_idle_stream cfd user req_tid =
+  let eff_tid = if req_tid != "" then req_tid else user in
+  let raw_st = pp_os_horse_worker_status_json (user ++ ":" ++ eff_tid) in
+  let <cas_status, cas_st_txt, last_asst> =
+    match json_parse raw_st with
+    | <"ok" | sdoc> ->
+        let cs = hs_jstr_or "status" sdoc "idle" in
+        let ct = hs_jstr_or "status_text" sdoc "" in
+        let msgs = hs_jarr "messages" sdoc in
+        let la =
+          match list_rev msgs with
+          | m :: _ when hs_jstr_or "role" m "" == "assistant" -> hs_jstr_or "content" m ""
+          | _ -> ""
+        in
+        <cs, ct, la>
+    | _ -> <"idle", "", "">
+  in
+  let opt = <"some" | cfd> in
+  let s1 =
+    if last_asst != "" then
+      let a = hs_stream_send_opt opt false "#horse-live" "outerHTML" (pp_hs_render_final_msg_html last_asst []) "text/html; charset=utf-8" "" in
+      let badge = if cas_status == "error" then "error" else "ready" in
+      let b = hs_stream_send_opt opt a "#horse-status-badge" "textContent" badge "text/plain; charset=utf-8" "" in
+      if cas_status == "error" then
+        let eb = "<div class=\"horse-banner is-err\"><strong>Worker error:</strong> " ++ pp_hs_html_esc (if cas_st_txt != "" then cas_st_txt else "Could not reach model.") ++ " · <a href=\"/profile\">Configure API Key →</a></div>" in
+        hs_stream_send_opt opt b "#horse-banner-slot" "innerHTML" eb "text/html; charset=utf-8" ""
+      else
+        hs_stream_send_opt opt b "#horse-banner-slot" "innerHTML" "" "text/html; charset=utf-8" ""
+    else
+      let a = hs_stream_send_opt opt false "#horse-live" "delete" "" "text/html; charset=utf-8" "" in
+      let b = hs_stream_send_opt opt a "#horse-status-badge" "textContent" "ready" "text/plain; charset=utf-8" "" in
+      hs_stream_send_opt opt b "#horse-banner-slot" "innerHTML" "" "text/html; charset=utf-8" ""
+  in
+  let s2 = hs_stream_send_opt opt s1 "#horse-stop-slot" "innerHTML" "" "text/html; charset=utf-8" "" in
+  let s3 = hs_stream_send_opt opt s2 "#horse-stream-conn" "delete" "" "text/html; charset=utf-8" "horse:done" in
+  hs_stream_close cfd s3
+
+def hs_conn_actor cfd =
+  let raw = hs_read_http_req cfd in
+  let _ =
+    if raw == "" then <>
+    else
+      let req = parse_request raw in
+      if req_method req == "BAD" then
+        let _ = hs_tcp_write_all cfd (format_response_headers "400" "Bad Request" "text/plain" [] "bad request\n") in
+        <>
+      else
+        let path = req_path req in
+        if path == "/health" then
+          let _ = hs_tcp_write_all cfd (format_response_headers "200" "OK" "application/json" [] "{\"ok\":true,\"service\":\"pp-horse-worker\"}\n") in
+          <>
+        else if path != "/horse/stream" && path != "/erde/stream" then
+          let _ = hs_tcp_write_all cfd (format_response_headers "404" "Not Found" "text/plain" [] "not found\n") in
+          <>
+        else
+          let user =
+            match header_get "x-pricklypear-user" req with
+            | <"some" | u> -> bytes_trim u
+            | _ -> ""
+          in
+          if not (pp_hw_valid_user user) then
+            let _ = hs_tcp_write_all cfd (format_response_headers "401" "Unauthorized" "text/plain" [] "unauthorized\n") in
+            <>
+          else
+            let req_tid0 =
+              match req_query_param "s" req with
+              | <"some" | s> -> ascii_lower (bytes_trim s)
+              | _ -> ""
+            in
+            let req_tid = if pp_hw_valid_session req_tid0 then req_tid0 else "" in
+            let hdrs_wire =
+              "HTTP/1.1 200 OK\r\n"
+              ++ "Content-Type: multipart/mixed; boundary=" ++ hs_boundary ++ "\r\n"
+              ++ "Transfer-Encoding: chunked\r\n"
+              ++ "Cache-Control: no-cache, no-store, no-transform\r\n"
+              ++ "X-Accel-Buffering: no\r\n"
+              ++ "Connection: close\r\n\r\n"
+            in
+            let _ = hs_tcp_write_all cfd hdrs_wire in
+            let <res_tag, started> = hs_run_user_turn user (<"some" | cfd>) false in
+            if res_tag == "idle" then hs_handle_idle_stream cfd user req_tid
+            else hs_stream_close cfd started
+  in
+  let _ = prim("tcp.close", cfd) in
+  <>
+
+def hs_discover_erde_users store_dir =
+  match fs_list (store_dir ++ "/roots") with
+  | <"err" | _> -> []
+  | <"ok" | entries> ->
+      list_fold (fn acc e ->
+        if bytes_starts_with "erde_2fu_2f" e.name && hs_ends_with ".root" e.name then
+          let rest = bytes_slice_from e.name 11 in
+          match bytes_split_once "_2f" rest with
+          | <"some" | uname, _> when pp_hw_valid_user uname -> uname :: acc
+          | _ -> acc
+        else acc) [] entries
+      |> dedup
+      |> sort_bytes
+
+def hs_recover_orphaned store_dir =
+  let users = hs_discover_erde_users store_dir in
+  let _ =
+    list_map (fn u ->
+      pp_os_horse_worker_recover_json (json_encode (jobj [<"user", jstr u>]))) users
+  in
+  <>
+
+def rec hs_accept_loop lfd =
+  let cfd = prim("tcp.accept", lfd) in
+  let _ = prim("actor.spawn", hs_conn_actor, cfd) in
+  hs_accept_loop lfd
+
+export def pp_horse_worker_drain_once _ =
+  let store_dir = hs_env_or "PP_STORE_DIR" "/var/lib/pricklypear/store" in
+  let users = hs_discover_erde_users store_dir in
+  let results =
+    list_map (fn u ->
+      let <tag, _> = hs_run_user_turn u (<"none" |>) false in
+      u ++ ":" ++ tag) users
+  in
+  if results == [] then "idle" else bytes_join " " results
+
+export def pp_horse_worker_serve _ =
+  let store_dir = hs_env_or "PP_STORE_DIR" "/var/lib/pricklypear/store" in
+  let bind = hs_env_or "PP_WORKER_BIND" "127.0.0.1" in
+  let port =
+    match bytes_to_int (hs_env_or "PP_WORKER_PORT" "18087") with
+    | <"some" | p> when p > 0 && p <= 65535 -> p
+    | _ -> 18087
+  in
+  let _ = hs_recover_orphaned store_dir in
+  let <lfd, bound_port> = prim("tcp.listen", <bind, port>) in
+  if lfd < 0 then
+    let _ = prim("cli.stderr_write", "pp-horse-worker: failed to bind " ++ bind ++ ":" ++ int_to_bytes port ++ "\n") in
+    prim("cli.exit", 1)
+  else
+    let _ = prim("cli.stdout_write", "pp-horse-worker streaming server listening on http://" ++ bind ++ ":" ++ int_to_bytes bound_port ++ "\n") in
+    hs_accept_loop lfd
+
+-- ============================================================================
+-- 6. Pure Acceptance Specs (`tcvm verify`)
+-- ============================================================================
+
+def test_html_and_multipart _ =
+  let esc = pp_hs_html_esc "<script>a&b\"'x</script>" in
+  let chips = pp_hs_render_tool_chips_html [
+    { name = "tuna_eval"; status = "ok"; summary = "42" };
+    { name = "notes_add"; status = "running"; summary = "running…" }
+  ] in
+  let final_h = pp_hs_render_final_msg_html "All set!" [
+    <"thinking" | "Checking math">;
+    <"tools" | [{ name = "tuna_eval"; status = "ok"; summary = "42" }]>;
+    <"text" | "All set!">
+  ] in
+  let part1 = pp_hs_multipart_part false "#horse-live-phase" "textContent" "thinking…" "text/plain; charset=utf-8" "" in
+  let part2 = pp_hs_multipart_part true "#horse-stream-conn" "delete" "" "text/html; charset=utf-8" "horse:done" in
+  let chunked = pp_hs_chunk_encode "hello world!" in
+  esc == "&lt;script&gt;a&amp;b&quot;&#39;x&lt;/script&gt;"
+  && pp_hs_int_to_hex 255 == "ff"
+  && pp_hs_int_to_hex 0 == "0"
+  && chunked == "c\r\nhello world!\r\n"
+  && bytes_contains chips "horse-tools-box"
+  && bytes_contains chips "Running <strong>notes_add</strong>"
+  && bytes_contains final_h "Thought process"
+  && bytes_contains final_h "All set!"
+  && bytes_starts_with "--pp-horse-stream\r\n" part1
+  && bytes_contains part1 "HX-Target: #horse-live-phase"
+  && bytes_contains part2 "HX-Trigger: horse:done"
+
+def test_llm_wire_parsers _ =
+  let oai_raw = "{\"choices\":[{\"message\":{\"reasoning_content\":\"step 1\",\"content\":\"Hi!\",\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"tuna_eval\",\"arguments\":\"{\\\"expr\\\":\\\"1+1\\\"}\"}}]}}]}" in
+  let ant_raw = "{\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"},{\"type\":\"text\",\"text\":\"Hello\"},{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"app_install\",\"input\":{\"slug\":\"todo\",\"url\":\"/live/alice/todo\"}}]}" in
+  let oai_ok =
+    match pp_hs_parse_openai_resp oai_raw "sk-secret-999" with
+    | <"ok" | r> ->
+        r.thinking == "step 1"
+        && r.text == "Hi!"
+        && list_len r.tool_calls == 1
+    | _ -> false
+  in
+  let ant_ok =
+    match pp_hs_parse_anthropic_resp ant_raw "sk-secret-999" with
+    | <"ok" | r> ->
+        r.thinking == "hmm"
+        && r.text == "Hello"
+        && list_len r.tool_calls == 1
+    | _ -> false
+  in
+  let act_ok =
+    match pp_hs_build_ui_action "alice" "app_install" (jobj [<"slug", jstr "todo">; <"name", jstr "Todo">]) with
+    | <"some" | aj> -> hs_jstr_or "url" aj "" == "/live/alice/todo"
+    | _ -> false
+  in
+  pp_hs_openai_chat_url "https://api.fireworks.ai/inference/v1/" == "https://api.fireworks.ai/inference/v1/chat/completions"
+  && pp_hs_anthropic_msg_url "https://api.anthropic.com" == "https://api.anthropic.com/v1/messages"
+  && oai_ok && ant_ok && act_ok
+
+spec pp_hs_render_final_msg_html
+  "Pure-Tuna Horse streaming HTML renderer, RFC 2046 multipart/mixed chunk encoder, and OpenAI/Anthropic wire parsers."
+  status implemented
+  caps []
+  accept "escapes HTML, renders tool chips and final messages, and encodes chunked multipart/mixed frames" =
+    test_html_and_multipart <>
+  accept "parses OpenAI/Fireworks and Anthropic responses and builds safe UI actions" =
+    test_llm_wire_parsers <>

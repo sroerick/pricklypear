@@ -27,6 +27,9 @@ import "pkg/pp_docs" [
   pp_docs_lookup,
   pp_docs_search
 ]
+import "pkg/pp_plans" [
+  pp_plans_check_and_record_worker_turn
+]
 import "pkg/tcvm_pp_notes" [
   tcvm_pp_notes_docs_list,
   tcvm_pp_notes_doc_create,
@@ -303,11 +306,23 @@ def ew_def_blocked name =
   || bytes_starts_with "pp_os_sync_token_" name
   || bytes_starts_with "pp_os_horse_worker_" name
   || bytes_starts_with "pp_os_horse_exec_" name
+  || bytes_starts_with "pp_horse_worker_" name
+  || bytes_starts_with "pp_horse_server_" name
+  || bytes_starts_with "pp_hw_" name
+  || bytes_starts_with "pp_hs_" name
   || bytes_starts_with "pp_os_factory_" name
+  || bytes_starts_with "pp_plans_cfg_" name
+  || bytes_starts_with "pp_plans_user_" name
+  || bytes_starts_with "pp_plans_check_and_record_" name
   || name == "pp_os_boot_admin"
   || name == "pp_os_set_domain"
   || name == "pp_os_set_mothership"
   || name == "pp_os_set_mothership_intake"
+  || name == "pp_os_set_signups"
+  || name == "pp_os_set_plans_cfg"
+  || name == "pp_os_set_user_plan"
+  || name == "pp_os_delete_user_cli"
+  || name == "pp_os_mint_local_token"
   || name == "handle_conn"
   || name == "handle_data_conn"
   || name == "pp_os_handle_raw"
@@ -1655,6 +1670,30 @@ export def pp_os_horse_worker_status_json arg =
       <"trace", jarr (list_map ew_trace_to_json th.trace)>
     ])
 
+def ew_user_is_admin who =
+  if who == "admin" || who == "root" then true
+  else
+    let ids = match prim("store.get_root", "os/identities") with
+      | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+      | _ -> []
+    in
+    let rec go xs =
+      match xs with
+      | [] -> false
+      | hd :: tl -> if hd.name == who then hd.is_admin else go tl
+    in
+    go ids
+
+def ew_plan_turn_err_msg code plan =
+  match code with
+  | "hosted_ai_not_included" ->
+      "Built-in Tuna-Qwen is not included on plan " ++ plan.label ++ ". Seal your own API key in /profile (BYOK) or upgrade your plan."
+  | "ai_turn_limit_exceeded" ->
+      "Daily built-in Tuna-Qwen limit reached for plan " ++ plan.label ++ " (" ++ int_to_bytes plan.hosted_ai_turns_per_day ++ " turns/day). Add your own API key in /profile or upgrade."
+  | "byok_turn_limit_exceeded" ->
+      "Daily BYOK agent run limit reached for plan " ++ plan.label ++ " (" ++ int_to_bytes plan.byok_runs_per_day ++ " runs/day). Upgrade your plan in /profile."
+  | _ -> "Agent quota exceeded for plan " ++ plan.label ++ "."
+
 export def pp_os_horse_worker_claim_json user =
   let who = bytes_trim user in
   if who == "" then
@@ -1680,6 +1719,14 @@ export def pp_os_horse_worker_claim_json user =
                   let _ = horse_thread_fail ns tid ("invalid LLM config: " ++ reason) in
                   json_encode (jobj [<"ok", jbool false>; <"status", jstr "error">; <"thread_id", jstr tid>; <"error", jstr ("invalid LLM config: " ++ reason)>])
               | <"ok" | _> ->
+                  let raw_key = match eff_raw_cfg with | <"llm_cfg" | _, _, _, kn, _> -> kn | _ -> "" in
+                  let is_hosted_ai = not (bytes_starts_with "USER:" raw_key) in
+                  (match pp_plans_check_and_record_worker_turn who (ew_user_is_admin who) is_hosted_ai with
+                   | <"err" | qerr, qplan, _> ->
+                       let qmsg = ew_plan_turn_err_msg qerr qplan in
+                       let _ = horse_thread_fail ns tid qmsg in
+                       json_encode (jobj [<"ok", jbool false>; <"status", jstr "error">; <"thread_id", jstr tid>; <"error", jstr qerr>; <"message", jstr qmsg>])
+                   | <"ok" | _, _> ->
                   let cfg_json =
                     match eff_raw_cfg with
                     | <"llm_cfg" | wire, base_url, model, key_name, max_tok> ->
@@ -1703,7 +1750,7 @@ export def pp_os_horse_worker_claim_json user =
                     <"llm_cfg", cfg_json>;
                     <"policy", jstr policy>;
                     <"tools", jarr (list_map ew_tool_to_json pp_os_horse_tools)>
-                  ])))
+                  ]))))
 
 export def pp_os_horse_worker_trace_json json_arg =
   match json_parse json_arg with
@@ -1881,20 +1928,27 @@ export def pp_os_horse_worker_tick user =
                 let _ = horse_thread_fail ns tid ("invalid LLM config: " ++ reason) in
                 "err:" ++ tid
             | <"ok" | llm_cfg> ->
-                let policy = horse_thread_get_policy ns (ew_default_policy_for who) in
-                let actor = "assistant:" ++ tid in
-                let grants = horse_make_tool_grants actor "pricklypear-os" pp_os_horse_tool_names in
-                let on_llm = fn _cfg -> horse_thread_set_status ns tid "running" "Calling model..." in
-                let on_tool = fn tname summary -> horse_thread_append_trace ns tid "tool" ("Tool: " ++ tname) summary in
-                let exec_fn = fn tname tinp -> pp_os_horse_exec_tool who tname tinp in
-                (match horse_run_turn_live actor 10 128000 llm_cfg policy pp_os_horse_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
-                 | <"ok" | reply> ->
-                     let clean = if bytes_len reply == 0 then "(empty reply)" else reply in
-                     let _ = horse_thread_complete ns tid clean in
-                     "ok:" ++ tid
-                 | <"err" | msg> ->
-                     let _ = horse_thread_fail ns tid msg in
-                     "err:" ++ tid)))
+                let raw_key = match eff_raw_cfg with | <"llm_cfg" | _, _, _, kn, _> -> kn | _ -> "" in
+                let is_hosted_ai = not (bytes_starts_with "USER:" raw_key) in
+                (match pp_plans_check_and_record_worker_turn who (ew_user_is_admin who) is_hosted_ai with
+                 | <"err" | qerr, qplan, _> ->
+                     let _ = horse_thread_fail ns tid (ew_plan_turn_err_msg qerr qplan) in
+                     "quota:" ++ qerr ++ ":" ++ tid
+                 | <"ok" | _, _> ->
+                     let policy = horse_thread_get_policy ns (ew_default_policy_for who) in
+                     let actor = "assistant:" ++ tid in
+                     let grants = horse_make_tool_grants actor "pricklypear-os" pp_os_horse_tool_names in
+                     let on_llm = fn _cfg -> horse_thread_set_status ns tid "running" "Calling model..." in
+                     let on_tool = fn tname summary -> horse_thread_append_trace ns tid "tool" ("Tool: " ++ tname) summary in
+                     let exec_fn = fn tname tinp -> pp_os_horse_exec_tool who tname tinp in
+                     (match horse_run_turn_live actor 10 128000 llm_cfg policy pp_os_horse_tools grants "pricklypear-os" hist prompt on_llm on_tool exec_fn with
+                      | <"ok" | reply> ->
+                          let clean = if bytes_len reply == 0 then "(empty reply)" else reply in
+                          let _ = horse_thread_complete ns tid clean in
+                          "ok:" ++ tid
+                      | <"err" | msg> ->
+                          let _ = horse_thread_fail ns tid msg in
+                          "err:" ++ tid))))
 
 spec pp_os_horse_tools
   "Exposes 17 OS/Browser/Docs/Roam/App-builder/Filmstrip/Feedback tools, enforces user CAS read/write isolation, validates LLM config and app URLs, and bounds thread history."

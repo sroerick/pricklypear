@@ -78,7 +78,11 @@ REQUIRED_FILES=(
   bin/tcvm
   bin/pp-os-ctl
   bin/pp-horse-worker-run
+  bin/pp-horse-worker-bin
+  bin/pp-syncd
+  bin/pp-syncd-bin
   bin/pp-blobd
+  bin/pp-blobd-bin
   bin/seed-showcase.py
   dist/pricklypear-linux-x86_64
   deploy/Caddyfile
@@ -133,7 +137,11 @@ rm -rf "$PREV_DIR"
 install -m 0755 /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
 install -m 0755 /opt/pricklypear-os/bin/pp-os-ctl /usr/local/bin/pp-os-ctl
 install -m 0755 /opt/pricklypear-os/bin/pp-horse-worker-run /usr/local/bin/pp-horse-worker-run
+install -m 0755 /opt/pricklypear-os/bin/pp-horse-worker-bin /usr/local/bin/pp-horse-worker-bin
+install -m 0755 /opt/pricklypear-os/bin/pp-syncd /usr/local/bin/pp-syncd
+install -m 0755 /opt/pricklypear-os/bin/pp-syncd-bin /usr/local/bin/pp-syncd-bin
 install -m 0755 /opt/pricklypear-os/bin/pp-blobd /usr/local/bin/pp-blobd
+install -m 0755 /opt/pricklypear-os/bin/pp-blobd-bin /usr/local/bin/pp-blobd-bin
 install -m 0755 /opt/pricklypear-os/bin/seed-showcase.py /usr/local/bin/pp-seed-showcase
 install -m 0644 /opt/pricklypear-os/deploy/pricklypear-os.service /etc/systemd/system/pricklypear-os.service
 install -m 0644 /opt/pricklypear-os/deploy/pricklypear-blobs.service /etc/systemd/system/pricklypear-blobs.service

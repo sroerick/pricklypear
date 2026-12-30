@@ -20,6 +20,7 @@ import "core/std" [
   bytes_trim, bytes_replace, bytes_sha256, bytes_to_int, int_to_bytes,
   ascii_lower, percent_decode, clamp, min_int, dedup, sort_bytes
 ]
+import "core/bytes" [byte_of]
 import "core/json" [
   json_parse, json_encode, json_get, json_as_str, json_as_arr,
   jobj, jstr, jint, jbool, jnull, jarr, jget_str, jget_int, jget_bool, jget_arr
@@ -80,6 +81,7 @@ import "pkg/tcvm_horse_thread" [
 import "pkg/tcvm_crypto_aead" [
   tcvm_crypto_aead_hex_decode,
   tcvm_crypto_aead_hex_encode,
+  tcvm_crypto_aead_ct_eq,
   tcvm_crypto_aead_is_low_order_u,
   tcvm_crypto_aead_x25519_public,
   tcvm_crypto_aead_x25519_shared_secret,
@@ -151,6 +153,28 @@ import "pkg/pp_docs" [
   pp_docs_pkg_defs,
   pp_docs_lookup,
   pp_docs_search
+]
+import "pkg/pp_plans" [
+  pp_plans_norm_id,
+  pp_plans_norm_status,
+  pp_plans_get,
+  pp_plans_catalog,
+  pp_plans_all_ids,
+  pp_plans_format_bytes,
+  pp_plans_format_limit,
+  pp_plans_check_live_apps,
+  pp_plans_effective_fuel,
+  pp_plans_to_json,
+  pp_plans_sub_to_json,
+  pp_plans_cfg_get,
+  pp_plans_cfg_set,
+  pp_plans_user_get,
+  pp_plans_user_set,
+  pp_plans_effective_for,
+  pp_plans_usage_get,
+  pp_plans_check_and_record_live_req,
+  pp_plans_check_and_record_cas,
+  pp_plans_user_summary_json
 ]
 
 def pp_os_version = "0.11.0"
@@ -695,10 +719,18 @@ def pp_os_def_blocked def_name =
   bytes_starts_with "pp_os_vault_" def_name
   || bytes_starts_with "pp_os_syncd_" def_name
   || bytes_starts_with "pp_os_sync_token_" def_name
+  || bytes_starts_with "pp_plans_cfg_" def_name
+  || bytes_starts_with "pp_plans_user_" def_name
+  || bytes_starts_with "pp_plans_check_and_record_" def_name
   || def_name == "pp_os_boot_admin"
   || def_name == "pp_os_set_domain"
   || def_name == "pp_os_set_mothership"
   || def_name == "pp_os_set_mothership_intake"
+  || def_name == "pp_os_set_signups"
+  || def_name == "pp_os_set_plans_cfg"
+  || def_name == "pp_os_set_user_plan"
+  || def_name == "pp_os_delete_user_cli"
+  || def_name == "pp_os_mint_local_token"
   || def_name == "handle_conn"
   || def_name == "handle_data_conn"
   || def_name == "pp_os_handle_raw"
@@ -1335,6 +1367,16 @@ def pp_os_is_tea_entrypoint bases dname =
     acc || dname == b ++ "_init" || dname == b ++ "_update" || dname == b ++ "_view" || dname == b ++ "_merge"
   ) false bases
 
+def pp_os_logical_app_name dname =
+  if pp_os_ends_with "_view" dname && bytes_len dname > 5 then bytes_slice dname 0 (bytes_len dname - 5)
+  else if pp_os_ends_with "_init" dname && bytes_len dname > 5 then bytes_slice dname 0 (bytes_len dname - 5)
+  else if pp_os_ends_with "_update" dname && bytes_len dname > 7 then bytes_slice dname 0 (bytes_len dname - 7)
+  else if pp_os_ends_with "_merge" dname && bytes_len dname > 6 then bytes_slice dname 0 (bytes_len dname - 6)
+  else dname
+
+def pp_os_logical_app_names names =
+  dedup (list_map pp_os_logical_app_name names)
+
 def pp_os_compile_program ident src =
   match pp_os_compile_defs_raw ident src with
   | <"err" | r> -> <"err" | r>
@@ -1346,6 +1388,17 @@ def pp_os_compile_program ident src =
         else list_filter (fn kv -> match kv with | <k, _> -> pp_os_is_tea_entrypoint tea_bases k | _ -> false) defs
       in
       let dnames = list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") target_defs in
+      let cur_plan = pp_plans_effective_for ident.name ident.is_admin in
+      let existing_apps = pp_os_logical_app_names (list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") (pp_os_live_list ident.name)) in
+      let target_apps = pp_os_logical_app_names dnames in
+      match pp_plans_check_live_apps cur_plan existing_apps target_apps with
+      | <"err" | _> ->
+          <"err" | "live_app_limit_exceeded: plan " ++ cur_plan.label ++ " allows up to " ++ int_to_bytes cur_plan.max_live_apps ++ " live apps">
+      | <"ok" |> ->
+          (match pp_plans_check_and_record_cas ident.name ident.is_admin (bytes_len trimmed) with
+           | <"err" | _, _> ->
+               <"err" | "cas_quota_exceeded: CAS storage limit (" ++ pp_plans_format_bytes cur_plan.cas_quota_bytes ++ ") reached for plan " ++ cur_plan.label>
+           | <"ok" | _> ->
       let rec save_defs xs saved drops =
         match xs with
         | [] -> <"ok" | list_rev saved, drops>
@@ -1410,7 +1463,7 @@ def pp_os_compile_program ident src =
            in
            (match pp_os_store_update (pp_os_live_index_root ident.name) [] merge_idx with
             | <"ok" | idx_h, _> -> <"ok" | idx_h, saved>
-            | <"err" | tag> -> <"err" | tag>))
+            | <"err" | tag> -> <"err" | tag>)))
 
 def pp_os_invoke_image_def ident def_name arg_raw arg_mode fuel =
   if bytes_starts_with "pp_os_vault_" def_name then <"err" | "capability_denied:vault_export", []>
@@ -2766,10 +2819,15 @@ def pp_os_handle_api_compile req ident =
     else
       match pp_os_compile_program ident src with
     | <"err" | reason> ->
+        let err_st =
+          if bytes_starts_with "live_app_limit_exceeded" reason then 402
+          else if bytes_starts_with "cas_quota_exceeded" reason then 413
+          else 400
+        in
         if from_form != "" then
-          tcvm_pricklypear_resp_html 400
+          tcvm_pricklypear_resp_html err_st
             (pp_os_render_repl_page ident ("<pre class=\"err\">" ++ pp_os_html_esc reason ++ "</pre>") "")
-        else tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr reason>]))
+        else tcvm_pricklypear_resp_json err_st (json_encode (jobj [<"ok", jbool false>; <"error", jstr reason>]))
     | <"ok" | idx_h, saved> ->
         let mk_item = fn kv ->
           match kv with
@@ -3309,6 +3367,20 @@ def pp_os_handle_live_tea req owner def_name fn_view =
                (tcvm_pricklypear_resp_html 500
                  (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live app view error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
 
+def pp_os_owner_is_admin owner =
+  if owner == "admin" || owner == "root" then true
+  else
+    let ids = match prim("store.get_root", "os/identities") with
+      | <true, h> -> (match prim("store.get", h) with | <true, xs> -> xs | _ -> [])
+      | _ -> []
+    in
+    let rec go xs =
+      match xs with
+      | [] -> false
+      | hd :: tl -> if hd.name == owner then hd.is_admin else go tl
+    in
+    go ids
+
 def pp_os_handle_live_route req ident =
   if ident.id == "" then
     tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false req.htmx.is_hx
@@ -3322,21 +3394,28 @@ def pp_os_handle_live_route req ident =
         else if not ident.is_admin && ident.name != owner then
           tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" false false
         else
-          (match pp_os_store_load (pp_os_live_def_root owner def_name) with
-           | <"some" | _h, <"live_def" | _name, _src, fn_val>> ->
-               let owner_ident = { id = owner; name = owner; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
-               let arg_rec = pp_os_make_req_record req owner_ident in
-               (match pp_os_step_with_caps owner_ident pp_os_default_fuel fn_val arg_rec with
-                | <"ok" | val, _trace> -> pp_os_result_to_http owner_ident req.path true val
-                | <"err" | reason, _trace> ->
-                    pp_os_apply_live_sandbox
-                      (tcvm_pricklypear_resp_html 500
-                        (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live handler error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
-           | _ ->
-               (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_view")) with
-                | <"some" | _hv, <"live_def" | _nv, _sv, fn_view>> ->
-                    pp_os_handle_live_tea req owner def_name fn_view
-                | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false))
+          let owner_adm = pp_os_owner_is_admin owner in
+          (match pp_plans_check_and_record_live_req owner owner_adm with
+           | <"err" | _, owner_plan> ->
+               tcvm_pricklypear_resp_html 429
+                 (pp_os_live_wrap_html ("<div class=\"card\"><h1>Monthly Live App Request Limit Reached</h1><p>Plan <strong>" ++ pp_os_html_esc owner_plan.label ++ "</strong> includes " ++ int_to_bytes owner_plan.live_req_per_month ++ " requests/month. Upgrade your plan in <a href=\"/profile\">/profile</a> or self-host for unlimited requests.</p></div>"))
+           | <"ok" | owner_plan> ->
+               let eff_fuel = pp_plans_effective_fuel owner_plan pp_os_default_fuel in
+               (match pp_os_store_load (pp_os_live_def_root owner def_name) with
+                | <"some" | _h, <"live_def" | _name, _src, fn_val>> ->
+                    let owner_ident = { id = owner; name = owner; is_admin = false; salt = ""; pw_hash = ""; token_hash = "" } in
+                    let arg_rec = pp_os_make_req_record req owner_ident in
+                    (match pp_os_step_with_caps owner_ident eff_fuel fn_val arg_rec with
+                     | <"ok" | val, _trace> -> pp_os_result_to_http owner_ident req.path true val
+                     | <"err" | reason, _trace> ->
+                         pp_os_apply_live_sandbox
+                           (tcvm_pricklypear_resp_html 500
+                             (pp_os_live_wrap_html ("<div class=\"card\"><h1>Live handler error</h1><pre>" ++ pp_os_html_esc reason ++ "</pre></div>"))))
+                | _ ->
+                    (match pp_os_store_load (pp_os_live_def_root owner (def_name ++ "_view")) with
+                     | <"some" | _hv, <"live_def" | _nv, _sv, fn_view>> ->
+                         pp_os_handle_live_tea req owner def_name fn_view
+                     | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false)))
     | _ -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_not_found" false false
 
 def pp_os_handle_dynamic_app req ident =
@@ -4306,6 +4385,45 @@ def pp_os_render_profile_page ident notice_html =
       ++ "The web server holds <strong>only the public key</strong> and can never decrypt stored keys; only the isolated <code>pricklypear-worker</code> process can unseal them into Law-2 <code>$VAULT</code> memory during your Horse turn.</p>"
       ++ "<p><span class=\"badge\">user: " ++ pp_os_html_esc ident.name ++ "</span> " ++ pub_badge ++ "</p>"
       ++ notice_html
+      ++ (let <plans_en, _def_p, bill_u> = pp_plans_cfg_get <> in
+          let eff_p = pp_plans_effective_for ident.name ident.is_admin in
+          let u_usage = pp_plans_usage_get ident.name in
+          let <ai_used, byok_used, req_used, cas_used> =
+            match u_usage with
+            | <"user_usage" | _, a, b, _, r, c> -> <a, b, r, c>
+            | _ -> <0, 0, 0, 0>
+          in
+          let app_count = list_len (pp_os_logical_app_names (list_map (fn kv -> match kv with | <k, _> -> k | _ -> "") (pp_os_live_list ident.name))) in
+          let has_cus =
+            match pp_plans_user_get ident.name with
+            | <"some" | <"user_plan" | _, _, _, cid, _, _>> -> cid != ""
+            | _ -> false
+          in
+          let upgrade_btns =
+            if not plans_en then
+              "<p class=\"muted\">Self-hosted mode: all local quotas are <strong>Unlimited</strong>.</p>"
+            else if bill_u != "" then
+              let b_esc = pp_os_html_esc bill_u in
+              "<div style=\"display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.75rem\">"
+              ++ "<form method=\"post\" action=\"" ++ b_esc ++ "/checkout\" class=\"pp-inline-form\"><input type=\"hidden\" name=\"plan\" value=\"seedling\"><button type=\"submit\" class=\"pp-btn-ghost\">Seedling ($12/yr)</button></form>"
+              ++ "<form method=\"post\" action=\"" ++ b_esc ++ "/checkout\" class=\"pp-inline-form\"><input type=\"hidden\" name=\"plan\" value=\"pro\"><button type=\"submit\">Upgrade to Pro ($9/mo)</button></form>"
+              ++ "<form method=\"post\" action=\"" ++ b_esc ++ "/checkout\" class=\"pp-inline-form\"><input type=\"hidden\" name=\"plan\" value=\"power\"><button type=\"submit\" class=\"pp-btn-ghost\">Power ($24/mo)</button></form>"
+              ++ (if has_cus then "<form method=\"post\" action=\"" ++ b_esc ++ "/portal\" class=\"pp-inline-form\"><button type=\"submit\" class=\"pp-btn-ghost\">Manage Billing</button></form>" else "")
+              ++ "</div>"
+            else
+              "<p class=\"muted\">See <a href=\"/about#pricing\">/about#pricing</a> for hosted plan details.</p>"
+          in
+          "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Plan &amp; Usage — <span class=\"badge\">" ++ pp_os_html_esc eff_p.label ++ "</span></h2>"
+          ++ "<table><tbody>"
+          ++ "<tr><td>Drive Blobs Quota</td><td><strong>" ++ pp_plans_format_bytes eff_p.blob_quota_bytes ++ "</strong></td></tr>"
+          ++ "<tr><td>CAS Notes &amp; Apps</td><td><strong>" ++ pp_plans_format_bytes cas_used ++ "</strong> / " ++ pp_plans_format_bytes eff_p.cas_quota_bytes ++ "</td></tr>"
+          ++ "<tr><td>Live Apps (<code>/live/" ++ pp_os_html_esc ident.name ++ "/*</code>)</td><td><strong>" ++ int_to_bytes app_count ++ "</strong> / " ++ pp_plans_format_limit eff_p.max_live_apps " apps" ++ "</td></tr>"
+          ++ "<tr><td>Live Requests (this month)</td><td><strong>" ++ int_to_bytes req_used ++ "</strong> / " ++ pp_plans_format_limit eff_p.live_req_per_month " req" ++ "</td></tr>"
+          ++ "<tr><td>Built-in Tuna-Qwen (today)</td><td><strong>" ++ int_to_bytes ai_used ++ "</strong> / " ++ (if eff_p.id == "unlimited" then "Unlimited" else int_to_bytes eff_p.hosted_ai_turns_per_day ++ " turns") ++ "</td></tr>"
+          ++ "<tr><td>BYOK Agent Runs (today)</td><td><strong>" ++ int_to_bytes byok_used ++ "</strong> / " ++ pp_plans_format_limit eff_p.byok_runs_per_day " runs" ++ "</td></tr>"
+          ++ "</tbody></table>"
+          ++ upgrade_btns
+          ++ "</div>")
       ++ "<div class=\"card\"><h2>Deploy or Rotate a Provider Key</h2>"
       ++ "<form method=\"post\" action=\"/profile/keys\">"
       ++ "<label>Slot name (a-z, 0-9, -, _)<input name=\"slot\" placeholder=\"e.g. openai, anthropic, synthetic\" value=\"synthetic\"></label>"
@@ -5446,14 +5564,22 @@ def pp_os_handle_auth_check req ident meta_csrf =
     if want_csrf && meta_csrf != "" && not (pp_os_has_bearer_auth req) && not (pp_os_csrf_ok req meta_csrf) then
       tcvm_pricklypear_error_to_http "tcvm_pricklypear_csrf_invalid" true false
     else
+      let plan = pp_plans_effective_for ident.name ident.is_admin in
       let hdrs = [
         <"Content-Type", "application/json; charset=utf-8">;
         <"X-Pricklypear-User", ident.name>;
         <"X-Pricklypear-Admin", if ident.is_admin then "true" else "false">;
+        <"X-Pricklypear-Plan", plan.id>;
+        <"X-Pricklypear-Blob-Quota", int_to_bytes plan.blob_quota_bytes>;
         <"Cache-Control", "no-store">;
         <"Vary", "Cookie, Authorization">
       ] in
-      tcvm_pricklypear_resp_new 200 hdrs (json_encode (jobj [<"ok", jbool true>; <"user", jstr ident.name>]))
+      tcvm_pricklypear_resp_new 200 hdrs (json_encode (jobj [
+        <"ok", jbool true>;
+        <"user", jstr ident.name>;
+        <"plan", jstr plan.id>;
+        <"blob_quota_bytes", jint plan.blob_quota_bytes>
+      ]))
   else
     let accept_hdr = match kv_get "accept" req.headers with | <"some" | a> -> ascii_lower a | _ -> "" in
     let want_html = bytes_contains accept_hdr "text/html" in
@@ -5464,6 +5590,56 @@ def pp_os_handle_auth_check req ident meta_csrf =
     base
     |> tcvm_pricklypear_resp_header "Cache-Control" "no-store"
     |> tcvm_pricklypear_resp_header "Vary" "Cookie, Authorization"
+
+-- API: `/api/plan` (GET current user's effective plan, subscription & usage)
+def pp_os_handle_api_plan_get ident =
+  if ident.id == "" then
+    tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else
+    tcvm_pricklypear_resp_json 200 (json_encode (pp_plans_user_summary_json ident.name ident.is_admin))
+
+-- API: `/api/admin/plan` (GET lookup or POST update by admin / `pp-billing` sidecar)
+def pp_os_handle_api_admin_plan_get req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" true false
+  else
+    let target = bytes_trim (pp_os_query_get req.query "user") in
+    if target == "" then
+      tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">]))
+    else
+      let is_adm = pp_os_owner_is_admin target in
+      tcvm_pricklypear_resp_json 200 (json_encode (pp_plans_user_summary_json target is_adm))
+
+def pp_os_handle_api_admin_plan_post req ident =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" true false
+  else
+    match json_parse req.body with
+    | <"err" | _> ->
+        tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+    | <"ok" | doc> ->
+        let target = bytes_trim (pp_os_str_or "user" doc "") in
+        let plan_id = bytes_trim (pp_os_str_or "plan" doc "") in
+        let status = bytes_trim (pp_os_str_or "status" doc "active") in
+        let prov = bytes_trim (pp_os_str_or "provider" doc "admin") in
+        let cid = bytes_trim (pp_os_str_or "customer_id" doc "") in
+        let sid = bytes_trim (pp_os_str_or "subscription_id" doc "") in
+        let target_ok = target == "admin" || target == "root" || tcvm_pricklypear_username_valid target in
+        if not target_ok then
+          tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_user">]))
+        else
+          (match pp_plans_user_set target plan_id status prov cid sid with
+           | <"err" | e> ->
+               tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+           | <"ok" | sub_rec> ->
+               let is_adm = pp_os_owner_is_admin target in
+               let eff = pp_plans_effective_for target is_adm in
+               tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                 <"ok", jbool true>;
+                 <"user", jstr target>;
+                 <"plan", pp_plans_to_json eff>;
+                 <"subscription", pp_plans_sub_to_json sub_rec>
+               ])))
 
 -- API: `/api/feedback` & `/api/bugs` (GET list/detail, POST create/status/comment/blob, OPTIONS CORS)
 def pp_os_handle_api_feedback_get req ident =
@@ -7588,7 +7764,23 @@ def pp_os_render_users_page ident meta_csrf notice_html =
       | _ -> []
     in
     let <su_en, su_hr, su_cap> = pp_os_signups_cfg <> in
+    let <pl_en, pl_def, pl_bill> = pp_plans_cfg_get <> in
+    let mk_plan_opts = fn cur_pid ->
+      bytes_join "" (list_map (fn pid ->
+        "<option value=\"" ++ pid ++ "\"" ++ (if pid == cur_pid then " selected" else "") ++ ">" ++ pid ++ "</option>"
+      ) (pp_plans_all_ids <>))
+    in
     let mk_row = fn id_rec ->
+      let eff_p = pp_plans_effective_for id_rec.name id_rec.is_admin in
+      let plan_cell =
+        if id_rec.is_admin then "<span class=\"badge\">unlimited (admin)</span>"
+        else
+          "<form method=\"post\" action=\"/users/set-plan\" class=\"pp-inline-form\">"
+          ++ "<input type=\"hidden\" name=\"csrf\" value=\"" ++ pp_os_html_esc meta_csrf ++ "\">"
+          ++ "<input type=\"hidden\" name=\"username\" value=\"" ++ pp_os_html_esc id_rec.name ++ "\">"
+          ++ "<select name=\"plan\">" ++ mk_plan_opts eff_p.id ++ "</select> "
+          ++ "<button type=\"submit\" class=\"pp-btn-ghost\">Set</button></form>"
+      in
       let del_btn =
         if id_rec.is_admin then "<span class=\"muted\">protected</span>"
         else
@@ -7599,6 +7791,7 @@ def pp_os_render_users_page ident meta_csrf notice_html =
       in
       "<tr><td><code>" ++ pp_os_html_esc id_rec.name ++ "</code></td>"
       ++ "<td>" ++ (if id_rec.is_admin then "<span class=\"badge\" style=\"color:#7ee787\">admin</span>" else "<span class=\"badge\">member</span>") ++ "</td>"
+      ++ "<td>" ++ plan_cell ++ "</td>"
       ++ "<td><code>/live/" ++ pp_os_html_esc id_rec.name ++ "/</code></td>"
       ++ "<td>" ++ del_btn ++ "</td></tr>"
     in
@@ -7606,6 +7799,10 @@ def pp_os_render_users_page ident meta_csrf notice_html =
     let su_badge =
       if su_en then "<span class=\"badge\" style=\"color:#7ee787\">OPEN (" ++ int_to_bytes su_hr ++ "/hr · cap " ++ int_to_bytes su_cap ++ ")</span>"
       else "<span class=\"badge\">PAUSED (invite-only)</span>"
+    in
+    let pl_badge =
+      if pl_en then "<span class=\"badge\" style=\"color:#7ee787\">ENFORCED (default: " ++ pp_os_html_esc pl_def ++ ")</span>"
+      else "<span class=\"badge\">OFF (self-hosted unlimited)</span>"
     in
     let body =
       "<h1>Users &amp; Invitations</h1>"
@@ -7619,6 +7816,14 @@ def pp_os_render_users_page ident meta_csrf notice_html =
       ++ "<label>Max / Hour<input name=\"max_per_hour\" type=\"number\" min=\"1\" max=\"200\" value=\"" ++ int_to_bytes su_hr ++ "\" style=\"width:110px\"></label>"
       ++ "<label>Max Total Users<input name=\"max_users\" type=\"number\" min=\"1\" max=\"5000\" value=\"" ++ int_to_bytes su_cap ++ "\" style=\"width:120px\"></label>"
       ++ "<button type=\"submit\">Save Guardrails</button></form></div>"
+      ++ "<div class=\"card\" style=\"margin-bottom:1rem\"><h2>Plans, Storage &amp; Compute Quotas</h2>"
+      ++ "<p>Quota enforcement: " ++ pl_badge ++ "</p>"
+      ++ "<form method=\"post\" action=\"/users/plans\" style=\"display:flex;gap:.75rem;flex-wrap:wrap;align-items:end\">"
+      ++ "<input type=\"hidden\" name=\"csrf\" value=\"" ++ pp_os_html_esc meta_csrf ++ "\">"
+      ++ "<label>Enforcement<select name=\"enforced\"><option value=\"off\"" ++ (if not pl_en then " selected" else "") ++ ">Off (unlimited)</option><option value=\"on\"" ++ (if pl_en then " selected" else "") ++ ">On (per-tier quotas)</option></select></label>"
+      ++ "<label>Default Plan<select name=\"default_plan\">" ++ mk_plan_opts pl_def ++ "</select></label>"
+      ++ "<label>Billing URL (optional, e.g. /api/billing)<input name=\"billing_url\" value=\"" ++ pp_os_html_esc pl_bill ++ "\" placeholder=\"/api/billing\" style=\"width:220px\"></label>"
+      ++ "<button type=\"submit\">Save Plan Config</button></form></div>"
       ++ "<div class=\"grid\">"
       ++ "<div class=\"card\"><h2>Mint One-Time Invite Link</h2>"
       ++ "<p class=\"muted\">Generate a single-use invite token and send the link to a friend or teammate.</p>"
@@ -7634,9 +7839,34 @@ def pp_os_render_users_page ident meta_csrf notice_html =
       ++ "<button type=\"submit\">Create Account</button></form></div>"
       ++ "</div>"
       ++ "<h2>Registered Users (" ++ int_to_bytes (list_len ids) ++ ")</h2>"
-      ++ "<table><thead><tr><th>Username</th><th>Role</th><th>Live Apps Namespace</th><th>Moderation</th></tr></thead><tbody>" ++ rows ++ "</tbody></table>"
+      ++ "<table><thead><tr><th>Username</th><th>Role</th><th>Plan</th><th>Live Apps Namespace</th><th>Moderation</th></tr></thead><tbody>" ++ rows ++ "</tbody></table>"
     in
     tcvm_pricklypear_resp_html 200 (pp_os_page_at "/users" "Users & Invitations" ident body)
+
+def pp_os_handle_users_plans req ident meta_csrf =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let en_s = ascii_lower (bytes_trim (pp_os_form_get form "enforced")) in
+    let en = en_s == "on" || en_s == "true" || en_s == "1" in
+    let def_p = bytes_trim (pp_os_form_get form "default_plan") in
+    let bill_u = bytes_trim (pp_os_form_get form "billing_url") in
+    let _ = pp_plans_cfg_set en def_p bill_u in
+    pp_os_render_users_page ident meta_csrf "<p class=\"notice\">Updated plan &amp; quota enforcement settings.</p>"
+
+def pp_os_handle_users_set_plan req ident meta_csrf =
+  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
+  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_admin_required" false false
+  else
+    let form = pp_os_parse_form req.body in
+    let u = bytes_trim (pp_os_form_get form "username") in
+    let pid = bytes_trim (pp_os_form_get form "plan") in
+    match pp_plans_user_set u pid "manual" "admin" "" "" with
+    | <"ok" | _> ->
+        pp_os_render_users_page ident meta_csrf ("<p class=\"notice\">Updated plan for <code>" ++ pp_os_html_esc u ++ "</code> to <strong>" ++ pp_os_html_esc pid ++ "</strong>.</p>")
+    | <"err" | e> ->
+        pp_os_render_users_page ident meta_csrf ("<p class=\"err\">Could not update plan: " ++ pp_os_html_esc e ++ "</p>")
 
 def pp_os_handle_users_signups req ident meta_csrf =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" false false
@@ -8030,23 +8260,95 @@ def pp_os_sync_token_revoke user tid revoke_all =
     list_fold (fn acc it -> kv_del it.token_hash acc) tbl to_drop) in
   list_len to_drop
 
-def pp_os_handle_sync_token_mint req ident =
-  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+def pp_os_xor64_byte s mask =
+  let rec go i acc =
+    if i >= 64 then bytes_join "" (list_rev acc)
+    else go (i + 1) (byte_of (prim("int.bxor", bytes_at s i, mask)) :: acc)
+  in
+  go 0 []
+
+def pp_os_hmac_key_block key =
+  let k0 = if bytes_len key > 64 then bytes_sha256 key else key in
+  let rec pad_zero n acc =
+    if n <= 0 then acc
+    else pad_zero (n - 1) (acc ++ "\x00")
+  in
+  pad_zero (64 - bytes_len k0) k0
+
+def pp_os_pbkdf2_sha256 password salt iters =
+  let kb = pp_os_hmac_key_block password in
+  let ipad = pp_os_xor64_byte kb 54 in
+  let opad = pp_os_xor64_byte kb 92 in
+  let hmac msg = bytes_sha256 (opad ++ bytes_sha256 (ipad ++ msg)) in
+  let u1 = hmac (salt ++ ":1") in
+  let rec loop rem u =
+    if rem <= 1 then u
+    else loop (rem - 1) (hmac u)
+  in
+  loop iters u1
+
+def pp_os_verify_pw_hash stored_hash salt pass =
+  if stored_hash == "" then false
+  else if bytes_starts_with "pbkdf2_sha256$" stored_hash then
+    let rest = bytes_slice_from stored_hash 14 in
+    match bytes_split_once "$" rest with
+    | <"some" | iters_s, expected_hex> ->
+        (match bytes_to_int iters_s with
+         | <"some" | iters> when iters >= 1 && iters <= 100000 && bytes_len expected_hex == 64 ->
+             tcvm_crypto_aead_ct_eq (pp_os_pbkdf2_sha256 pass salt iters) expected_hex
+         | _ -> false)
+    | _ -> false
   else
-    let lbl =
-      match json_parse req.body with
-      | <"ok" | doc> -> pp_os_str_or "label" doc "sync-device"
-      | _ -> "sync-device"
-    in
-    match pp_os_sync_token_mint ident.name lbl with
-    | <"ok" | tid, clbl, raw_tok> ->
-        tcvm_pricklypear_resp_json 200 (json_encode (jobj [
-          <"ok", jbool true>;
-          <"id", jstr tid>;
-          <"label", jstr clbl>;
-          <"user", jstr ident.name>;
-          <"token", jstr raw_tok>
-        ]))
+    bytes_len stored_hash == 64 && tcvm_crypto_aead_ct_eq (bytes_sha256 (salt ++ ":" ++ pass)) stored_hash
+
+def pp_os_auth_password_ident uname pass =
+  let u = ascii_lower (bytes_trim uname) in
+  if u == "" || pass == "" then <"none" |>
+  else
+    match prim("store.get_root", "os/identities") with
+    | <true, ih> ->
+        (match prim("store.get", ih) with
+         | <true, xs> ->
+             let rec find_u l =
+               match l with
+               | [] -> <"none" |>
+               | hd :: tl ->
+                   if ascii_lower hd.name == u then
+                     if pp_os_verify_pw_hash hd.pw_hash hd.salt pass then <"some" | hd>
+                     else <"none" |>
+                   else find_u tl
+             in
+             find_u xs
+         | _ -> <"none" |>)
+    | _ -> <"none" |>
+
+def pp_os_handle_sync_token_mint req ident =
+  let body_doc = match json_parse req.body with | <"ok" | d> -> <"some" | d> | _ -> <"none" |> in
+  let eff_ident =
+    if ident.id != "" then <"some" | ident>
+    else
+      match body_doc with
+      | <"some" | d> ->
+          pp_os_auth_password_ident (pp_os_str_or "username" d "") (pp_os_str_or "password" d "")
+      | _ -> <"none" |>
+  in
+  match eff_ident with
+  | <"none" |> -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+  | <"some" | auth_id> ->
+      let lbl =
+        match body_doc with
+        | <"some" | doc> -> pp_os_str_or "label" doc "sync-device"
+        | _ -> "sync-device"
+      in
+      match pp_os_sync_token_mint auth_id.name lbl with
+      | <"ok" | tid, clbl, raw_tok> ->
+          tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+            <"ok", jbool true>;
+            <"id", jstr tid>;
+            <"label", jstr clbl>;
+            <"user", jstr auth_id.name>;
+            <"token", jstr raw_tok>
+          ]))
 
 def pp_os_handle_sync_tokens_list req ident =
   if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
@@ -8106,32 +8408,40 @@ def pp_os_sync_ensure_admin_user target_user pass =
       else <"err" | "cas_conflict">
 
 def pp_os_handle_sync_claim req ident =
-  if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
-  else if not ident.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" true false
-  else
-    match json_parse req.body with
-    | <"err" | _> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
-    | <"ok" | doc> ->
-        let target_u = ascii_lower (bytes_trim (pp_os_str_or "user" doc ident.name)) in
-        let req_pass = pp_os_str_or "password" doc "" in
-        let gen_pass =
-          if bytes_len req_pass >= 8 then req_pass
-          else "pp-" ++ bytes_slice (bytes_sha256 (prim("host.random_bytes", 16))) 0 18
-        in
-        let lbl = pp_os_str_or "label" doc "promoted-sync" in
-        (match pp_os_sync_ensure_admin_user target_u gen_pass with
-         | <"err" | e> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
-         | <"ok" | st, created_pw> ->
-             (match pp_os_sync_token_mint target_u lbl with
-              | <"ok" | tid, _, stok> ->
-                  tcvm_pricklypear_resp_json 200 (json_encode (jobj [
-                    <"ok", jbool true>;
-                    <"user", jstr target_u>;
-                    <"status", jstr st>;
-                    <"token_id", jstr tid>;
-                    <"sync_token", jstr stok>;
-                    <"password", jstr created_pw>
-                  ]))))
+  match json_parse req.body with
+  | <"err" | _> ->
+      if ident.id == "" then tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+      else tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]))
+  | <"ok" | doc> ->
+      let eff_ident =
+        if ident.id != "" then <"some" | ident>
+        else pp_os_auth_password_ident (pp_os_str_or "admin_user" doc "") (pp_os_str_or "admin_password" doc "")
+      in
+      match eff_ident with
+      | <"none" |> -> tcvm_pricklypear_error_to_http "tcvm_pricklypear_unauthorized" true false
+      | <"some" | auth_id> ->
+          if not auth_id.is_admin then tcvm_pricklypear_error_to_http "tcvm_pricklypear_forbidden" true false
+          else
+            let target_u = ascii_lower (bytes_trim (pp_os_str_or "user" doc auth_id.name)) in
+            let req_pass = pp_os_str_or "password" doc "" in
+            let gen_pass =
+              if bytes_len req_pass >= 8 then req_pass
+              else "pp-" ++ bytes_slice (bytes_sha256 (prim("host.random_bytes", 16))) 0 18
+            in
+            let lbl = pp_os_str_or "label" doc "promoted-sync" in
+            (match pp_os_sync_ensure_admin_user target_u gen_pass with
+             | <"err" | e> -> tcvm_pricklypear_resp_json 400 (json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]))
+             | <"ok" | st, created_pw> ->
+                 (match pp_os_sync_token_mint target_u lbl with
+                  | <"ok" | tid, _, stok> ->
+                      tcvm_pricklypear_resp_json 200 (json_encode (jobj [
+                        <"ok", jbool true>;
+                        <"user", jstr target_u>;
+                        <"status", jstr st>;
+                        <"token_id", jstr tid>;
+                        <"sync_token", jstr stok>;
+                        <"password", jstr created_pw>
+                      ]))))
 
 def pp_os_tea_commit_json h c =
   jobj [
@@ -10364,6 +10674,10 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_users_invite req ident meta_csrf
   | path == "/users/signups" && meth == "POST" ->
       pp_os_handle_users_signups req ident meta_csrf
+  | path == "/users/plans" && meth == "POST" ->
+      pp_os_handle_users_plans req ident meta_csrf
+  | path == "/users/set-plan" && meth == "POST" ->
+      pp_os_handle_users_set_plan req ident meta_csrf
   | path == "/users/delete" && meth == "POST" ->
       pp_os_handle_users_delete req ident meta_csrf
   | path == "/invites/redeem" && (meth == "GET" || meth == "HEAD") ->
@@ -10388,6 +10702,12 @@ def pp_os_dispatch_authed req raw_req ident meta_csrf =
       pp_os_handle_api_live ident
   | path == "/api/auth/check" && (meth == "GET" || meth == "HEAD") ->
       pp_os_handle_auth_check req ident meta_csrf
+  | path == "/api/plan" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_plan_get ident
+  | path == "/api/admin/plan" && (meth == "GET" || meth == "HEAD") ->
+      pp_os_handle_api_admin_plan_get req ident
+  | path == "/api/admin/plan" && meth == "POST" ->
+      pp_os_handle_api_admin_plan_post req ident
   | path == "/api/feedback/intake" && meth == "OPTIONS" ->
       pp_os_intake_cors (tcvm_pricklypear_resp_new 204 [] "")
   | path == "/api/feedback/intake" && meth == "POST" ->
@@ -10950,6 +11270,47 @@ export def pp_os_set_signups arg_str =
   match pp_os_store_save pp_os_signups_cfg_root (<"signups_cfg" | en, max_hr, max_u>) with
   | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"enabled", jbool en>; <"max_per_hour", jint max_hr>; <"max_users", jint max_u>; <"hash", jstr h>])
   | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_os_set_plans_cfg arg_str =
+  let raw = bytes_trim arg_str in
+  let <en, def_p, bill_u> =
+    match json_parse raw with
+    | <"ok" | doc> ->
+        let e = match jget_bool "enforced" doc with | <"some" | b> -> b | _ -> false in
+        let dp = pp_os_str_or "default_plan" doc (if e then "free" else "unlimited") in
+        let bu = pp_os_str_or "billing_url" doc "" in
+        <e, dp, bu>
+    | _ ->
+        let lt = ascii_lower raw in
+        let e = lt == "on" || lt == "true" || lt == "1" in
+        <e, if e then "free" else "unlimited", "">
+  in
+  match pp_plans_cfg_set en def_p bill_u with
+  | <"ok" | h> -> json_encode (jobj [<"ok", jbool true>; <"enforced", jbool en>; <"default_plan", jstr def_p>; <"billing_url", jstr bill_u>; <"hash", jstr h>])
+  | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+
+export def pp_os_set_user_plan arg_str =
+  match json_parse (bytes_trim arg_str) with
+  | <"err" | _> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">])
+  | <"ok" | doc> ->
+      let u = bytes_trim (pp_os_str_or "user" doc "") in
+      let pid = bytes_trim (pp_os_str_or "plan" doc "") in
+      let st = bytes_trim (pp_os_str_or "status" doc "active") in
+      let prov = bytes_trim (pp_os_str_or "provider" doc "cli") in
+      let cid = bytes_trim (pp_os_str_or "customer_id" doc "") in
+      let sid = bytes_trim (pp_os_str_or "subscription_id" doc "") in
+      if u == "" then json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+      else
+        match pp_plans_user_set u pid st prov cid sid with
+        | <"err" | e> -> json_encode (jobj [<"ok", jbool false>; <"error", jstr e>])
+        | <"ok" | sub_rec> ->
+            let eff = pp_plans_effective_for u (pp_os_owner_is_admin u) in
+            json_encode (jobj [<"ok", jbool true>; <"user", jstr u>; <"plan", pp_plans_to_json eff>; <"subscription", pp_plans_sub_to_json sub_rec>])
+
+export def pp_os_get_user_plan user_arg =
+  let u = bytes_trim user_arg in
+  if u == "" then json_encode (jobj [<"ok", jbool false>; <"error", jstr "missing_user">])
+  else json_encode (pp_plans_user_summary_json u (pp_os_owner_is_admin u))
 
 export def pp_os_delete_user_cli target_u =
   match pp_os_delete_member_user target_u with

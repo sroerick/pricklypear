@@ -295,7 +295,7 @@ def main() -> int:
         worker_env["PP_STORE_DIR"] = store
         worker_env["PP_VAULT_KEY"] = vault_key_file
         res_gated = subprocess.run(
-            ["python3", os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
+            [os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
             env=worker_env,
             capture_output=True,
             text=True,
@@ -303,7 +303,7 @@ def main() -> int:
         assert_true(res_gated.returncode != 0, "--unseal-test rejected without PP_ALLOW_UNSEAL_TEST=1", res_gated.stdout + res_gated.stderr)
         worker_env["PP_ALLOW_UNSEAL_TEST"] = "1"
         unsealed = subprocess.check_output(
-            ["python3", os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
+            [os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
             env=worker_env,
             text=True,
         ).strip()
@@ -314,7 +314,7 @@ def main() -> int:
         assert_eq(st, 200, "POST /api/profile/keys/delete -> 200", body)
         assert_eq(json.loads(body)["keys"], [], "revoked key removed from profile index")
         res_rev = subprocess.run(
-            ["python3", os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
+            [os.path.join(ROOT, "deploy", "pp-horse-worker-run"), "--unseal-test", "admin", "openai"],
             env=worker_env,
             capture_output=True,
             text=True,

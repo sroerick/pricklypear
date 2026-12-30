@@ -1,0 +1,1933 @@
+-- pkg/pp_blobd: 100% Pure-Tuna Capability-Separated 1:1 Raw Blob Gateway &
+-- Single-File Personal Executable Exporter.
+--
+-- Zero-Python replacement for `deploy/pp-blobd`, compiled via `tcvm build --self`
+-- into a standalone zero-libc static x86-64 ELF executable (`pp-blobd-bin`).
+--
+-- Capabilities:
+--   - Local filesystem backend (`PP_BLOB_BACKEND=local`) AND zero-dep AWS SigV4
+--     S3 / DigitalOcean Spaces / R2 / B2 backend (`PP_BLOB_BACKEND=s3`) using
+--     `core/crypto` (`hmac_sha256`) and `core/date`.
+--   - Hardened downloads (`SAFE_DOWNLOAD_MIMES`, `Content-Security-Policy: sandbox`,
+--     `X-Content-Type-Options: nosniff`, CRLF/XSS-free `Content-Disposition`, HTTP `Range`).
+--   - Authenticated quota enforcement & orphan blob garbage collection (`POST /api/drive/blobs/gc`
+--     and operator CLI `--gc`).
+--   - Ultra-fast single-file personal executable export (`POST /api/export/download`)
+--     using a pure-Tuna POSIX ustar tar builder + `core/deflate` (`gzip_compress`)
+--     appending ONLY the user's `snapshot/*` layer (`__PP_SNAP_LEN__` trailer).
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold, list_take,
+  list_mem, kv_get, kv_set, kv_keys, dedup, sort_bytes,
+  bytes_len, bytes_slice, bytes_slice_from, bytes_at, bytes_find, bytes_trim,
+  bytes_join, bytes_split, bytes_split_once, bytes_replace, bytes_starts_with,
+  bytes_contains, bytes_sha256, int_to_bytes, bytes_to_int, ascii_lower,
+  is_digit, is_upper, is_lower, is_alnum, is_hex
+]
+import "core/bytes" [
+  byte_of, hex_encode
+]
+import "core/json" [
+  json_parse, json_encode, json_get, json_as_str, json_as_int, json_as_bool,
+  json_as_arr, json_as_obj, jobj, jstr, jint, jbool, jnull, jarr,
+  jget_str, jget_int, jget_bool, jget_arr, jget_obj
+]
+import "core/fs" [
+  fs_open, fs_close, fs_read, fs_write, fs_sync, fs_stat, fs_fstat, fs_list,
+  fs_exists, fs_mkdir_p, fs_unlink, fs_read_file, fs_write_file_atomic,
+  fs_o_rdonly
+]
+import "core/http" [
+  url_decode, parse_query, parse_header_lines_max, header_get
+]
+import "core/crypto" [
+  hmac_sha256, hmac_sha256_hex
+]
+import "core/date" [
+  days_to_ymd, days_from_civil
+]
+import "core/deflate" [
+  gzip_compress, gzip_decompress
+]
+
+def bd_default_chunk_size = 4194304
+def bd_default_max_chunk = 16777216
+def bd_default_presign_ttl = 900
+def bd_default_gc_grace = 86400
+def bd_max_batch_missing = 4096
+def bd_max_batch_presign = 512
+
+-- ============================================================================
+-- 1. Pure Security Validators, MIME Allowlist, Sanitization & Range Parser (caps [])
+-- ============================================================================
+
+export def pp_bd_is_hex64 s =
+  if bytes_len s != 64 then false
+  else
+    let rec go i =
+      if i >= 64 then true
+      else
+        let b = bytes_at s i in
+        if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) then go (i + 1)
+        else false
+    in
+    go 0
+
+export def pp_bd_valid_user u =
+  let n = bytes_len u in
+  if n < 1 || n > 32 then false
+  else
+    let b0 = bytes_at u 0 in
+    if not (is_lower b0 || is_digit b0) then false
+    else
+      let rec go i =
+        if i >= n then true
+        else
+          let b = bytes_at u i in
+          if is_lower b || is_digit b || b == 46 || b == 95 || b == 45 then go (i + 1)
+          else false
+      in
+      go 1
+
+export def pp_bd_safe_download_mimes = [
+  "image/png";
+  "image/jpeg";
+  "image/gif";
+  "image/webp";
+  "text/plain";
+  "application/pdf";
+  "video/mp4";
+  "video/webm";
+  "video/ogg";
+  "audio/mpeg";
+  "audio/ogg";
+  "audio/wav";
+  "audio/webm";
+  "audio/flac";
+  "audio/mp4"
+]
+
+export def pp_bd_safe_download_mime raw_mime =
+  if bytes_contains raw_mime "\r" || bytes_contains raw_mime "\n" then "application/octet-stream"
+  else
+    let base =
+      match bytes_split_once ";" raw_mime with
+      | <"some" | lhs, _> -> ascii_lower (bytes_trim lhs)
+      | _ -> ascii_lower (bytes_trim raw_mime)
+    in
+    if list_mem base pp_bd_safe_download_mimes then base
+    else "application/octet-stream"
+
+def bd_basename p =
+  let n = bytes_len p in
+  let rec scan i =
+    if i < 0 then p
+    else if bytes_at p i == 47 || bytes_at p i == 92 then bytes_slice_from p (i + 1)
+    else scan (i - 1)
+  in
+  scan (n - 1)
+
+export def pp_bd_sanitize_filename raw_path =
+  let base = bd_basename raw_path in
+  let n = bytes_len base in
+  let rec go i acc =
+    if i >= n then
+      let out = bytes_trim (bytes_join "" (list_rev acc)) in
+      if out == "" then "file" else out
+    else
+      let b = bytes_at base i in
+      if b >= 32 && b < 127 && b != 34 && b != 92 then
+        go (i + 1) (byte_of b :: acc)
+      else go (i + 1) acc
+  in
+  go 0 []
+
+export def pp_bd_sanitize_header_val val =
+  let s1 = bytes_replace "\r" "" val in
+  let s2 = bytes_replace "\n" "" s1 in
+  bytes_trim s2
+
+-- Returns <"none" |> (ignore header), <"err" | "unsatisfiable"> (416), or <"ok" | start, end>
+export def pp_bd_parse_single_range range_hdr total_size =
+  let s = bytes_trim range_hdr in
+  if total_size <= 0 || not (bytes_starts_with "bytes=" (ascii_lower s)) then <"none" |>
+  else
+    let rest = bytes_slice_from s 6 in
+    let rng_spec =
+      match bytes_split_once "," rest with
+      | <"some" | first, _> -> bytes_trim first
+      | _ -> bytes_trim rest
+    in
+    match bytes_split_once "-" rng_spec with
+    | <"none" |> -> <"none" |>
+    | <"some" | a0, b0> ->
+        let a_s = bytes_trim a0 in
+        let b_s = bytes_trim b0 in
+        if a_s == "" && b_s == "" then <"none" |>
+        else if a_s == "" then
+          (match bytes_to_int b_s with
+           | <"some" | suf> when suf > 0 ->
+               let st = if suf >= total_size then 0 else total_size - suf in
+               <"ok" | <st, total_size - 1>>
+           | _ -> <"none" |>)
+        else
+          (match bytes_to_int a_s with
+           | <"some" | st> ->
+               if st < 0 || st >= total_size then <"err" | "unsatisfiable">
+               else if b_s == "" then <"ok" | <st, total_size - 1>>
+               else
+                 (match bytes_to_int b_s with
+                  | <"some" | en0> ->
+                      let en = if en0 >= total_size then total_size - 1 else en0 in
+                      if en < st then <"err" | "unsatisfiable">
+                      else <"ok" | <st, en>>
+                  | _ -> <"none" |>)
+           | _ -> <"none" |>)
+
+def bd_hex_upper_digit d =
+  match d with
+  | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+  | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+  | 8 -> "8" | 9 -> "9" | 10 -> "A" | 11 -> "B"
+  | 12 -> "C" | 13 -> "D" | 14 -> "E" | _ -> "F"
+
+def bd_hex_lower_digit d =
+  match d with
+  | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+  | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+  | 8 -> "8" | 9 -> "9" | 10 -> "a" | 11 -> "b"
+  | 12 -> "c" | 13 -> "d" | 14 -> "e" | _ -> "f"
+
+export def pp_bd_rfc3986_quote keep_slash s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at s i in
+      let ok =
+        is_alnum b || b == 45 || b == 95 || b == 46 || b == 126
+        || (keep_slash && b == 47)
+      in
+      let piece =
+        if ok then byte_of b
+        else "%" ++ bd_hex_upper_digit (b / 16) ++ bd_hex_upper_digit (b % 16)
+      in
+      go (i + 1) (piece :: acc)
+  in
+  go 0 []
+
+export def pp_bd_encode_root_filename name =
+  let n = bytes_len name in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev (".root" :: acc))
+    else
+      let b = bytes_at name i in
+      let piece =
+        if is_alnum b || b == 45 || b == 95 then byte_of b
+        else "_" ++ bd_hex_lower_digit (b / 16) ++ bd_hex_lower_digit (b % 16)
+      in
+      go (i + 1) (piece :: acc)
+  in
+  go 0 []
+
+export def pp_bd_personal_root_for_export rname user =
+  if bytes_starts_with ("erde/u/" ++ user ++ "/meta/") rname || rname == "erde/u/" ++ user ++ "/pending" then
+    false
+  else
+    bytes_starts_with ("branch/" ++ user ++ "/") rname
+    || bytes_starts_with ("repl/" ++ user ++ "/") rname
+    || bytes_starts_with ("data/u/" ++ user ++ "/") rname
+    || bytes_starts_with ("data.u." ++ user ++ ".") rname
+    || bytes_starts_with ("erde/u/" ++ user ++ "/") rname
+    || bytes_starts_with ("live/" ++ user ++ "/") rname
+
+export def pp_bd_root_needs_ref_walk rname user =
+  bytes_starts_with ("data/u/" ++ user ++ "/") rname
+  || bytes_starts_with ("data.u." ++ user ++ ".") rname
+  || rname == "live/" ++ user ++ "/index"
+
+def bd_ends_with suf s =
+  let ns = bytes_len s in
+  let nf = bytes_len suf in
+  nf <= ns && bytes_slice s (ns - nf) nf == suf
+
+def bd_strip_trailing_slashes s =
+  let rec go cur =
+    let n = bytes_len cur in
+    if n > 0 && bytes_at cur (n - 1) == 47 then go (bytes_slice cur 0 (n - 1))
+    else cur
+  in
+  go (bytes_trim s)
+
+def bd_strip_leading_slashes s =
+  let rec go cur =
+    if bytes_len cur > 0 && bytes_at cur 0 == 47 then go (bytes_slice_from cur 1)
+    else cur
+  in
+  go (bytes_trim s)
+
+-- ============================================================================
+-- 2. Pure POSIX ustar Tar + Gzip Builder (caps [])
+-- ============================================================================
+
+def bd_zeros n =
+  let rec go rem chunk acc =
+    if rem <= 0 then bytes_join "" acc
+    else
+      let cn = bytes_len chunk in
+      if rem >= cn then go (rem - cn) (chunk ++ chunk) (chunk :: acc)
+      else go 0 chunk (bytes_slice chunk 0 rem :: acc)
+  in
+  go n "\x00" []
+
+def bd_pad_right s width =
+  let n = bytes_len s in
+  if n >= width then bytes_slice s 0 width
+  else s ++ bd_zeros (width - n)
+
+def bd_to_octal_pad val digits =
+  let rec go v acc =
+    if v <= 0 then
+      if acc == [] then "0" else bytes_join "" acc
+    else go (v / 8) (int_to_bytes (v % 8) :: acc)
+  in
+  let s = go (if val < 0 then 0 else val) [] in
+  let pad_len = digits - bytes_len s in
+  let rec zpad k acc = if k <= 0 then acc else zpad (k - 1) ("0" ++ acc) in
+  if pad_len > 0 then zpad pad_len s else bytes_slice s (bytes_len s - digits) digits
+
+def bd_sum_bytes s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then acc
+    else go (i + 1) (acc + bytes_at s i)
+  in
+  go 0 0
+
+export def pp_bd_ustar_entry rel_path payload mode mtime_s =
+  let sz = bytes_len payload in
+  let f_name  = bd_pad_right rel_path 100 in
+  let f_mode  = bd_to_octal_pad mode 7 ++ "\x00" in
+  let f_uid   = bd_to_octal_pad 0 7 ++ "\x00" in
+  let f_gid   = bd_to_octal_pad 0 7 ++ "\x00" in
+  let f_size  = bd_to_octal_pad sz 11 ++ "\x00" in
+  let f_mtime = bd_to_octal_pad mtime_s 11 ++ "\x00" in
+  let f_chk_sp = "        " in
+  let f_type  = "0" in
+  let f_link  = bd_zeros 100 in
+  let f_magic = "ustar\x0000" in
+  let f_uname = bd_zeros 32 in
+  let f_gname = bd_zeros 32 in
+  let f_dev   = bd_zeros 16 in
+  let f_pfx   = bd_zeros 155 in
+  let f_pad   = bd_zeros 12 in
+  let pre_hdr = f_name ++ f_mode ++ f_uid ++ f_gid ++ f_size ++ f_mtime ++ f_chk_sp ++ f_type ++ f_link ++ f_magic ++ f_uname ++ f_gname ++ f_dev ++ f_pfx ++ f_pad in
+  let csum = bd_sum_bytes pre_hdr in
+  let chk_field = bd_to_octal_pad csum 6 ++ "\x00 " in
+  let hdr = bytes_slice pre_hdr 0 148 ++ chk_field ++ bytes_slice_from pre_hdr 156 in
+  let rem = sz % 512 in
+  let data_pad = if rem == 0 then "" else bd_zeros (512 - rem) in
+  hdr ++ payload ++ data_pad
+
+export def pp_bd_build_tar_gz entries mtime_s =
+  let parts =
+    list_map (fn e ->
+      match e with
+      | <rel_path, payload, mode> -> pp_bd_ustar_entry rel_path payload mode mtime_s
+      | _ -> "") entries
+  in
+  let tar_bytes = bytes_join "" parts ++ bd_zeros 1024 in
+  gzip_compress tar_bytes 1
+
+-- ============================================================================
+-- 3. Pure AWS SigV4 Signer, UTC Timestamps & S3 XML Parser (caps [])
+-- ============================================================================
+
+def bd_pad2 n =
+  let s = int_to_bytes n in
+  if bytes_len s < 2 then "0" ++ s else s
+
+def bd_pad4 n =
+  let s = int_to_bytes n in
+  let len = bytes_len s in
+  if len >= 4 then s
+  else if len == 3 then "0" ++ s
+  else if len == 2 then "00" ++ s
+  else "000" ++ s
+
+export def pp_bd_utc_stamp unix_s =
+  let days = unix_s / 86400 in
+  let sod = unix_s % 86400 in
+  let hh = sod / 3600 in
+  let mm = (sod % 3600) / 60 in
+  let ss = sod % 60 in
+  let <y, m, d> = days_to_ymd days in
+  let date_stamp = bd_pad4 y ++ bd_pad2 m ++ bd_pad2 d in
+  let amz_date = date_stamp ++ "T" ++ bd_pad2 hh ++ bd_pad2 mm ++ bd_pad2 ss ++ "Z" in
+  <date_stamp, amz_date>
+
+export def pp_bd_parse_iso8601_utc s =
+  let clean = bytes_trim s in
+  if bytes_len clean < 19 then 0
+  else
+    let y0 = bytes_to_int (bytes_slice clean 0 4) in
+    let m0 = bytes_to_int (bytes_slice clean 5 2) in
+    let d0 = bytes_to_int (bytes_slice clean 8 2) in
+    let h0 = bytes_to_int (bytes_slice clean 11 2) in
+    let mi0 = bytes_to_int (bytes_slice clean 14 2) in
+    let sc0 = bytes_to_int (bytes_slice clean 17 2) in
+    match <y0, m0, d0> with
+    | << "some" | y>, <"some" | mo>, <"some" | da>> ->
+        (match <h0, mi0, sc0> with
+         | << "some" | hh>, <"some" | mm>, <"some" | ss>> ->
+             days_from_civil y mo da * 86400 + hh * 3600 + mm * 60 + ss
+         | _ -> 0)
+    | _ -> 0
+
+export def pp_bd_parse_url raw_url =
+  let u = bytes_trim raw_url in
+  let <scheme, rest> =
+    if bytes_starts_with "https://" u then <"https", bytes_slice_from u 8>
+    else if bytes_starts_with "http://" u then <"http", bytes_slice_from u 7>
+    else <"", u>
+  in
+  if scheme == "" then <"err" | "invalid_url_scheme">
+  else
+    let <host_port, path> =
+      match bytes_split_once "/" rest with
+      | <"some" | hp, p> -> <hp, "/" ++ p>
+      | _ -> <rest, "">
+    in
+    let def_port = if scheme == "https" then 443 else 80 in
+    let <host, port> =
+      match bytes_split_once ":" host_port with
+      | <"some" | h, ps> ->
+          (match bytes_to_int ps with
+           | <"some" | p> when p > 0 && p <= 65535 -> <h, p>
+           | _ -> <h, def_port>)
+      | _ -> <host_port, def_port>
+    in
+    if host == "" then <"err" | "missing_url_host">
+    else <"ok" | { scheme = scheme; host = host; port = port; path = path }>
+
+def bd_is_ip_or_local host =
+  let h = ascii_lower (bytes_trim host) in
+  if h == "localhost" || h == "127.0.0.1" || h == "::1" || bd_ends_with ".local" h || bd_ends_with ".internal" h then true
+  else
+    let n = bytes_len h in
+    let rec all_ip i =
+      if i >= n then n > 0
+      else
+        let b = bytes_at h i in
+        if is_digit b || b == 46 then all_ip (i + 1) else false
+    in
+    all_ip 0
+
+export def pp_bd_s3_object_key s3 user h =
+  s3.prefix ++ "u/" ++ user ++ "/blobs/" ++ bytes_slice h 0 2 ++ "/" ++ h
+
+export def pp_bd_s3_user_prefix s3 user =
+  s3.prefix ++ "u/" ++ user ++ "/blobs/"
+
+def bd_s3_endpoint_parts s3 base_url key =
+  match pp_bd_parse_url base_url with
+  | <"err" | e> -> <"err" | e>
+  | <"ok" | u> ->
+      let def_p = if u.scheme == "https" then 443 else 80 in
+      let base_p = bd_strip_trailing_slashes u.path in
+      let kc = bd_strip_leading_slashes key in
+      let <conn_host, host_hdr, raw_path> =
+        if s3.force_path_style then
+          let hh = if u.port == def_p then u.host else u.host ++ ":" ++ int_to_bytes u.port in
+          let rp = if kc != "" then base_p ++ "/" ++ s3.bucket ++ "/" ++ kc else base_p ++ "/" ++ s3.bucket in
+          <u.host, hh, rp>
+        else
+          let ch = s3.bucket ++ "." ++ u.host in
+          let hh = if u.port == def_p then ch else ch ++ ":" ++ int_to_bytes u.port in
+          let rp = if kc != "" then base_p ++ "/" ++ kc else (if base_p == "" then "/" else base_p) in
+          <ch, hh, rp>
+      in
+      let rp2 = if bytes_starts_with "/" raw_path then raw_path else "/" ++ raw_path in
+      let can_uri = pp_bd_rfc3986_quote true rp2 in
+      <"ok" | { scheme = u.scheme; conn_host = conn_host; port = u.port; host_hdr = host_hdr; canonical_uri = can_uri }>
+
+export def pp_bd_s3_signing_key secret_key date_stamp region =
+  let k_date = hmac_sha256 ("AWS4" ++ secret_key) date_stamp in
+  let k_region = hmac_sha256 k_date region in
+  let k_service = hmac_sha256 k_region "s3" in
+  hmac_sha256 k_service "aws4_request"
+
+def bd_sort_kv_pairs pairs =
+  let keys = sort_bytes (dedup (list_map (fn p -> match p with | <k, _> -> k | _ -> "") pairs)) in
+  list_fold (fn acc k ->
+    match kv_get k pairs with
+    | <"some" | v> -> list_append acc [<k, v>]
+    | _ -> acc) [] keys
+
+export def pp_bd_s3_presign_url s3 method key ttl_opt now_s =
+  let ttl0 = match ttl_opt with | <"some" | t> -> t | _ -> s3.presign_ttl in
+  let ttl = if ttl0 < 60 then 60 else if ttl0 > 86400 then 86400 else ttl0 in
+  let <date_stamp, amz_date> = pp_bd_utc_stamp now_s in
+  let scope = date_stamp ++ "/" ++ s3.region ++ "/s3/aws4_request" in
+  let? ep = bd_s3_endpoint_parts s3 s3.public_endpoint key in
+  let qps = [
+    <"X-Amz-Algorithm", "AWS4-HMAC-SHA256">;
+    <"X-Amz-Credential", s3.access_key ++ "/" ++ scope>;
+    <"X-Amz-Date", amz_date>;
+    <"X-Amz-Expires", int_to_bytes ttl>;
+    <"X-Amz-SignedHeaders", "host">
+  ] in
+  let can_qs =
+    bytes_join "&" (list_map (fn kv ->
+      match kv with
+      | <k, v> -> pp_bd_rfc3986_quote false k ++ "=" ++ pp_bd_rfc3986_quote false v
+      | _ -> "") qps)
+  in
+  let can_req =
+    method ++ "\n"
+    ++ ep.canonical_uri ++ "\n"
+    ++ can_qs ++ "\n"
+    ++ "host:" ++ ep.host_hdr ++ "\n\n"
+    ++ "host\n"
+    ++ "UNSIGNED-PAYLOAD"
+  in
+  let sts =
+    "AWS4-HMAC-SHA256\n"
+    ++ amz_date ++ "\n"
+    ++ scope ++ "\n"
+    ++ bytes_sha256 can_req
+  in
+  let sk = pp_bd_s3_signing_key s3.secret_key date_stamp s3.region in
+  let sig = hmac_sha256_hex sk sts in
+  <"ok" | ep.scheme ++ "://" ++ ep.host_hdr ++ ep.canonical_uri ++ "?" ++ can_qs ++ "&X-Amz-Signature=" ++ sig>
+
+export def pp_bd_s3_sign_request s3 method key query_kv extra_hdrs body now_s =
+  let <date_stamp, amz_date> = pp_bd_utc_stamp now_s in
+  let scope = date_stamp ++ "/" ++ s3.region ++ "/s3/aws4_request" in
+  let? ep = bd_s3_endpoint_parts s3 s3.endpoint key in
+  let payload_hash = bytes_sha256 body in
+  let sorted_q = bd_sort_kv_pairs query_kv in
+  let can_qs =
+    bytes_join "&" (list_map (fn kv ->
+      match kv with
+      | <k, v> -> pp_bd_rfc3986_quote false k ++ "=" ++ pp_bd_rfc3986_quote false v
+      | _ -> "") sorted_q)
+  in
+  let req_path = if can_qs == "" then ep.canonical_uri else ep.canonical_uri ++ "?" ++ can_qs in
+  let base_lower = [
+    <"host", ep.host_hdr>;
+    <"x-amz-content-sha256", payload_hash>;
+    <"x-amz-date", amz_date>
+  ] in
+  let hdrs_lower =
+    list_fold (fn acc kv ->
+      match kv with
+      | <k, v> -> kv_set (ascii_lower (bytes_trim k)) (bytes_trim v) acc
+      | _ -> acc) base_lower extra_hdrs
+  in
+  let signed_keys = sort_bytes (dedup (kv_keys hdrs_lower)) in
+  let can_hdrs =
+    bytes_join "" (list_map (fn k ->
+      match kv_get k hdrs_lower with
+      | <"some" | v> -> k ++ ":" ++ v ++ "\n"
+      | _ -> "") signed_keys)
+  in
+  let signed_hdrs_s = bytes_join ";" signed_keys in
+  let can_req =
+    method ++ "\n"
+    ++ ep.canonical_uri ++ "\n"
+    ++ can_qs ++ "\n"
+    ++ can_hdrs ++ "\n"
+    ++ signed_hdrs_s ++ "\n"
+    ++ payload_hash
+  in
+  let sts =
+    "AWS4-HMAC-SHA256\n"
+    ++ amz_date ++ "\n"
+    ++ scope ++ "\n"
+    ++ bytes_sha256 can_req
+  in
+  let sk = pp_bd_s3_signing_key s3.secret_key date_stamp s3.region in
+  let sig = hmac_sha256_hex sk sts in
+  let auth_v = "AWS4-HMAC-SHA256 Credential=" ++ s3.access_key ++ "/" ++ scope ++ ", SignedHeaders=" ++ signed_hdrs_s ++ ", Signature=" ++ sig in
+  let send_hdrs =
+    list_append [
+      <"Host", ep.host_hdr>;
+      <"X-Amz-Content-Sha256", payload_hash>;
+      <"X-Amz-Date", amz_date>;
+      <"Authorization", auth_v>
+    ] extra_hdrs
+  in
+  let full_url = ep.scheme ++ "://" ++ ep.host_hdr ++ req_path in
+  <"ok" | {
+    scheme = ep.scheme;
+    host = ep.conn_host;
+    port = ep.port;
+    req_path = req_path;
+    full_url = full_url;
+    headers = send_hdrs
+  }>
+
+def bd_xml_tag_text chunk tag =
+  let open_t = "<" ++ tag ++ ">" in
+  let close_t = "</" ++ tag ++ ">" in
+  let i = bytes_find chunk open_t in
+  if i < 0 then ""
+  else
+    let after = bytes_slice_from chunk (i + bytes_len open_t) in
+    let j = bytes_find after close_t in
+    if j < 0 then "" else bytes_slice after 0 j
+
+export def pp_bd_parse_s3_list_xml xml =
+  let chunks = bytes_split "<Contents>" xml in
+  let items =
+    match chunks with
+    | [] -> []
+    | _ :: rest ->
+        list_fold (fn acc c ->
+          let k = bd_xml_tag_text c "Key" in
+          let sz_s = bd_xml_tag_text c "Size" in
+          let lm_s = bd_xml_tag_text c "LastModified" in
+          let h = bd_basename k in
+          if pp_bd_is_hex64 h then
+            let sz = match bytes_to_int (bytes_trim sz_s) with | <"some" | n> -> n | _ -> 0 in
+            let lm = pp_bd_parse_iso8601_utc lm_s in
+            (<h, sz, lm>) :: acc
+          else acc) [] rest
+        |> list_rev
+  in
+  let is_trunc = ascii_lower (bytes_trim (bd_xml_tag_text xml "IsTruncated")) == "true" in
+  let next_tok = if is_trunc then bytes_trim (bd_xml_tag_text xml "NextContinuationToken") else "" in
+  <items, next_tok>
+
+-- ============================================================================
+-- 4. Native TCP HTTP/1.1 Client (Header-Preserving for Core & Local S3) + HTTPS
+-- ============================================================================
+
+def bd_tcp_write_all fd data =
+  let total = bytes_len data in
+  let rec go off =
+    if off >= total then true
+    else
+      let rem = total - off in
+      let ask = if rem > 65536 then 65536 else rem in
+      let n = prim("tcp.write", fd, bytes_slice data off ask) in
+      if n <= 0 then false else go (off + n)
+  in
+  go 0
+
+def bd_decode_chunked raw =
+  let n = bytes_len raw in
+  let rec go pos acc =
+    if pos >= n then bytes_join "" (list_rev acc)
+    else
+      let rest = bytes_slice_from raw pos in
+      let crlf = bytes_find rest "\r\n" in
+      if crlf < 0 then bytes_join "" (list_rev acc)
+      else
+        let hex_s =
+          let l0 = bytes_slice rest 0 crlf in
+          match bytes_split_once ";" l0 with
+          | <"some" | lhs, _> -> ascii_lower (bytes_trim lhs)
+          | _ -> ascii_lower (bytes_trim l0)
+        in
+        let rec parse_hex i acc_h =
+          if i >= bytes_len hex_s then acc_h
+          else
+            let b = bytes_at hex_s i in
+            let d =
+              if b >= 48 && b <= 57 then b - 48
+              else if b >= 97 && b <= 102 then b - 87
+              else -1
+            in
+            if d < 0 then acc_h else parse_hex (i + 1) (acc_h * 16 + d)
+        in
+        let csize = parse_hex 0 0 in
+        if csize <= 0 then bytes_join "" (list_rev acc)
+        else
+          let data_start = pos + crlf + 2 in
+          if data_start + csize > n then bytes_join "" (list_rev acc)
+          else
+            let piece = bytes_slice raw data_start csize in
+            go (data_start + csize + 2) (piece :: acc)
+  in
+  go 0 []
+
+def bd_parse_http_status status_line =
+  match bytes_split_once " " (bytes_trim status_line) with
+  | <"some" | _, rest> ->
+      let code_s =
+        match bytes_split_once " " (bytes_trim rest) with
+        | <"some" | cs, _> -> cs
+        | _ -> bytes_trim rest
+      in
+      (match bytes_to_int code_s with
+       | <"some" | c> -> c
+       | _ -> 0)
+  | _ -> 0
+
+def bd_parse_resp_headers hdr_block =
+  let lines = bytes_split "\r\n" hdr_block in
+  match lines with
+  | [] -> <0, []>
+  | st_line :: hlines ->
+      let code = bd_parse_http_status st_line in
+      let kvs =
+        list_fold (fn acc ln ->
+          match bytes_split_once ":" ln with
+          | <"some" | k, v> -> kv_set (ascii_lower (bytes_trim k)) (bytes_trim v) acc
+          | _ -> acc) [] hlines
+      in
+      <code, kvs>
+
+def bd_http_tcp_req host port method req_path headers body =
+  let cfd = prim("tcp.connect", host, port) in
+  if cfd < 0 then <"err" | "tcp_connect_failed">
+  else
+    let has_host = kv_get "host" (list_map (fn kv -> match kv with | <k, v> -> <ascii_lower k, v> | _ -> <"", "">) headers) != <"none" |> in
+    let h_lines0 =
+      list_map (fn kv -> match kv with | <k, v> -> k ++ ": " ++ v | _ -> "") headers
+    in
+    let h_lines1 = if has_host then h_lines0 else ("Host: " ++ host ++ ":" ++ int_to_bytes port) :: h_lines0 in
+    let h_lines2 =
+      if bytes_len body > 0 || method == "PUT" || method == "POST" then
+        ("Content-Length: " ++ int_to_bytes (bytes_len body)) :: h_lines1
+      else h_lines1
+    in
+    let req_wire =
+      method ++ " " ++ req_path ++ " HTTP/1.1\r\n"
+      ++ bytes_join "\r\n" (list_append h_lines2 ["Connection: close"])
+      ++ "\r\n\r\n" ++ body
+    in
+    let ok_w = bd_tcp_write_all cfd req_wire in
+    let res =
+      if not ok_w then <"err" | "tcp_write_failed">
+      else
+        let rec rd_hdrs acc rounds =
+          if rounds <= 0 then <"err" | "header_timeout">
+          else
+            let chunk = prim("tcp.read", cfd, 32768) in
+            if bytes_len chunk <= 0 then
+              let joined = bytes_join "" (list_rev acc) in
+              let idx = bytes_find joined "\r\n\r\n" in
+              if idx < 0 then <"err" | "empty_response">
+              else <"ok" | <bytes_slice joined 0 idx, bytes_slice_from joined (idx + 4), true>>
+            else
+              let next = chunk :: acc in
+              let joined = bytes_join "" (list_rev next) in
+              let idx = bytes_find joined "\r\n\r\n" in
+              if idx >= 0 then
+                <"ok" | <bytes_slice joined 0 idx, bytes_slice_from joined (idx + 4), false>>
+              else rd_hdrs next (rounds - 1)
+        in
+        match rd_hdrs [] 256 with
+        | <"err" | e> -> <"err" | e>
+        | <"ok" | <hdr_blk, body0, eof0>> ->
+            let <code, hdrs> = bd_parse_resp_headers hdr_blk in
+            if method == "HEAD" || eof0 then <"ok" | <code, hdrs, body0>>
+            else
+              let want_cl =
+                match kv_get "content-length" hdrs with
+                | <"some" | cls> -> (match bytes_to_int cls with | <"some" | n> -> n | _ -> -1)
+                | _ -> -1
+              in
+              let is_chunked =
+                match kv_get "transfer-encoding" hdrs with
+                | <"some" | te> -> bytes_contains (ascii_lower te) "chunked"
+                | _ -> false
+              in
+              let rec rd_body acc cur_len rounds =
+                if rounds <= 0 then bytes_join "" (list_rev acc)
+                else if want_cl >= 0 && cur_len >= want_cl then bytes_join "" (list_rev acc)
+                else
+                  let ask =
+                    if want_cl >= 0 then
+                      let rem = want_cl - cur_len in
+                      if rem > 65536 then 65536 else rem
+                    else 65536
+                  in
+                  let chunk = prim("tcp.read", cfd, ask) in
+                  let cn = bytes_len chunk in
+                  if cn <= 0 then bytes_join "" (list_rev acc)
+                  else rd_body (chunk :: acc) (cur_len + cn) (rounds - 1)
+              in
+              let raw_body = rd_body [body0] (bytes_len body0) 8192 in
+              let final_body =
+                if is_chunked then bd_decode_chunked raw_body
+                else if want_cl >= 0 && bytes_len raw_body > want_cl then bytes_slice raw_body 0 want_cl
+                else raw_body
+              in
+              <"ok" | <code, hdrs, final_body>>
+    in
+    let _ = prim("tcp.close", cfd) in
+    res
+
+def bd_core_request core_url method path auth_hdrs body ctype =
+  let? u = pp_bd_parse_url core_url in
+  let h0 = if ctype != "" then <"Content-Type", ctype> :: auth_hdrs else auth_hdrs in
+  if u.scheme == "http" then
+    bd_http_tcp_req u.host u.port method path h0 body
+  else
+    let full = bd_strip_trailing_slashes core_url ++ path in
+    match prim("http.fetch", method, full, h0, body) with
+    | <code, resp_body> -> <"ok" | <code, [], resp_body>>
+    | _ -> <"err" | "http_fetch_failed">
+
+def bd_s3_request s3 method key query_kv extra_hdrs body now_s =
+  let? signed = pp_bd_s3_sign_request s3 method key query_kv extra_hdrs body now_s in
+  if signed.scheme == "http" then
+    bd_http_tcp_req signed.host signed.port method signed.req_path signed.headers body
+  else
+    match prim("http.fetch", method, signed.full_url, signed.headers, body) with
+    | <code, resp_body> -> <"ok" | <code, [], resp_body>>
+    | _ -> <"err" | "s3_http_fetch_failed">
+
+-- ============================================================================
+-- 5. Unified Local / S3 BlobStore Operations (caps [fs, tcp, http, host])
+-- ============================================================================
+
+def bd_local_blob_path cfg user h =
+  cfg.blob_dir ++ "/u/" ++ user ++ "/blobs/" ++ bytes_slice h 0 2 ++ "/" ++ h
+
+def bd_local_list_user_blobs cfg user =
+  let base = cfg.blob_dir ++ "/u/" ++ user ++ "/blobs" in
+  match fs_list base with
+  | <"err" | _> -> []
+  | <"ok" | subdirs> ->
+      list_fold (fn acc sd ->
+        if sd.kind != "dir" then acc
+        else
+          let sdir = base ++ "/" ++ sd.name in
+          match fs_list sdir with
+          | <"err" | _> -> acc
+          | <"ok" | files> ->
+              list_fold (fn a2 f ->
+                if f.kind == "file" && pp_bd_is_hex64 f.name then
+                  match fs_stat (sdir ++ "/" ++ f.name) 0 with
+                  | <"ok" | st> -> (<f.name, st.size, st.mtime_ns / 1000000000>) :: a2
+                  | _ -> a2
+                else a2) acc files) [] subdirs
+
+def bd_s3_list_user_blobs s3 user now_s =
+  let pfx = pp_bd_s3_user_prefix s3 user in
+  let rec page tok acc rem =
+    if rem <= 0 then <"ok" | acc>
+    else
+      let q0 = [<"list-type", "2">; <"prefix", pfx>; <"max-keys", "1000">] in
+      let q = if tok != "" then (<"continuation-token", tok>) :: q0 else q0 in
+      let? <st, _, body> = bd_s3_request s3 "GET" "" q [] "" now_s in
+      if st != 200 then <"err" | "s3_list_http_" ++ int_to_bytes st>
+      else
+        let <items, next_tok> = pp_bd_parse_s3_list_xml body in
+        let acc2 = list_append acc items in
+        if next_tok == "" then <"ok" | acc2>
+        else page next_tok acc2 (rem - 1)
+  in
+  page "" [] 256
+
+def bd_store_list_user_blobs cfg user now_s =
+  match cfg.s3 with
+  | <"some" | s3> -> bd_s3_list_user_blobs s3 user now_s
+  | <"none" |> -> <"ok" | bd_local_list_user_blobs cfg user>
+
+def bd_store_user_bytes cfg user now_s =
+  match bd_store_list_user_blobs cfg user now_s with
+  | <"ok" | items> ->
+      list_fold (fn acc it -> match it with | <_, sz, _> -> acc + sz | _ -> acc) 0 items
+  | _ -> 0
+
+def bd_store_has_blob cfg user h now_s =
+  match cfg.s3 with
+  | <"none" |> -> fs_exists (bd_local_blob_path cfg user h)
+  | <"some" | s3> ->
+      (match bd_s3_request s3 "HEAD" (pp_bd_s3_object_key s3 user h) [] [] "" now_s with
+       | <"ok" | <200, _, _>> -> true
+       | _ -> false)
+
+def bd_store_get_blob cfg user h range_opt now_s =
+  match cfg.s3 with
+  | <"none" |> ->
+      let p = bd_local_blob_path cfg user h in
+      if not (fs_exists p) then <"ok" | <"none" |>>
+      else
+        (match range_opt with
+         | <"none" |> ->
+             (match fs_read_file p cfg.max_chunk_bytes with
+              | <"ok" | data> -> <"ok" | <"some" | data>>
+              | <"err" | e> -> <"err" | e>)
+         | <"some" | <st, en>> ->
+             (match fs_open p fs_o_rdonly 0 with
+              | <"err" | e> -> <"err" | e>
+              | <"ok" | fd> ->
+                  let want = en - st + 1 in
+                  let r =
+                    let rec rd off rem acc =
+                      if rem <= 0 then <"ok" | <"some" | bytes_join "" (list_rev acc)>>
+                      else
+                        let ask = if rem > 262144 then 262144 else rem in
+                        match fs_read fd off ask with
+                        | <"err" | e> -> <"err" | e>
+                        | <"ok" | ch> ->
+                            let cn = bytes_len ch in
+                            if cn <= 0 then <"ok" | <"some" | bytes_join "" (list_rev acc)>>
+                            else rd (off + cn) (rem - cn) (ch :: acc)
+                    in
+                    rd st want []
+                  in
+                  let _ = fs_close fd in
+                  r))
+  | <"some" | s3> ->
+      let extra =
+        match range_opt with
+        | <"some" | <st, en>> -> [<"Range", "bytes=" ++ int_to_bytes st ++ "-" ++ int_to_bytes en>]
+        | _ -> []
+      in
+      let? <code, _, body> = bd_s3_request s3 "GET" (pp_bd_s3_object_key s3 user h) [] extra "" now_s in
+      if code == 200 || code == 206 then <"ok" | <"some" | body>>
+      else if code == 404 then <"ok" | <"none" |>>
+      else <"err" | "s3_get_http_" ++ int_to_bytes code>
+
+def bd_store_put_blob cfg user h data eff_quota now_s =
+  if not (pp_bd_is_hex64 h) then <"err" | "invalid_hash">
+  else if bytes_len data > cfg.max_chunk_bytes then <"err" | "chunk_too_large">
+  else if bytes_sha256 data != h then <"err" | "sha256_mismatch">
+  else if bd_store_has_blob cfg user h now_s then <"ok" | false>
+  else
+    let used = if eff_quota > 0 then bd_store_user_bytes cfg user now_s else 0 in
+    if eff_quota > 0 && used + bytes_len data > eff_quota then <"err" | "quota_exceeded">
+    else
+      match cfg.s3 with
+      | <"none" |> ->
+          let dir = cfg.blob_dir ++ "/u/" ++ user ++ "/blobs/" ++ bytes_slice h 0 2 in
+          let _ = fs_mkdir_p dir in
+          let p = dir ++ "/" ++ h in
+          (match fs_write_file_atomic p data with
+           | <"ok" | _> -> <"ok" | true>
+           | <"err" | e> -> <"err" | "write_failed:" ++ e>)
+      | <"some" | s3> ->
+          let? <code, _, _> = bd_s3_request s3 "PUT" (pp_bd_s3_object_key s3 user h) [] [<"Content-Type", "application/octet-stream">] data now_s in
+          if code == 200 || code == 201 || code == 204 then <"ok" | true>
+          else <"err" | "s3_put_http_" ++ int_to_bytes code>
+
+def bd_store_delete_blob cfg user h now_s =
+  match cfg.s3 with
+  | <"none" |> ->
+      let _ = fs_unlink (bd_local_blob_path cfg user h) in
+      <"ok" | <>>
+  | <"some" | s3> ->
+      let? <code, _, _> = bd_s3_request s3 "DELETE" (pp_bd_s3_object_key s3 user h) [] [] "" now_s in
+      if code == 200 || code == 204 || code == 404 then <"ok" | <>>
+      else <"err" | "s3_delete_http_" ++ int_to_bytes code>
+
+def bd_store_gc_user cfg user reachable_list dry_run grace_s now_s =
+  let? items = bd_store_list_user_blobs cfg user now_s in
+  let cutoff = now_s - grace_s in
+  let rec go xs kept_n kept_b orph_n orph_b del_n del_b grace_n grace_b =
+    match xs with
+    | [] ->
+        <"ok" | jobj [
+          <"ok", jbool true>;
+          <"user", jstr user>;
+          <"backend", jstr cfg.backend>;
+          <"dry_run", jbool dry_run>;
+          <"grace_seconds", jint grace_s>;
+          <"kept_blobs", jint kept_n>;
+          <"kept_bytes", jint kept_b>;
+          <"orphan_blobs", jint orph_n>;
+          <"orphan_bytes", jint orph_b>;
+          <"deleted_blobs", jint del_n>;
+          <"freed_bytes", jint del_b>;
+          <"skipped_grace_blobs", jint grace_n>;
+          <"skipped_grace_bytes", jint grace_b>
+        ]>
+    | <h, sz, lm> :: rest ->
+        if list_mem h reachable_list then
+          go rest (kept_n + 1) (kept_b + sz) orph_n orph_b del_n del_b grace_n grace_b
+        else if grace_s > 0 && lm > 0 && lm > cutoff then
+          go rest kept_n kept_b orph_n orph_b del_n del_b (grace_n + 1) (grace_b + sz)
+        else if dry_run then
+          go rest kept_n kept_b (orph_n + 1) (orph_b + sz) del_n del_b grace_n grace_b
+        else
+          let? _ = bd_store_delete_blob cfg user h now_s in
+          go rest kept_n kept_b (orph_n + 1) (orph_b + sz) (del_n + 1) (del_b + sz) grace_n grace_b
+  in
+  go items 0 0 0 0 0 0 0 0
+
+-- ============================================================================
+-- 6. Single-File Personal Executable Exporter (`POST /api/export/download`)
+-- ============================================================================
+
+def bd_resolve_export_base_bin cfg =
+  let cands =
+    list_filter (fn p -> p != "" && fs_exists p) [
+      cfg.export_base_bin;
+      "/opt/pricklypear-os/dist/pricklypear-linux-x86_64";
+      "./dist/pricklypear-linux-x86_64"
+    ]
+  in
+  match cands with
+  | p :: _ -> <"some" | p>
+  | [] -> <"none" |>
+
+def bd_jstr_or key obj fallback =
+  match jget_str key obj with
+  | <"some" | s> -> s
+  | _ -> fallback
+
+def bd_jint_or key obj fallback =
+  match jget_int key obj with
+  | <"some" | n> -> n
+  | _ -> fallback
+
+def bd_jarr key obj =
+  match jget_arr key obj with
+  | <"some" | xs> -> xs
+  | _ -> []
+
+def bd_build_snapshot_tar_gz cfg user auth_hdrs eff_origin now_s =
+  -- 1. Discover personal CAS roots via fail-closed /api/sync/roots + /api/live
+  let? <st1, _, r_raw> = bd_core_request cfg.core_url "GET" "/api/sync/roots" auth_hdrs "" "" in
+  if st1 != 200 then <"err" | "sync_roots_http_" ++ int_to_bytes st1>
+  else
+    let? r_doc = match json_parse r_raw with | <"ok" | d> -> <"ok" | d> | _ -> <"err" | "invalid_roots_json"> in
+    let roots0 =
+      list_fold (fn acc it ->
+        let rn = bd_jstr_or "root" it "" in
+        let rh = bd_jstr_or "hash" it "" in
+        if pp_bd_personal_root_for_export rn user && pp_bd_is_hex64 rh then kv_set rn rh acc
+        else acc) [] (bd_jarr "roots" r_doc)
+    in
+    let roots1 =
+      match bd_core_request cfg.core_url "GET" "/api/live" auth_hdrs "" "" with
+      | <"ok" | <200, _, lraw>> ->
+          (match json_parse lraw with
+           | <"ok" | ldoc> ->
+               let lnames =
+                 list_fold (fn acc app ->
+                   let an = bytes_trim (bd_jstr_or "name" app "") in
+                   if an == "" || bytes_contains an ".." || bytes_contains an "/" then acc
+                   else
+                     let a1 = ("live/" ++ user ++ "/def/" ++ an) :: acc in
+                     if bd_ends_with "_view" an && bytes_len an > 5 then
+                       ("data/u/" ++ user ++ "/app/" ++ bytes_slice an 0 (bytes_len an - 5)) :: a1
+                     else a1) ["live/" ++ user ++ "/index"] (bd_jarr "apps" ldoc)
+               in
+               let qs = "roots=" ++ pp_bd_rfc3986_quote false (bytes_join "," (sort_bytes (dedup lnames))) in
+               (match bd_core_request cfg.core_url "GET" ("/api/sync/status?" ++ qs) auth_hdrs "" "" with
+                | <"ok" | <200, _, sraw>> ->
+                    list_fold (fn acc ln ->
+                      let t = bytes_trim ln in
+                      match bytes_split_once " " t with
+                      | <"some" | rn0, rh0> ->
+                          let rn = bytes_trim rn0 in
+                          let rh = bytes_trim rh0 in
+                          if pp_bd_personal_root_for_export rn user && pp_bd_is_hex64 rh then kv_set rn rh acc
+                          else acc
+                      | _ -> acc) roots0 (bytes_split "\n" sraw)
+                | _ -> roots0)
+           | _ -> roots0)
+      | _ -> roots0
+    in
+    -- 2. Mint scoped ppsync_ token for pre-paired boot
+    let sync_json_opt =
+      if eff_origin == "" then <"none" |>
+      else
+        let tb = json_encode (jobj [<"label", jstr "personal-binary">]) in
+        match bd_core_request cfg.core_url "POST" "/api/sync/token" auth_hdrs tb "application/json" with
+        | <"ok" | <200, _, traw>> ->
+            (match json_parse traw with
+             | <"ok" | tdoc> ->
+                 let stok = bd_jstr_or "token" tdoc "" in
+                 if bytes_starts_with "ppsync_" stok then
+                   let heads_j = jobj (list_map (fn kv -> match kv with | <k, v> -> <k, jstr v> | _ -> <"", jstr "">) roots1) in
+                   <"some" | json_encode (jobj [
+                     <"user", jstr user>;
+                     <"remote_url", jstr eff_origin>;
+                     <"remote_user", jstr user>;
+                     <"token", jstr stok>;
+                     <"enabled", jbool true>;
+                     <"last_heads", heads_j>
+                   ])>
+                 else <"none" |>
+             | _ -> <"none" |>)
+        | _ -> <"none" |>
+    in
+    -- 3. Pull reachable CAS chunks for each personal root
+    let rec fetch_root_chunks rname q seen chunks rem =
+      if rem <= 0 then <"ok" | chunks>
+      else
+        match q with
+        | [] -> <"ok" | chunks>
+        | h :: rest ->
+            let? chunks2 =
+              if kv_get h chunks != <"none" |> then <"ok" | chunks>
+              else
+                let oq = "root=" ++ pp_bd_rfc3986_quote false rname in
+                let? <ost, _, oraw> = bd_core_request cfg.core_url "GET" ("/api/sync/object/" ++ h ++ "?" ++ oq) auth_hdrs "" "" in
+                if ost != 200 || bytes_len oraw == 0 then <"err" | "sync_object_failed:" ++ bytes_slice h 0 12>
+                else <"ok" | kv_set h oraw chunks>
+            in
+            if not (pp_bd_root_needs_ref_walk rname user) then
+              fetch_root_chunks rname rest seen chunks2 (rem - 1)
+            else
+              let rq = "root=" ++ pp_bd_rfc3986_quote false rname in
+              let <q2, s2> =
+                match bd_core_request cfg.core_url "GET" ("/api/sync/refs/" ++ h ++ "?" ++ rq) auth_hdrs "" "" with
+                | <"ok" | <200, _, rraw>> ->
+                    list_fold (fn acc ln ->
+                      let <qq, ss> = acc in
+                      let rs = bytes_trim ln in
+                      if pp_bd_is_hex64 rs && not (list_mem rs ss) then
+                        <list_append qq [rs], rs :: ss>
+                      else acc) (<rest, seen>) (bytes_split "\n" rraw)
+                | _ -> <rest, seen>
+              in
+              fetch_root_chunks rname q2 s2 chunks2 (rem - 1)
+    in
+    let rec fetch_all_roots rs chunks =
+      match rs with
+      | [] -> <"ok" | chunks>
+      | <rname, head_h> :: rest ->
+          let? chunks2 = fetch_root_chunks rname [head_h] [head_h] chunks 4096 in
+          fetch_all_roots rest chunks2
+    in
+    let? chunks_kv = fetch_all_roots roots1 [] in
+    -- 4. Collect reachable Drive blobs
+    let blobs_kv =
+      match bd_core_request cfg.core_url "GET" "/api/drive/reachable-blobs" auth_hdrs "" "" with
+      | <"ok" | <200, _, braw>> ->
+          (match json_parse braw with
+           | <"ok" | bdoc> ->
+               list_fold (fn acc bh_j ->
+                 match json_as_str bh_j with
+                 | <"some" | bh> when pp_bd_is_hex64 bh && kv_get bh acc == <"none" |> ->
+                     (match bd_store_get_blob cfg user bh (<"none" |>) now_s with
+                      | <"ok" | <"some" | data>> -> kv_set bh data acc
+                      | _ -> acc)
+                 | _ -> acc) [] (bd_jarr "blobs" bdoc)
+           | _ -> [])
+      | _ -> []
+    in
+    -- 5. Build pure-Tuna POSIX ustar .tar.gz containing ONLY snapshot/*
+    let e0 = [<"snapshot/user", user ++ "\n", 420>] in
+    let e1 =
+      match sync_json_opt with
+      | <"some" | sj> -> (<"snapshot/sync-remote.json", sj, 384>) :: e0
+      | _ -> e0
+    in
+    let e2 =
+      list_fold (fn acc kv ->
+        match kv with
+        | <rn, rh> -> (<"snapshot/store/roots/" ++ pp_bd_encode_root_filename rn, rh ++ "\n", 420>) :: acc
+        | _ -> acc) e1 roots1
+    in
+    let e3 =
+      list_fold (fn acc kv ->
+        match kv with
+        | <ch, raw> -> (<"snapshot/store/chunks/" ++ bytes_slice ch 0 2 ++ "/" ++ ch ++ ".tpack", raw, 420>) :: acc
+        | _ -> acc) e2 chunks_kv
+    in
+    let e4 =
+      list_fold (fn acc kv ->
+        match kv with
+        | <bh, raw> -> (<"snapshot/blobs/u/" ++ user ++ "/blobs/" ++ bytes_slice bh 0 2 ++ "/" ++ bh, raw, 416>) :: acc
+        | _ -> acc) e3 blobs_kv
+    in
+    pp_bd_build_tar_gz (list_rev e4) now_s
+
+-- ============================================================================
+-- 7. BEAM-Actor HTTP/1.1 Server
+-- ============================================================================
+
+def bd_send_resp cfd status reason hdrs body is_head =
+  let h_lines =
+    list_map (fn kv -> match kv with | <k, v> -> k ++ ": " ++ v | _ -> "") hdrs
+  in
+  let wire =
+    "HTTP/1.1 " ++ status ++ " " ++ reason ++ "\r\n"
+    ++ bytes_join "\r\n" h_lines
+    ++ "\r\nContent-Length: " ++ int_to_bytes (bytes_len body)
+    ++ "\r\nConnection: close\r\n\r\n"
+    ++ (if is_head then "" else body)
+  in
+  let _ = bd_tcp_write_all cfd wire in
+  <>
+
+def bd_send_json cfd code obj is_head =
+  let raw = json_encode obj in
+  let reason =
+    match code with
+    | 200 -> "OK" | 400 -> "Bad Request" | 401 -> "Unauthorized" | 403 -> "Forbidden"
+    | 404 -> "Not Found" | 411 -> "Length Required" | 413 -> "Payload Too Large"
+    | 416 -> "Range Not Satisfiable" | 502 -> "Bad Gateway" | 503 -> "Service Unavailable"
+    | _ -> "Error"
+  in
+  bd_send_resp cfd (int_to_bytes code) reason [
+    <"Content-Type", "application/json; charset=utf-8">;
+    <"Cache-Control", "no-store">;
+    <"X-Content-Type-Options", "nosniff">
+  ] raw is_head
+
+def bd_stream_file_with_trailer cfd path hdrs trailer is_head =
+  match fs_stat path 1 with
+  | <"err" | e> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr ("stat_failed:" ++ e)>]) is_head
+  | <"ok" | st> ->
+      let total_len = st.size + bytes_len trailer in
+      let h_lines = list_map (fn kv -> match kv with | <k, v> -> k ++ ": " ++ v | _ -> "") hdrs in
+      let head_wire =
+        "HTTP/1.1 200 OK\r\n"
+        ++ bytes_join "\r\n" h_lines
+        ++ "\r\nContent-Length: " ++ int_to_bytes total_len
+        ++ "\r\nConnection: close\r\n\r\n"
+      in
+      let _ = bd_tcp_write_all cfd head_wire in
+      if is_head then <>
+      else
+        match fs_open path fs_o_rdonly 0 with
+        | <"err" | _> -> <>
+        | <"ok" | fd> ->
+            let rec pump off =
+              if off >= st.size then <>
+              else
+                let rem = st.size - off in
+                let ask = if rem > 262144 then 262144 else rem in
+                match fs_read fd off ask with
+                | <"ok" | ch> when bytes_len ch > 0 ->
+                    let _ = bd_tcp_write_all cfd ch in
+                    pump (off + bytes_len ch)
+                | _ -> <>
+            in
+            let _ = pump 0 in
+            let _ = fs_close fd in
+            let _ = if bytes_len trailer > 0 then bd_tcp_write_all cfd trailer else true in
+            <>
+
+def bd_authenticate_user cfg req_hdrs check_csrf =
+  let h0 = [] in
+  let h1 = match kv_get "authorization" req_hdrs with | <"some" | v> -> (<"Authorization", v>) :: h0 | _ -> h0 in
+  let h2 = match kv_get "cookie" req_hdrs with | <"some" | v> -> (<"Cookie", v>) :: h1 | _ -> h1 in
+  let h3 = match kv_get "x-csrf-token" req_hdrs with | <"some" | v> -> (<"X-CSRF-Token", v>) :: h2 | _ -> h2 in
+  let has_auth = kv_get "authorization" req_hdrs != <"none" |> in
+  let has_cookie = kv_get "cookie" req_hdrs != <"none" |> in
+  let has_csrf = kv_get "x-csrf-token" req_hdrs != <"none" |> in
+  if not has_auth && not has_cookie then <"err" | 401>
+  else if check_csrf && not has_auth && not has_csrf then <"err" | 403>
+  else
+    let chk_path = if check_csrf && not has_auth then "/api/auth/check?csrf=1" else "/api/auth/check" in
+    match bd_core_request cfg.core_url "GET" chk_path h3 "" "" with
+    | <"ok" | <403, _, _>> -> <"err" | 403>
+    | <"ok" | <200, rh, _>> ->
+        let user = match kv_get "x-pricklypear-user" rh with | <"some" | u> -> bytes_trim u | _ -> "" in
+        if not (pp_bd_valid_user user) then <"err" | 401>
+        else
+          let plan = match kv_get "x-pricklypear-plan" rh with | <"some" | p> -> bytes_trim p | _ -> "free" in
+          let qb =
+            match kv_get "x-pricklypear-blob-quota" rh with
+            | <"some" | qs> -> (match bytes_to_int (bytes_trim qs) with | <"some" | n> when n > 0 -> n | _ -> 0)
+            | _ -> 0
+          in
+          let eff_q = if qb > 0 then qb else cfg.user_quota_bytes in
+          <"ok" | { user = user; auth_hdrs = h3; plan = plan; quota_bytes = eff_q }>
+    | _ -> <"err" | 401>
+
+def bd_read_server_req cfd max_body =
+  let rec rd_hdrs acc rounds =
+    if rounds <= 0 then <"err" | "header_timeout">
+    else
+      let chunk = prim("tcp.read", cfd, 16384) in
+      if bytes_len chunk <= 0 then <"err" | "eof">
+      else
+        let next = chunk :: acc in
+        let joined = bytes_join "" (list_rev next) in
+        let idx = bytes_find joined "\r\n\r\n" in
+        if idx >= 0 then
+          <"ok" | <bytes_slice joined 0 idx, bytes_slice_from joined (idx + 4)>>
+        else rd_hdrs next (rounds - 1)
+  in
+  let? <hdr_blk, body0> = rd_hdrs [] 64 in
+  let lines = bytes_split "\r\n" hdr_blk in
+  match lines with
+  | [] -> <"err" | "empty_req">
+  | req_line :: hlines ->
+      let parts = bytes_split " " (bytes_trim req_line) in
+      (match parts with
+       | meth :: raw_target :: _ ->
+           let hdrs =
+             list_fold (fn acc ln ->
+               match bytes_split_once ":" ln with
+               | <"some" | k, v> -> kv_set (ascii_lower (bytes_trim k)) (bytes_trim v) acc
+               | _ -> acc) [] hlines
+           in
+           let <path, raw_qs> =
+             match bytes_split_once "?" raw_target with
+             | <"some" | p, q> -> <p, q>
+             | _ -> <raw_target, "">
+           in
+           let cl =
+             match kv_get "content-length" hdrs with
+             | <"some" | cls> -> (match bytes_to_int (bytes_trim cls) with | <"some" | n> -> n | _ -> -1)
+             | _ -> 0
+           in
+           if cl < 0 then <"err" | "invalid_content_length">
+           else if cl > max_body then <"err" | "payload_too_large">
+           else
+             let rec rd_b acc cur rounds =
+               if cur >= cl || rounds <= 0 then bytes_join "" (list_rev acc)
+               else
+                 let rem = cl - cur in
+                 let ask = if rem > 65536 then 65536 else rem in
+                 let ch = prim("tcp.read", cfd, ask) in
+                 let cn = bytes_len ch in
+                 if cn <= 0 then bytes_join "" (list_rev acc)
+                 else rd_b (ch :: acc) (cur + cn) (rounds - 1)
+             in
+             let full_b = if cl == 0 then "" else bytes_slice (rd_b [body0] (bytes_len body0) 4096) 0 cl in
+             <"ok" | { method = meth; path = path; raw_qs = raw_qs; query = parse_query raw_qs; headers = hdrs; body = full_b; cl = cl }>
+       | _ -> <"err" | "bad_request_line">)
+
+def bd_handle_download cfg cfd auth req is_head now_s =
+  let rel = match kv_get "path" req.query with | <"some" | v> -> v | _ -> "" in
+  let commit = match kv_get "commit" req.query with | <"some" | v> -> v | _ -> "" in
+  let mq0 = "path=" ++ pp_bd_rfc3986_quote false rel in
+  let mq = if commit != "" then mq0 ++ "&commit=" ++ pp_bd_rfc3986_quote false commit else mq0 in
+  match bd_core_request cfg.core_url "GET" ("/api/drive/manifest?" ++ mq) auth.auth_hdrs "" "" with
+  | <"err" | _> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr "manifest_lookup_failed">]) is_head
+  | <"ok" | <st, _, body>> ->
+      if st != 200 then
+        let code = if st == 400 || st == 401 || st == 403 || st == 404 then st else 502 in
+        bd_send_json cfd code (jobj [<"ok", jbool false>; <"error", jstr (if st == 404 then "manifest_not_found" else "manifest_lookup_failed")>]) is_head
+      else
+        match json_parse body with
+        | <"err" | _> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr "invalid_manifest_response">]) is_head
+        | <"ok" | man> ->
+            let is_ok = match jget_bool "ok" man with | <"some" | b> -> b | _ -> false in
+            if not is_ok then
+              bd_send_json cfd 404 (jobj [<"ok", jbool false>; <"error", jstr (bd_jstr_or "error" man "not_found")>]) is_head
+            else if bd_jstr_or "storage" man "" == "inline" then
+              match bd_core_request cfg.core_url "GET" ("/api/drive/file?" ++ mq) auth.auth_hdrs "" "" with
+              | <"ok" | <fst, fhdrs, fbody>> ->
+                  let fname = pp_bd_sanitize_filename (bd_jstr_or "path" man (if rel == "" then "file" else rel)) in
+                  let ct = pp_bd_safe_download_mime (match kv_get "content-type" fhdrs with | <"some" | v> -> v | _ -> "") in
+                  let disp0 = pp_bd_sanitize_header_val (match kv_get "content-disposition" fhdrs with | <"some" | v> -> v | _ -> "") in
+                  let disp = if bytes_starts_with "attachment" (ascii_lower disp0) then disp0 else "attachment; filename=\"" ++ fname ++ "\"" in
+                  let sha0 = pp_bd_sanitize_header_val (match kv_get "x-drive-sha256" fhdrs with | <"some" | v> -> v | _ -> "") in
+                  let h0 = [
+                    <"Content-Type", ct>;
+                    <"Content-Disposition", disp>;
+                    <"X-Content-Type-Options", "nosniff">;
+                    <"Content-Security-Policy", "sandbox; default-src 'none'">;
+                    <"Cache-Control", "private, no-store">
+                  ] in
+                  let h1 = if pp_bd_is_hex64 sha0 then (<"X-Drive-SHA256", sha0>) :: h0 else h0 in
+                  bd_send_resp cfd (int_to_bytes fst) "OK" h1 fbody is_head
+              | _ -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr "inline_proxy_failed">]) is_head
+            else
+              let total_size = bd_jint_or "size" man 0 in
+              let chunk_size = bd_jint_or "chunk_size" man cfg.chunk_size in
+              let blobs = list_fold (fn acc bj -> match json_as_str bj with | <"some" | s> -> s :: acc | _ -> acc) [] (bd_jarr "blobs" man) |> list_rev in
+              let file_sha = bd_jstr_or "sha256" man "" in
+              let safe_mime = pp_bd_safe_download_mime (bd_jstr_or "mime" man "") in
+              let fname = pp_bd_sanitize_filename (bd_jstr_or "path" man "file") in
+              let range_hdr = match kv_get "range" req.headers with | <"some" | v> -> v | _ -> "" in
+              match (if range_hdr == "" then <"none" |> else pp_bd_parse_single_range range_hdr total_size) with
+              | <"err" | _> ->
+                  bd_send_resp cfd "416" "Range Not Satisfiable" [<"Content-Range", "bytes */" ++ int_to_bytes total_size>] "" true
+              | rng_res ->
+                  let full_end = if total_size > 0 then total_size - 1 else 0 in
+                  let <st_code, reason, start_b, end_b, out_len> =
+                    match rng_res with
+                    | <"ok" | <s0, e0>> -> <"206", "Partial Content", s0, e0, e0 - s0 + 1>
+                    | _ -> <"200", "OK", 0, full_end, total_size>
+                  in
+                  let rec nth xs idx =
+                    match xs with
+                    | [] -> ""
+                    | h :: t -> if idx == 0 then h else nth t (idx - 1)
+                  in
+                  let rec collect_slices idx last_idx acc =
+                    if idx > last_idx then <"ok" | list_rev acc>
+                    else
+                      let bh = nth blobs idx in
+                      if not (pp_bd_is_hex64 bh) then <"err" | "corrupt_blob_manifest">
+                      else
+                        let c_start = idx * chunk_size in
+                        let c_end0 = c_start + chunk_size - 1 in
+                        let c_end = if c_end0 >= total_size then total_size - 1 else c_end0 in
+                        let s_off = (if start_b > c_start then start_b else c_start) - c_start in
+                        let e_off = (if end_b < c_end then end_b else c_end) - c_start in
+                        let full_len = c_end - c_start + 1 in
+                        let want_rng = if s_off == 0 && e_off == full_len - 1 then <"none" |> else <"some" | <s_off, e_off>> in
+                        match bd_store_get_blob cfg auth.user bh want_rng now_s with
+                        | <"err" | e> -> <"err" | "blob_fetch_error:" ++ e>
+                        | <"ok" | <"none" |>> -> <"err" | "missing_blob_chunk">
+                        | <"ok" | <"some" | data>> -> collect_slices (idx + 1) last_idx (data :: acc)
+                  in
+                  let data_res =
+                    if total_size == 0 || out_len == 0 then <"ok" | []>
+                    else collect_slices (start_b / chunk_size) (end_b / chunk_size) []
+                  in
+                  match data_res with
+                  | <"err" | "missing_blob_chunk"> -> bd_send_json cfd 404 (jobj [<"ok", jbool false>; <"error", jstr "missing_blob_chunk">]) is_head
+                  | <"err" | e> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr e>]) is_head
+                  | <"ok" | parts> ->
+                      let h0 = [
+                        <"Content-Type", safe_mime>;
+                        <"Accept-Ranges", "bytes">;
+                        <"Content-Disposition", "attachment; filename=\"" ++ fname ++ "\"">;
+                        <"X-Content-Type-Options", "nosniff">;
+                        <"Content-Security-Policy", "sandbox; default-src 'none'">;
+                        <"Cache-Control", "private, no-store">
+                      ] in
+                      let h1 = if st_code == "206" then (<"Content-Range", "bytes " ++ int_to_bytes start_b ++ "-" ++ int_to_bytes end_b ++ "/" ++ int_to_bytes total_size>) :: h0 else h0 in
+                      let h2 = if pp_bd_is_hex64 file_sha then (<"X-Drive-SHA256", file_sha>) :: h1 else h1 in
+                      bd_send_resp cfd st_code reason h2 (bytes_join "" parts) is_head
+
+def bd_handle_upload_file cfg cfd auth req now_s =
+  let rel = match kv_get "path" req.query with | <"some" | v> -> bytes_trim v | _ -> "" in
+  let mime = match kv_get "mime" req.query with | <"some" | v> -> bytes_trim v | _ -> "" in
+  let dev0 = match kv_get "device" req.query with | <"some" | v> -> bytes_trim v | _ -> "web" in
+  let device = if dev0 == "" then "web" else dev0 in
+  let msg0 = match kv_get "message" req.query with | <"some" | v> -> bytes_trim v | _ -> "" in
+  let message = if msg0 == "" then "upload " ++ rel else msg0 in
+  if rel == "" then bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "missing_path">]) false
+  else
+    let total = bytes_len req.body in
+    let full_sha = bytes_sha256 req.body in
+    let rec store_chunks off acc =
+      if off >= total then <"ok" | list_rev acc>
+      else
+        let rem = total - off in
+        let take = if rem > cfg.chunk_size then cfg.chunk_size else rem in
+        let ch_data = bytes_slice req.body off take in
+        let ch_hash = bytes_sha256 ch_data in
+        let? _ = bd_store_put_blob cfg auth.user ch_hash ch_data auth.quota_bytes now_s in
+        store_chunks (off + take) (ch_hash :: acc)
+    in
+    match store_chunks 0 [] with
+    | <"err" | "quota_exceeded"> -> bd_send_json cfd 413 (jobj [<"ok", jbool false>; <"error", jstr "quota_exceeded">]) false
+    | <"err" | e> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr e>]) false
+    | <"ok" | blobs> ->
+        let man_body = json_encode (jobj [
+          <"path", jstr rel>;
+          <"size", jint total>;
+          <"sha256", jstr full_sha>;
+          <"mime", jstr mime>;
+          <"chunk_size", jint cfg.chunk_size>;
+          <"blobs", jarr (list_map jstr blobs)>;
+          <"device", jstr device>;
+          <"message", jstr message>
+        ]) in
+        match bd_core_request cfg.core_url "POST" "/api/drive/manifest" auth.auth_hdrs man_body "application/json" with
+        | <"ok" | <cst, _, cbody>> ->
+            bd_send_resp cfd (int_to_bytes cst) "OK" [
+              <"Content-Type", "application/json; charset=utf-8">;
+              <"Cache-Control", "no-store">;
+              <"X-Content-Type-Options", "nosniff">
+            ] cbody false
+        | _ -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr "manifest_commit_failed">]) false
+
+def bd_merge_gc_meta stats_j head_s ret_c prune_opt =
+  let kvs0 = match stats_j with | <"jobj" | xs> -> xs | _ -> [] in
+  let kvs1 = list_append kvs0 [<"head", jstr head_s>; <"retained_commits", jint ret_c>] in
+  let kvs2 =
+    match prune_opt with
+    | <"some" | praw> ->
+        (match json_parse praw with
+         | <"ok" | pdoc> -> list_append kvs1 [<"prune", pdoc>]
+         | _ -> kvs1)
+    | _ -> kvs1
+  in
+  jobj kvs2
+
+def bd_handle_gc_http cfg cfd auth req now_s =
+  match json_parse (if req.body == "" then "{}" else req.body) with
+  | <"err" | _> -> bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]) false
+  | <"ok" | doc> ->
+      let dry_run = match jget_bool "dry_run" doc with | <"some" | b> -> b | _ -> false in
+      let grace_s = bd_jint_or "grace_seconds" doc bd_default_gc_grace in
+      let empty_trash = match jget_bool "empty_trash" doc with | <"some" | b> -> b | _ -> false in
+      let keep_c = if empty_trash then 1 else bd_jint_or "keep_commits" doc 0 in
+      let ret_d = bd_jint_or "retention_days" doc 0 in
+      let want_prune = (match jget_bool "prune" doc with | <"some" | b> -> b | _ -> false) || empty_trash || keep_c > 0 || ret_d > 0 in
+      if grace_s < 0 || keep_c < 0 || ret_d < 0 then
+        bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "invalid_gc_params">]) false
+      else
+        let prune_res =
+          if want_prune && not dry_run then
+            let pb = json_encode (jobj [
+              <"keep_commits", jint keep_c>;
+              <"retention_days", jint ret_d>;
+              <"device", jstr (bd_jstr_or "device" doc "gc")>
+            ]) in
+            match bd_core_request cfg.core_url "POST" "/api/drive/prune" auth.auth_hdrs pb "application/json" with
+            | <"ok" | <200, _, praw>> -> <"ok" | <"some" | praw>>
+            | <"ok" | <pst, _, _>> -> <"err" | pst>
+            | _ -> <"err" | 502>
+          else <"ok" | <"none" |>>
+        in
+        match prune_res with
+        | <"err" | pst> -> bd_send_json cfd pst (jobj [<"ok", jbool false>; <"error", jstr "prune_failed">]) false
+        | <"ok" | prune_opt> ->
+            (match bd_core_request cfg.core_url "GET" "/api/drive/reachable-blobs" auth.auth_hdrs "" "" with
+             | <"ok" | <200, _, rraw>> ->
+                 (match json_parse rraw with
+                  | <"ok" | rdoc> ->
+                      let reach =
+                        list_fold (fn acc bj ->
+                          match json_as_str bj with
+                          | <"some" | s> when pp_bd_is_hex64 s -> s :: acc
+                          | _ -> acc) [] (bd_jarr "blobs" rdoc)
+                      in
+                      let head_s = bd_jstr_or "head" rdoc "" in
+                      let ret_c = bd_jint_or "commits" rdoc 0 in
+                      (match bd_store_gc_user cfg auth.user reach dry_run grace_s now_s with
+                       | <"ok" | stats_j> -> bd_send_json cfd 200 (bd_merge_gc_meta stats_j head_s ret_c prune_opt) false
+                       | <"err" | e> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr e>]) false)
+                  | _ -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr "reachable_blobs_invalid_json">]) false)
+             | _ -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr "reachable_blobs_failed">]) false)
+
+def bd_handle_req cfg cfd req now_s =
+  let meth = req.method in
+  let is_head = meth == "HEAD" in
+  let path = req.path in
+  if (meth == "GET" || is_head) && path == "/api/drive/blobs/health" then
+    bd_send_json cfd 200 (jobj [
+      <"ok", jbool true>;
+      <"backend", jstr cfg.backend>;
+      <"chunk_size", jint cfg.chunk_size>;
+      <"max_chunk_bytes", jint cfg.max_chunk_bytes>
+    ]) is_head
+  else if (meth == "GET" || is_head) && path == "/download/pricklypear-linux-x86_64" then
+    match bd_resolve_export_base_bin cfg with
+    | <"none" |> -> bd_send_json cfd 404 (jobj [<"ok", jbool false>; <"error", jstr "selfcontained_binary_not_configured">]) is_head
+    | <"some" | bp> ->
+        bd_stream_file_with_trailer cfd bp [
+          <"Content-Type", "application/octet-stream">;
+          <"Content-Disposition", "attachment; filename=\"pricklypear-linux-x86_64\"">;
+          <"X-Content-Type-Options", "nosniff">;
+          <"Cache-Control", "public, max-age=300">
+        ] "" is_head
+  else if meth == "POST" && path == "/api/export/download" then
+    let ctype = ascii_lower (match kv_get "content-type" req.headers with | <"some" | v> -> v | _ -> "") in
+    let eff_hdrs =
+      if kv_get "x-csrf-token" req.headers == <"none" |> && bytes_contains ctype "x-www-form-urlencoded" then
+        let qf = parse_query req.body in
+        match kv_get "csrf" qf with
+        | <"some" | cv> when bytes_trim cv != "" -> kv_set "x-csrf-token" (bytes_trim cv) req.headers
+        | _ -> req.headers
+      else req.headers
+    in
+    match bd_authenticate_user cfg eff_hdrs true with
+    | <"err" | stc> ->
+        bd_send_json cfd stc (jobj [<"ok", jbool false>; <"error", jstr (if stc == 403 then "csrf_invalid" else "unauthorized")>]) false
+    | <"ok" | auth> ->
+        (match bd_resolve_export_base_bin cfg with
+         | <"none" |> -> bd_send_json cfd 503 (jobj [<"ok", jbool false>; <"error", jstr "selfcontained_binary_not_configured">]) false
+         | <"some" | bp> ->
+             let eff_origin =
+               if cfg.public_url != "" then bd_strip_trailing_slashes cfg.public_url
+               else
+                 let proto0 = ascii_lower (bytes_trim (match kv_get "x-forwarded-proto" req.headers with | <"some" | v> -> v | _ -> "http")) in
+                 let proto = if proto0 == "https" then "https" else "http" in
+                 let host0 = bytes_trim (match kv_get "x-forwarded-host" req.headers with | <"some" | v> -> v | _ -> (match kv_get "host" req.headers with | <"some" | v2> -> v2 | _ -> "")) in
+                 if host0 != "" && not (bd_ends_with ":18086" host0) then proto ++ "://" ++ host0
+                 else bd_strip_trailing_slashes cfg.core_url
+             in
+             (match bd_build_snapshot_tar_gz cfg auth.user auth.auth_hdrs eff_origin now_s with
+              | <"err" | e> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr ("export_failed:" ++ e)>]) false
+              | <"ok" | snap_gz> ->
+                  let footer = "\n__PP_SNAP_LEN__:" ++ int_to_bytes (bytes_len snap_gz) ++ "\n" in
+                  let fname = "pricklypear-" ++ auth.user ++ "-linux-x86_64" in
+                  bd_stream_file_with_trailer cfd bp [
+                    <"Content-Type", "application/octet-stream">;
+                    <"Content-Disposition", "attachment; filename=\"" ++ fname ++ "\"">;
+                    <"X-Content-Type-Options", "nosniff">;
+                    <"Cache-Control", "private, no-store">
+                  ] (snap_gz ++ footer) false))
+  else
+    let need_csrf = meth == "POST" || meth == "PUT" || meth == "DELETE" in
+    match bd_authenticate_user cfg req.headers need_csrf with
+    | <"err" | stc> ->
+        bd_send_json cfd stc (jobj [<"ok", jbool false>; <"error", jstr (if stc == 403 then "csrf_invalid" else "unauthorized")>]) is_head
+    | <"ok" | auth> ->
+        if (meth == "GET" || is_head) && path == "/api/drive/blobs/config" then
+          bd_send_json cfd 200 (jobj [
+            <"ok", jbool true>;
+            <"user", jstr auth.user>;
+            <"plan", jstr auth.plan>;
+            <"backend", jstr cfg.backend>;
+            <"direct_presign", jbool (cfg.backend == "s3")>;
+            <"chunk_size", jint cfg.chunk_size>;
+            <"max_chunk_bytes", jint cfg.max_chunk_bytes>;
+            <"quota_bytes", jint auth.quota_bytes>;
+            <"used_bytes", jint (bd_store_user_bytes cfg auth.user now_s)>
+          ]) is_head
+        else if (meth == "GET" || is_head) && bytes_starts_with "/api/drive/blobs/raw/" path then
+          let h = bytes_trim (bytes_slice_from path 21) in
+          if not (pp_bd_is_hex64 h) then bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "invalid_hash">]) is_head
+          else
+            (match bd_store_get_blob cfg auth.user h (<"none" |>) now_s with
+             | <"err" | e> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr ("blob_read_error:" ++ e)>]) is_head
+             | <"ok" | <"none" |>> -> bd_send_json cfd 404 (jobj [<"ok", jbool false>; <"error", jstr "blob_not_found">]) is_head
+             | <"ok" | <"some" | data>> ->
+                 bd_send_resp cfd "200" "OK" [
+                   <"Content-Type", "application/octet-stream">;
+                   <"Content-Disposition", "attachment; filename=\"" ++ h ++ "\"">;
+                   <"X-Blob-SHA256", h>;
+                   <"Content-Security-Policy", "sandbox; default-src 'none'">;
+                   <"Cache-Control", "private, max-age=31536000, immutable">;
+                   <"X-Content-Type-Options", "nosniff">
+                 ] data is_head)
+        else if (meth == "GET" || is_head) && path == "/api/drive/blobs/download" then
+          bd_handle_download cfg cfd auth req is_head now_s
+        else if meth == "PUT" && bytes_starts_with "/api/drive/blobs/raw/" path then
+          let h = bytes_trim (bytes_slice_from path 21) in
+          match bd_store_put_blob cfg auth.user h req.body auth.quota_bytes now_s with
+          | <"ok" | created> ->
+              bd_send_json cfd 200 (jobj [<"ok", jbool true>; <"sha256", jstr h>; <"size", jint (bytes_len req.body)>; <"created", jbool created>]) false
+          | <"err" | "quota_exceeded"> -> bd_send_json cfd 413 (jobj [<"ok", jbool false>; <"error", jstr "quota_exceeded">]) false
+          | <"err" | "chunk_too_large"> -> bd_send_json cfd 413 (jobj [<"ok", jbool false>; <"error", jstr "chunk_too_large">]) false
+          | <"err" | "invalid_hash"> -> bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "invalid_hash">]) false
+          | <"err" | "sha256_mismatch"> -> bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "sha256_mismatch">]) false
+          | <"err" | e> -> bd_send_json cfd 502 (jobj [<"ok", jbool false>; <"error", jstr e>]) false
+        else if meth == "POST" && path == "/api/drive/blobs/missing" then
+          (match json_parse (if req.body == "" then "{}" else req.body) with
+           | <"err" | _> -> bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]) false
+           | <"ok" | doc> ->
+               let hs = bd_jarr "hashes" doc in
+               if list_len hs > bd_max_batch_missing then bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "invalid_hashes">]) false
+               else
+                 let missing =
+                   list_fold (fn acc hj ->
+                     match json_as_str hj with
+                     | <"some" | h> when pp_bd_is_hex64 h ->
+                         if bd_store_has_blob cfg auth.user h now_s then acc else h :: acc
+                     | _ -> acc) [] hs
+                   |> list_rev
+                 in
+                 bd_send_json cfd 200 (jobj [<"ok", jbool true>; <"missing", jarr (list_map jstr missing)>]) false)
+        else if meth == "POST" && path == "/api/drive/blobs/presign" then
+          (match json_parse (if req.body == "" then "{}" else req.body) with
+           | <"err" | _> -> bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "invalid_json">]) false
+           | <"ok" | doc> ->
+               let op = ascii_lower (bytes_trim (bd_jstr_or "op" doc "")) in
+               let hs = bd_jarr "hashes" doc in
+               let sizes_obj = match json_get "sizes" doc with | <"some" | s> -> s | _ -> jobj [] in
+               if (op != "put" && op != "get") || list_len hs > bd_max_batch_presign then
+                 bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "invalid_presign_request">]) false
+               else
+                 let meth_str = if op == "put" then "PUT" else "GET" in
+                 let rec build_urls xs tot_add acc =
+                   match xs with
+                   | [] ->
+                       if op == "put" && auth.quota_bytes > 0 && tot_add > 0 then
+                         let used = bd_store_user_bytes cfg auth.user now_s in
+                         if used + tot_add > auth.quota_bytes then <"err" | "quota_exceeded">
+                         else <"ok" | list_rev acc>
+                       else <"ok" | list_rev acc>
+                   | hj :: rest ->
+                       (match json_as_str hj with
+                        | <"some" | h> when pp_bd_is_hex64 h ->
+                            let sz = bd_jint_or h sizes_obj cfg.chunk_size in
+                            if sz < 0 || sz > cfg.max_chunk_bytes then <"err" | "chunk_too_large">
+                            else
+                              let add_sz =
+                                if op == "put" && auth.quota_bytes > 0 && not (bd_store_has_blob cfg auth.user h now_s) then sz
+                                else 0
+                              in
+                              let entry_res =
+                                match cfg.s3 with
+                                | <"some" | s3> ->
+                                    (match pp_bd_s3_presign_url s3 meth_str (pp_bd_s3_object_key s3 auth.user h) (<"none" |>) now_s with
+                                     | <"err" | e> -> <"err" | e>
+                                     | <"ok" | u> ->
+                                         <"ok" | jobj [
+                                           <"url", jstr u>;
+                                           <"method", jstr meth_str>;
+                                           <"headers", jobj []>;
+                                           <"expires_in", jint s3.presign_ttl>;
+                                           <"direct", jbool true>
+                                         ]>)
+                                | <"none" |> ->
+                                    <"ok" | jobj [
+                                      <"url", jstr ("/api/drive/blobs/raw/" ++ h)>;
+                                      <"method", jstr meth_str>;
+                                      <"headers", jobj []>;
+                                      <"expires_in", jint bd_default_presign_ttl>;
+                                      <"direct", jbool false>
+                                    ]>
+                              in
+                              (match entry_res with
+                               | <"err" | e> -> <"err" | e>
+                               | <"ok" | entry_j> -> build_urls rest (tot_add + add_sz) ((<h, entry_j>) :: acc))
+                        | _ -> <"err" | "invalid_hash">)
+                 in
+                 (match build_urls hs 0 [] with
+                  | <"err" | "quota_exceeded"> -> bd_send_json cfd 413 (jobj [<"ok", jbool false>; <"error", jstr "quota_exceeded">]) false
+                  | <"err" | "chunk_too_large"> -> bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr "chunk_too_large">]) false
+                  | <"err" | e> -> bd_send_json cfd 400 (jobj [<"ok", jbool false>; <"error", jstr e>]) false
+                  | <"ok" | url_kvs> ->
+                      bd_send_json cfd 200 (jobj [<"ok", jbool true>; <"backend", jstr cfg.backend>; <"urls", jobj url_kvs>]) false))
+        else if meth == "POST" && path == "/api/drive/blobs/upload-file" then
+          bd_handle_upload_file cfg cfd auth req now_s
+        else if meth == "POST" && path == "/api/drive/blobs/gc" then
+          bd_handle_gc_http cfg cfd auth req now_s
+        else
+          bd_send_json cfd 404 (jobj [<"ok", jbool false>; <"error", jstr "not_found">]) is_head
+
+def bd_conn_actor arg =
+  let <cfg, cfd> = arg in
+  let now_s = prim("host.now_ns", <>) / 1000000000 in
+  let _ =
+    match bd_read_server_req cfd (cfg.max_chunk_bytes + 65536) with
+    | <"err" | "payload_too_large"> -> bd_send_json cfd 413 (jobj [<"ok", jbool false>; <"error", jstr "payload_too_large">]) false
+    | <"err" | _> -> <>
+    | <"ok" | req> -> bd_handle_req cfg cfd req now_s
+  in
+  let _ = prim("tcp.close", cfd) in
+  <>
+
+def rec bd_accept_loop cfg lfd =
+  let cfd = prim("tcp.accept", lfd) in
+  let _ = prim("actor.spawn", bd_conn_actor, <cfg, cfd>) in
+  bd_accept_loop cfg lfd
+
+-- ============================================================================
+-- 8. CLI Config, `--gc` Operator Mode & Main Entrypoint
+-- ============================================================================
+
+def bd_env_or name fallback =
+  match prim("host.env_get", name) with
+  | <true, v> when bytes_trim v != "" -> bytes_trim v
+  | _ -> fallback
+
+def bd_parse_cli_flags args =
+  let rec go xs acc =
+    match xs with
+    | [] -> acc
+    | "--bind" :: v :: rest -> go rest (kv_set "bind" v acc)
+    | "--port" :: v :: rest -> go rest (kv_set "port" v acc)
+    | "--backend" :: v :: rest -> go rest (kv_set "backend" v acc)
+    | "--blob-dir" :: v :: rest -> go rest (kv_set "blob_dir" v acc)
+    | "--core-url" :: v :: rest -> go rest (kv_set "core_url" v acc)
+    | "--token" :: v :: rest -> go rest (kv_set "token" v acc)
+    | "--keep-commits" :: v :: rest -> go rest (kv_set "keep_commits" v acc)
+    | "--retention-days" :: v :: rest -> go rest (kv_set "retention_days" v acc)
+    | "--grace-seconds" :: v :: rest -> go rest (kv_set "grace_seconds" v acc)
+    | "--gc" :: rest -> go rest (kv_set "gc" "1" acc)
+    | "--dry-run" :: rest -> go rest (kv_set "dry_run" "1" acc)
+    | "--empty-trash" :: rest -> go rest (kv_set "empty_trash" "1" acc)
+    | "--json" :: rest -> go rest (kv_set "json" "1" acc)
+    | _ :: rest -> go rest acc
+  in
+  go args []
+
+def bd_flag_or flags key env_name fallback =
+  match kv_get key flags with
+  | <"some" | v> when bytes_trim v != "" -> bytes_trim v
+  | _ -> if env_name != "" then bd_env_or env_name fallback else fallback
+
+def bd_build_cfg flags =
+  let req_b = ascii_lower (bd_flag_or flags "backend" "PP_BLOB_BACKEND" "auto") in
+  let s3_reg = bd_env_or "PP_S3_REGION" "" in
+  let s3_ep0 = bd_env_or "PP_S3_ENDPOINT" "" in
+  let s3_ep = if s3_ep0 == "" && s3_reg != "" then "https://" ++ s3_reg ++ ".digitaloceanspaces.com" else s3_ep0 in
+  let s3_bkt = bd_env_or "PP_S3_BUCKET" "" in
+  let s3_acc = bd_env_or "PP_S3_ACCESS_KEY" "" in
+  let s3_sec = bd_env_or "PP_S3_SECRET_KEY" "" in
+  let s3_pfx0 = bd_strip_leading_slashes (bd_strip_trailing_slashes (bd_env_or "PP_S3_PREFIX" "")) in
+  let s3_pfx = if s3_pfx0 == "" then "" else s3_pfx0 ++ "/" in
+  let s3_pub0 = bd_env_or "PP_S3_PUBLIC_ENDPOINT" "" in
+  let s3_pub = if s3_pub0 == "" then s3_ep else s3_pub0 in
+  let fps_raw = ascii_lower (bd_env_or "PP_S3_FORCE_PATH_STYLE" "") in
+  let has_s3 = s3_ep != "" && s3_bkt != "" && s3_acc != "" && s3_sec != "" in
+  let backend = if req_b == "auto" then (if has_s3 then "s3" else "local") else req_b in
+  let presign_ttl = match bytes_to_int (bd_env_or "PP_BLOB_PRESIGN_TTL" "") with | <"some" | n> when n > 0 -> n | _ -> bd_default_presign_ttl in
+  let chunk_size = match bytes_to_int (bd_env_or "PP_BLOB_CHUNK_SIZE" "") with | <"some" | n> when n > 0 -> n | _ -> bd_default_chunk_size in
+  let max_chunk = match bytes_to_int (bd_env_or "PP_BLOB_MAX_CHUNK_BYTES" "") with | <"some" | n> when n > 0 -> n | _ -> bd_default_max_chunk in
+  let quota_b = match bytes_to_int (bd_env_or "PP_BLOB_USER_QUOTA_BYTES" "") with | <"some" | n> when n > 0 -> n | _ -> 0 in
+  let s3_opt =
+    if backend == "s3" && has_s3 then
+      let fps =
+        if fps_raw == "1" || fps_raw == "true" || fps_raw == "yes" then true
+        else if fps_raw == "0" || fps_raw == "false" || fps_raw == "no" then false
+        else
+          match pp_bd_parse_url s3_ep with
+          | <"ok" | u> -> bd_is_ip_or_local u.host
+          | _ -> true
+      in
+      <"some" | {
+        endpoint = bd_strip_trailing_slashes s3_ep;
+        public_endpoint = bd_strip_trailing_slashes s3_pub;
+        region = if s3_reg == "" then "us-east-1" else s3_reg;
+        bucket = s3_bkt;
+        access_key = s3_acc;
+        secret_key = s3_sec;
+        prefix = s3_pfx;
+        force_path_style = fps;
+        presign_ttl = presign_ttl
+      }>
+    else <"none" |>
+  in
+  {
+    backend = backend;
+    blob_dir = bd_flag_or flags "blob_dir" "PP_BLOB_DIR" "/data/blobs";
+    core_url = bd_flag_or flags "core_url" "PP_CORE_URL" "http://127.0.0.1:18080";
+    public_url = bd_env_or "PP_PUBLIC_URL" "";
+    export_base_bin = bd_env_or "PP_EXPORT_BASE_BIN" "";
+    s3 = s3_opt;
+    chunk_size = chunk_size;
+    max_chunk_bytes = max_chunk;
+    user_quota_bytes = quota_b
+  }
+
+def bd_run_cli_gc cfg flags now_s =
+  let tok = bd_flag_or flags "token" "PP_SYNC_TOKEN" (bd_env_or "PP_TOKEN" "") in
+  if tok == "" then
+    let _ = prim("cli.stderr_write", "ERROR: --gc requires --token (or PP_SYNC_TOKEN / PP_TOKEN)\n") in
+    prim("cli.exit", 2)
+  else
+    let auth_hdrs = [<"Authorization", "Bearer " ++ tok>] in
+    match bd_core_request cfg.core_url "GET" "/api/auth/check" auth_hdrs "" "" with
+    | <"ok" | <200, rh, _>> ->
+        let user = match kv_get "x-pricklypear-user" rh with | <"some" | u> -> bytes_trim u | _ -> "" in
+        let dry_run = kv_get "dry_run" flags == <"some" | "1"> in
+        let empty_trash = kv_get "empty_trash" flags == <"some" | "1"> in
+        let keep_c = if empty_trash then 1 else (match bytes_to_int (bd_flag_or flags "keep_commits" "" "0") with | <"some" | n> -> n | _ -> 0) in
+        let ret_d = match bytes_to_int (bd_flag_or flags "retention_days" "" "0") with | <"some" | n> -> n | _ -> 0 in
+        let grace_s = match bytes_to_int (bd_flag_or flags "grace_seconds" "" (int_to_bytes bd_default_gc_grace)) with | <"some" | n> -> n | _ -> bd_default_gc_grace in
+        let prune_opt =
+          if (empty_trash || keep_c > 0 || ret_d > 0) && not dry_run then
+            let pb = json_encode (jobj [<"keep_commits", jint keep_c>; <"retention_days", jint ret_d>; <"device", jstr "pp-blobd-gc">]) in
+            match bd_core_request cfg.core_url "POST" "/api/drive/prune" auth_hdrs pb "application/json" with
+            | <"ok" | <200, _, praw>> -> <"some" | praw>
+            | _ -> <"none" |>
+          else <"none" |>
+        in
+        (match bd_core_request cfg.core_url "GET" "/api/drive/reachable-blobs" auth_hdrs "" "" with
+         | <"ok" | <200, _, rraw>> ->
+             let <reach, head_s, ret_c> =
+               match json_parse rraw with
+               | <"ok" | rdoc> ->
+                   let rs =
+                     list_fold (fn acc bj ->
+                       match json_as_str bj with
+                       | <"some" | s> when pp_bd_is_hex64 s -> s :: acc
+                       | _ -> acc) [] (bd_jarr "blobs" rdoc)
+                   in
+                   <rs, bd_jstr_or "head" rdoc "", bd_jint_or "commits" rdoc 0>
+               | _ -> <[], "", 0>
+             in
+             (match bd_store_gc_user cfg user reach dry_run grace_s now_s with
+              | <"ok" | stats_j> ->
+                  let _ = prim("cli.stdout_write", json_encode (bd_merge_gc_meta stats_j head_s ret_c prune_opt) ++ "\n") in
+                  prim("cli.exit", 0)
+              | <"err" | e> ->
+                  let _ = prim("cli.stderr_write", "ERROR: gc failed: " ++ e ++ "\n") in
+                  prim("cli.exit", 1))
+         | _ ->
+             let _ = prim("cli.stderr_write", "ERROR: reachable-blobs failed\n") in
+             prim("cli.exit", 1))
+    | _ ->
+        let _ = prim("cli.stderr_write", "ERROR: auth check failed\n") in
+        prim("cli.exit", 1)
+
+export def main _ =
+  let args = prim("cli.args", <>) in
+  let flags = bd_parse_cli_flags args in
+  let cfg = bd_build_cfg flags in
+  let now_s = prim("host.now_ns", <>) / 1000000000 in
+  if kv_get "gc" flags == <"some" | "1"> then
+    bd_run_cli_gc cfg flags now_s
+  else
+    let bind = bd_flag_or flags "bind" "PP_BLOB_BIND" "127.0.0.1" in
+    let port =
+      match bytes_to_int (bd_flag_or flags "port" "PP_BLOB_PORT" "18086") with
+      | <"some" | p> when p > 0 && p <= 65535 -> p
+      | _ -> 18086
+    in
+    let <lfd, bound_port> = prim("tcp.listen", <bind, port>) in
+    if lfd < 0 then
+      let _ = prim("cli.stderr_write", "pp-blobd: failed to bind " ++ bind ++ ":" ++ int_to_bytes port ++ "\n") in
+      prim("cli.exit", 1)
+    else
+      let _ = prim("cli.stderr_write", "[pp-blobd] listening on http://" ++ bind ++ ":" ++ int_to_bytes bound_port ++ " backend=" ++ cfg.backend ++ " core=" ++ cfg.core_url ++ "\n") in
+      bd_accept_loop cfg lfd
+
+-- ============================================================================
+-- 9. Pure Acceptance Specs (`tcvm verify`)
+-- ============================================================================
+
+def test_mime_sanitize_and_ranges _ =
+  pp_bd_safe_download_mime "image/png; charset=utf-8" == "image/png"
+  && pp_bd_safe_download_mime "text/html" == "application/octet-stream"
+  && pp_bd_safe_download_mime "image/svg+xml" == "application/octet-stream"
+  && pp_bd_safe_download_mime "image/png\r\nX-Evil: 1" == "application/octet-stream"
+  && pp_bd_sanitize_filename "docs/my \"evil\"\r\nfile.pdf" == "my evilfile.pdf"
+  && pp_bd_sanitize_filename "" == "file"
+  && pp_bd_sanitize_header_val "attachment; filename=\"a\"\r\nInject: yes" == "attachment; filename=\"a\"Inject: yes"
+  && pp_bd_parse_single_range "bytes=0-9" 100 == <"ok" | <0, 9>>
+  && pp_bd_parse_single_range "bytes=90-" 100 == <"ok" | <90, 99>>
+  && pp_bd_parse_single_range "bytes=-15" 100 == <"ok" | <85, 99>>
+  && pp_bd_parse_single_range "bytes=100-120" 100 == <"err" | "unsatisfiable">
+  && pp_bd_parse_single_range "bytes=50-10" 100 == <"err" | "unsatisfiable">
+
+def test_sigv4_xml_and_targz _ =
+  let <ds, ad> = pp_bd_utc_stamp 1700000000 in
+  let rt_ts = pp_bd_parse_iso8601_utc "2023-11-14T22:13:20Z" in
+  let s3 = {
+    endpoint = "http://127.0.0.1:19000";
+    public_endpoint = "http://127.0.0.1:19000";
+    region = "nyc3";
+    bucket = "pp-blobs";
+    access_key = "AKIA_TEST";
+    secret_key = "SECRET_TEST";
+    prefix = "drive/";
+    force_path_style = true;
+    presign_ttl = 900
+  } in
+  let h = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" in
+  let key = pp_bd_s3_object_key s3 "alice" h in
+  let presign_ok =
+    match pp_bd_s3_presign_url s3 "PUT" key (<"some" | 300>) 1700000000 with
+    | <"ok" | u> ->
+        bytes_starts_with "http://127.0.0.1:19000/pp-blobs/drive/u/alice/blobs/aa/" u
+        && bytes_contains u "X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        && bytes_contains u "X-Amz-Signature="
+    | _ -> false
+  in
+  let xml = "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>drive/u/alice/blobs/aa/" ++ h ++ "</Key><Size>1234</Size><LastModified>2023-11-14T22:13:20Z</LastModified></Contents></ListBucketResult>" in
+  let <items, ntok> = pp_bd_parse_s3_list_xml xml in
+  let tar_ok =
+    match pp_bd_build_tar_gz [<"snapshot/user", "alice\n", 420>] 1700000000 with
+    | <"ok" | gz> ->
+        (match gzip_decompress gz 16384 with
+         | <"ok" | tar_raw> ->
+             bytes_len tar_raw == 2048
+             && bytes_starts_with "snapshot/user\x00" tar_raw
+             && bytes_slice tar_raw 512 6 == "alice\n"
+         | _ -> false)
+    | _ -> false
+  in
+  ds == "20231114"
+  && ad == "20231114T221320Z"
+  && rt_ts == 1700000000
+  && key == "drive/u/alice/blobs/aa/" ++ h
+  && presign_ok
+  && ntok == ""
+  && items == [<h, 1234, 1700000000>]
+  && tar_ok
+
+spec pp_bd_safe_download_mime
+  "Hardened download MIME allowlist, XSS/CRLF filename & header sanitization, and RFC 7233 single-range parser."
+  status implemented
+  caps []
+  accept "enforces safe download MIMEs, strips CRLF/quotes from filenames, and parses HTTP byte ranges accurately" =
+    test_mime_sanitize_and_ranges <>
+
+spec pp_bd_build_tar_gz
+  "Pure-Tuna AWS SigV4 presigner, S3 ListObjectsV2 XML parser, UTC ISO-8601 codec, and POSIX ustar tar.gz builder."
+  status implemented
+  caps []
+  accept "signs SigV4 URLs, parses S3 XML listings, and round-trips POSIX ustar tar.gz archives" =
+    test_sigv4_xml_and_targz <>

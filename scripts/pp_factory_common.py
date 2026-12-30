@@ -148,6 +148,7 @@ def base_tpack_list(bundles_dir: Path, overrides: dict[str, Path] | None = None)
         b("pp_drive.tpack"),
         b("pp_htmx.tpack"),
         b("pp_docs.tpack"),
+        b("pp_plans.tpack"),
         TPACK_REPOS / "tcvm-pricklypear" / "bundles" / "tcvm_pricklypear.tpack",
         b("pp_os_runtime.tpack"),
         HORSE_BUNDLES / "core_journal.tpack",
@@ -159,6 +160,8 @@ def base_tpack_list(bundles_dir: Path, overrides: dict[str, Path] | None = None)
         HORSE_BUNDLES / "tcvm_horse_thread.tpack",
         HORSE_BUNDLES / "tcvm_horse_runner.tpack",
         b("pp_os_horse_worker.tpack"),
+        b("pp_horse_worker.tpack"),
+        b("pp_horse_server.tpack"),
     ]
 
 

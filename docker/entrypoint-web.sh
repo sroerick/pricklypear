@@ -53,6 +53,7 @@ boot_image() {
     "$BASE_DIR/tpacks/pp_drive.tpack"
     "$BASE_DIR/tpacks/pp_htmx.tpack"
     "$BASE_DIR/tpacks/pp_docs.tpack"
+    "$BASE_DIR/tpacks/pp_plans.tpack"
     "$BASE_DIR/tpacks/tcvm_pricklypear.tpack"
     "$BASE_DIR/tpacks/pp_os_runtime.tpack"
     "$BASE_DIR/tpacks/core_journal.tpack"
@@ -64,6 +65,8 @@ boot_image() {
     "$BASE_DIR/tpacks/tcvm_horse_thread.tpack"
     "$BASE_DIR/tpacks/tcvm_horse_runner.tpack"
     "$BASE_DIR/tpacks/pp_os_horse_worker.tpack"
+    "$BASE_DIR/tpacks/pp_horse_worker.tpack"
+    "$BASE_DIR/tpacks/pp_horse_server.tpack"
   )
   shopt -s nullglob
   for p in "$PLUGINS_DIR"/*.tpack; do
@@ -110,6 +113,20 @@ if [[ -n "${PP_SIGNUPS_ENABLED:-}" ]]; then
     '{enabled:$e, max_per_hour:$h, max_users:$u}')"
   "$TCVM" call "$STORE_DIR" --authority data pp_os_set_signups "$su_payload" >/dev/null
   echo "==> Configured public signups: enabled=${su_en} max_per_hour=${su_hr} max_users=${su_cap}"
+fi
+
+# Opt-in per-tier plan/quota enforcement (default off = unlimited self-hosted)
+if [[ -n "${PP_PLANS_ENFORCED:-}" ]]; then
+  pl_en=false
+  case "${PP_PLANS_ENFORCED,,}" in
+    1|on|true|yes) pl_en=true ;;
+  esac
+  pl_def="${PP_DEFAULT_PLAN:-free}"
+  pl_bill="${PP_BILLING_URL:-}"
+  pl_payload="$(jq -cn --argjson e "$pl_en" --arg d "$pl_def" --arg b "$pl_bill" \
+    '{enforced:$e, default_plan:$d, billing_url:$b}')"
+  "$TCVM" call "$STORE_DIR" --authority data pp_os_set_plans_cfg "$pl_payload" >/dev/null
+  echo "==> Configured plans: enforced=${pl_en} default_plan=${pl_def} billing_url=${pl_bill}"
 fi
 
 # Seed initial admin user (idempotent — skipped automatically if user already exists)

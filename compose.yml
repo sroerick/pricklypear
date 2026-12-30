@@ -34,6 +34,9 @@ services:
       PP_SIGNUPS_ENABLED: "${PP_SIGNUPS_ENABLED:-}"
       PP_SIGNUPS_MAX_PER_HOUR: "${PP_SIGNUPS_MAX_PER_HOUR:-10}"
       PP_SIGNUPS_MAX_USERS: "${PP_SIGNUPS_MAX_USERS:-250}"
+      PP_PLANS_ENFORCED: "${PP_PLANS_ENFORCED:-}"
+      PP_DEFAULT_PLAN: "${PP_DEFAULT_PLAN:-free}"
+      PP_BILLING_URL: "${PP_BILLING_URL:-}"
     volumes:
       - pricklypear-data:/data
     cap_drop:
@@ -128,6 +131,54 @@ services:
     mem_limit: 256m
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18086/api/drive/blobs/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+
+  # -------------------------------------------------------------------------
+  # Opt-in Capability-Separated Stripe Billing Sidecar (--profile billing)
+  # Holds ONLY Stripe keys & billing admin token; web VM never sees Stripe keys.
+  # -------------------------------------------------------------------------
+  pricklypear-billing:
+    image: ${PP_IMAGE_BILLING:-ghcr.io/sroerick/pricklypear:billing}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: billing
+    platform: linux/amd64
+    profiles: ["billing"]
+    restart: unless-stopped
+    networks:
+      - core-net
+    ports:
+      - "${PP_BIND_ADDR:-127.0.0.1}:${PP_BILLING_PORT:-18088}:18088"
+    depends_on:
+      pricklypear:
+        condition: service_healthy
+    environment:
+      PP_CORE_URL: "http://pricklypear:18080"
+      PP_BILLING_BIND: "0.0.0.0"
+      PP_BILLING_PORT: "18088"
+      PP_PUBLIC_URL: "${PP_PUBLIC_URL:-}"
+      PP_BILLING_ADMIN_TOKEN: "${PP_BILLING_ADMIN_TOKEN:-}"
+      STRIPE_SECRET_KEY: "${STRIPE_SECRET_KEY:-}"
+      STRIPE_WEBHOOK_SECRET: "${STRIPE_WEBHOOK_SECRET:-}"
+      STRIPE_PRICE_SEEDLING: "${STRIPE_PRICE_SEEDLING:-}"
+      STRIPE_PRICE_PRO: "${STRIPE_PRICE_PRO:-}"
+      STRIPE_PRICE_PRO_ANNUAL: "${STRIPE_PRICE_PRO_ANNUAL:-}"
+      STRIPE_PRICE_POWER: "${STRIPE_PRICE_POWER:-}"
+      STRIPE_PRICE_POWER_ANNUAL: "${STRIPE_PRICE_POWER_ANNUAL:-}"
+      STRIPE_PRICE_DEDICATED: "${STRIPE_PRICE_DEDICATED:-}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    pids_limit: 64
+    mem_limit: 128m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:18088/api/billing/health"]
       interval: 10s
       timeout: 3s
       retries: 5

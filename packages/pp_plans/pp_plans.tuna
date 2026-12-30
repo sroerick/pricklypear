@@ -1,0 +1,486 @@
+-- pkg/pp_plans: Reusable SaaS Plan Catalog, Entitlement & Usage Metering Library.
+-- Pure plan catalog + quota decision engine (`caps []`) paired with CAS-native
+-- per-user subscription records and atomic day/month usage meters (`caps [store]`).
+--
+-- Storage layout in CAS:
+--   - `os/config/plans`   : <"plans_cfg" | enforced, default_plan, billing_url>
+--   - `os/plans/u/<user>` : <"user_plan" | plan_id, status, provider, customer_id, sub_id, updated_s>
+--   - `os/usage/u/<user>` : <"user_usage" | day_bucket, hosted_ai_today, byok_today, month_bucket, live_reqs_month, cas_bytes>
+--
+-- Self-hosted / default behavior:
+--   When `enforced == false` (the default on fresh boots), all users receive
+--   the `unlimited` plan (0 = uncapped) so self-hosted installs have zero friction.
+--   Enabling `enforced = true` activates per-user limits for non-admin accounts.
+
+import "core/std" [
+  list_len, list_rev, list_map, list_filter, list_fold, list_mem,
+  bytes_len, bytes_trim, bytes_starts_with, int_to_bytes, bytes_to_int,
+  ascii_lower, min_int, max_int
+]
+import "core/json" [
+  json_parse, json_encode, jobj, jstr, jint, jbool, jarr,
+  jget_str, jget_int, jget_bool
+]
+
+-- ============================================================================
+-- 1. Constants & CAS Root Helpers
+-- ============================================================================
+
+export def pp_plans_cfg_root = "os/config/plans"
+
+export def pp_plans_user_root user =
+  "os/plans/u/" ++ user
+
+export def pp_plans_usage_root user =
+  "os/usage/u/" ++ user
+
+def mib n = n * 1048576
+def gib n = n * 1073741824
+
+-- ============================================================================
+-- 2. Pure Plan Catalog & Normalization (`caps []`)
+-- ============================================================================
+
+export def pp_plans_norm_id raw =
+  match ascii_lower (bytes_trim raw) with
+  | "free" | "trial" -> "free"
+  | "seedling" | "starter" | "basic" -> "seedling"
+  | "pro" | "personal" -> "pro"
+  | "power" | "builder" | "plus" -> "power"
+  | "dedicated" | "enterprise" | "team" -> "dedicated"
+  | "unlimited" | "selfhosted" | "self-hosted" | "admin" -> "unlimited"
+  | _ -> ""
+
+export def pp_plans_norm_status raw =
+  match ascii_lower (bytes_trim raw) with
+  | "active" -> "active"
+  | "trialing" -> "trialing"
+  | "manual" -> "manual"
+  | "past_due" | "past-due" -> "past_due"
+  | "canceled" | "cancelled" -> "canceled"
+  | "unpaid" -> "unpaid"
+  | "incomplete" -> "incomplete"
+  | _ -> "active"
+
+export def pp_plans_sub_is_active status =
+  match pp_plans_norm_status status with
+  | "active" | "trialing" | "manual" -> true
+  | _ -> false
+
+def mk_plan id label price_cents interval blob_b cas_b max_apps req_mo fuel pub_live ai_day byok_day conc rewind =
+  {
+    id = id;
+    label = label;
+    price_cents = price_cents;
+    interval = interval;
+    blob_quota_bytes = blob_b;
+    cas_quota_bytes = cas_b;
+    max_live_apps = max_apps;
+    live_req_per_month = req_mo;
+    live_fuel = fuel;
+    allow_public_live = pub_live;
+    hosted_ai_turns_per_day = ai_day;
+    byok_runs_per_day = byok_day;
+    max_concurrent_jobs = conc;
+    rewind_days = rewind
+  }
+
+export def pp_plans_get plan_id =
+  match pp_plans_norm_id plan_id with
+  | "free" ->
+      mk_plan "free" "Free" 0 "month"
+        (mib 512) (mib 50) 3 5000 10000000 false 0 25 1 7
+  | "seedling" ->
+      mk_plan "seedling" "Seedling" 1200 "year"
+        (gib 1) (mib 100) 5 10000 20000000 false 20 100 1 14
+  | "pro" ->
+      mk_plan "pro" "Pro" 900 "month"
+        (gib 50) (gib 1) 25 100000 50000000 true 150 500 2 30
+  | "power" ->
+      mk_plan "power" "Power" 2400 "month"
+        (gib 250) (gib 5) 0 1000000 150000000 true 500 0 3 365
+  | "dedicated" ->
+      mk_plan "dedicated" "Dedicated" 9900 "month"
+        (gib 1024) 0 0 0 0 true 2000 0 8 365
+  | _ ->
+      mk_plan "unlimited" "Unlimited" 0 "forever"
+        0 0 0 0 0 true 0 0 0 0
+
+export def pp_plans_catalog _ =
+  [
+    pp_plans_get "seedling";
+    pp_plans_get "pro";
+    pp_plans_get "power";
+    pp_plans_get "dedicated"
+  ]
+
+export def pp_plans_all_ids _ =
+  ["unlimited"; "free"; "seedling"; "pro"; "power"; "dedicated"]
+
+export def pp_plans_format_bytes n =
+  if n <= 0 then "Unlimited"
+  else if n >= 1099511627776 then int_to_bytes (n / 1099511627776) ++ " TiB"
+  else if n >= 1073741824 then int_to_bytes (n / 1073741824) ++ " GiB"
+  else if n >= 1048576 then int_to_bytes (n / 1048576) ++ " MiB"
+  else if n >= 1024 then int_to_bytes (n / 1024) ++ " KiB"
+  else int_to_bytes n ++ " B"
+
+export def pp_plans_format_limit n unit =
+  if n <= 0 then "Unlimited"
+  else int_to_bytes n ++ unit
+
+-- ============================================================================
+-- 3. Pure Entitlement & Quota Decision Engine (`caps []`)
+-- ============================================================================
+
+export def pp_plans_resolve_effective enforced default_plan_id is_admin user_plan_rec =
+  if not enforced || is_admin then
+    pp_plans_get "unlimited"
+  else
+    let fallback_id =
+      let n = pp_plans_norm_id default_plan_id in
+      if n == "" then "free" else n
+    in
+    match user_plan_rec with
+    | <"user_plan" | pid, status, _prov, _cid, _sid, _upd> ->
+        let np = pp_plans_norm_id pid in
+        if np != "" && pp_plans_sub_is_active status then pp_plans_get np
+        else pp_plans_get fallback_id
+    | _ -> pp_plans_get fallback_id
+
+-- Editing/updating an existing live app name is always allowed even at cap;
+-- only creating a brand-new live app beyond `max_live_apps` is blocked.
+export def pp_plans_check_live_apps plan existing_names target_names =
+  if plan.max_live_apps <= 0 then <"ok" |>
+  else
+    let new_names = list_filter (fn nm -> not (list_mem nm existing_names)) target_names in
+    let total = list_len existing_names + list_len new_names in
+    if total <= plan.max_live_apps then <"ok" |>
+    else <"err" | "live_app_limit_exceeded">
+
+export def pp_plans_check_live_req plan used_this_month =
+  if plan.live_req_per_month <= 0 then <"ok" |>
+  else if used_this_month < plan.live_req_per_month then <"ok" |>
+  else <"err" | "live_req_limit_exceeded">
+
+export def pp_plans_check_cas_quota plan current_bytes add_bytes =
+  if plan.cas_quota_bytes <= 0 || add_bytes <= 0 then <"ok" |>
+  else if current_bytes + add_bytes <= plan.cas_quota_bytes then <"ok" |>
+  else <"err" | "cas_quota_exceeded">
+
+export def pp_plans_check_worker_turn plan is_hosted_ai used_today =
+  if is_hosted_ai then
+    if plan.id == "unlimited" then <"ok" |>
+    else if plan.hosted_ai_turns_per_day <= 0 then <"err" | "hosted_ai_not_included">
+    else if used_today < plan.hosted_ai_turns_per_day then <"ok" |>
+    else <"err" | "ai_turn_limit_exceeded">
+  else
+    if plan.byok_runs_per_day <= 0 then <"ok" |>
+    else if used_today < plan.byok_runs_per_day then <"ok" |>
+    else <"err" | "byok_turn_limit_exceeded">
+
+export def pp_plans_effective_fuel plan default_fuel =
+  if plan.live_fuel <= 0 then default_fuel
+  else min_int default_fuel plan.live_fuel
+
+export def pp_plans_effective_blob_quota plan fallback_bytes =
+  if plan.blob_quota_bytes > 0 then plan.blob_quota_bytes
+  else if plan.id == "unlimited" then max_int 0 fallback_bytes
+  else 0
+
+export def pp_plans_roll_usage usage now_day now_month =
+  match usage with
+  | <"user_usage" | d_bkt, ai_d, byok_d, m_bkt, req_m, cas_b> ->
+      let <ai2, byok2> = if d_bkt == now_day then <ai_d, byok_d> else <0, 0> in
+      let req2 = if m_bkt == now_month then req_m else 0 in
+      <"user_usage" | now_day, ai2, byok2, now_month, req2, max_int 0 cas_b>
+  | _ ->
+      <"user_usage" | now_day, 0, 0, now_month, 0, 0>
+
+export def pp_plans_to_json plan =
+  jobj [
+    <"id", jstr plan.id>;
+    <"label", jstr plan.label>;
+    <"price_cents", jint plan.price_cents>;
+    <"interval", jstr plan.interval>;
+    <"blob_quota_bytes", jint plan.blob_quota_bytes>;
+    <"cas_quota_bytes", jint plan.cas_quota_bytes>;
+    <"max_live_apps", jint plan.max_live_apps>;
+    <"live_req_per_month", jint plan.live_req_per_month>;
+    <"live_fuel", jint plan.live_fuel>;
+    <"allow_public_live", jbool plan.allow_public_live>;
+    <"hosted_ai_turns_per_day", jint plan.hosted_ai_turns_per_day>;
+    <"byok_runs_per_day", jint plan.byok_runs_per_day>;
+    <"max_concurrent_jobs", jint plan.max_concurrent_jobs>;
+    <"rewind_days", jint plan.rewind_days>
+  ]
+
+export def pp_plans_usage_to_json usage =
+  match usage with
+  | <"user_usage" | d_bkt, ai_d, byok_d, m_bkt, req_m, cas_b> ->
+      jobj [
+        <"day_bucket", jint d_bkt>;
+        <"hosted_ai_today", jint ai_d>;
+        <"byok_today", jint byok_d>;
+        <"month_bucket", jint m_bkt>;
+        <"live_reqs_month", jint req_m>;
+        <"cas_bytes", jint cas_b>
+      ]
+  | _ ->
+      jobj [
+        <"day_bucket", jint 0>;
+        <"hosted_ai_today", jint 0>;
+        <"byok_today", jint 0>;
+        <"month_bucket", jint 0>;
+        <"live_reqs_month", jint 0>;
+        <"cas_bytes", jint 0>
+      ]
+
+export def pp_plans_sub_to_json sub_rec =
+  match sub_rec with
+  | <"user_plan" | pid, status, prov, cid, sid, upd> ->
+      jobj [
+        <"plan_id", jstr pid>;
+        <"status", jstr status>;
+        <"provider", jstr prov>;
+        <"customer_id", jstr cid>;
+        <"subscription_id", jstr sid>;
+        <"updated_s", jint upd>
+      ]
+  | _ ->
+      jobj [
+        <"plan_id", jstr "">;
+        <"status", jstr "none">;
+        <"provider", jstr "">;
+        <"customer_id", jstr "">;
+        <"subscription_id", jstr "">;
+        <"updated_s", jint 0>
+      ]
+
+-- ============================================================================
+-- 4. CAS Persistence & Atomic Metering (`caps [store]`)
+-- ============================================================================
+
+def store_load rname =
+  match prim("store.get_root", rname) with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, v> -> <"some" | h, v>
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+def store_save rname val =
+  let rec go tries =
+    if tries <= 0 then <"err" | "cas_retry_exhausted">
+    else
+      let prev = prim("store.get_root", rname) in
+      let nh = prim("store.put", val) in
+      if prim("store.cas_root", rname, prev, nh) then <"ok" | nh>
+      else go (tries - 1)
+  in
+  go 8
+
+def store_update rname default_val f =
+  let rec go tries =
+    if tries <= 0 then <"err" | "cas_retry_exhausted">
+    else
+      let prev = prim("store.get_root", rname) in
+      let cur =
+        match prev with
+        | <true, h> ->
+            (match prim("store.get", h) with
+             | <true, v> -> v
+             | _ -> default_val)
+        | _ -> default_val
+      in
+      let next = f cur in
+      let nh = prim("store.put", next) in
+      if prim("store.cas_root", rname, prev, nh) then <"ok" | nh, next>
+      else go (tries - 1)
+  in
+  go 8
+
+def now_secs _ =
+  prim("host.now_ns", <>) / 1000000000
+
+def now_buckets _ =
+  let s = now_secs <> in
+  <s / 86400, s / 2592000>
+
+export def pp_plans_cfg_get _ =
+  match store_load pp_plans_cfg_root with
+  | <"some" | _h, <"plans_cfg" | en, def_p, bill_u>> ->
+      let np = pp_plans_norm_id def_p in
+      <en, if np == "" then "free" else np, bytes_trim bill_u>
+  | _ -> <false, "unlimited", "">
+
+export def pp_plans_cfg_set enforced default_plan billing_url =
+  let np = pp_plans_norm_id default_plan in
+  let clean_def = if np == "" then (if enforced then "free" else "unlimited") else np in
+  let clean_url = bytes_trim billing_url in
+  store_save pp_plans_cfg_root (<"plans_cfg" | enforced, clean_def, clean_url>)
+
+export def pp_plans_user_get user =
+  match store_load (pp_plans_user_root user) with
+  | <"some" | _h, <"user_plan" | pid, st, prov, cid, sid, upd>> ->
+      <"some" | <"user_plan" | pid, st, prov, cid, sid, upd>>
+  | _ -> <"none" |>
+
+export def pp_plans_user_set user plan_id status provider customer_id sub_id =
+  let np = pp_plans_norm_id plan_id in
+  if np == "" then <"err" | "invalid_plan">
+  else
+    let st = pp_plans_norm_status status in
+    let prov = bytes_trim provider in
+    let cid = bytes_trim customer_id in
+    let sid = bytes_trim sub_id in
+    let upd = now_secs <> in
+    let rec_v = <"user_plan" | np, st, prov, cid, sid, upd> in
+    match store_save (pp_plans_user_root user) rec_v with
+    | <"ok" | _h> -> <"ok" | rec_v>
+    | <"err" | e> -> <"err" | e>
+
+export def pp_plans_effective_for user is_admin =
+  let <en, def_p, _bill> = pp_plans_cfg_get <> in
+  let sub =
+    match pp_plans_user_get user with
+    | <"some" | r> -> r
+    | _ -> <"none" |>
+  in
+  pp_plans_resolve_effective en def_p is_admin sub
+
+export def pp_plans_usage_get user =
+  let <d, m> = now_buckets <> in
+  let raw =
+    match store_load (pp_plans_usage_root user) with
+    | <"some" | _h, v> -> v
+    | _ -> <"none" |>
+  in
+  pp_plans_roll_usage raw d m
+
+export def pp_plans_check_and_record_live_req user is_admin =
+  let plan = pp_plans_effective_for user is_admin in
+  let <d, m> = now_buckets <> in
+  let cur = pp_plans_usage_get user in
+  let used_m = match cur with | <"user_usage" | _, _, _, _, rm, _> -> rm | _ -> 0 in
+  match pp_plans_check_live_req plan used_m with
+  | <"err" | e> -> <"err" | e, plan>
+  | <"ok" |> ->
+      let _ = store_update (pp_plans_usage_root user) (<"none" |>) (fn prev ->
+        match pp_plans_roll_usage prev d m with
+        | <"user_usage" | db, ai, byok, mb, rm, cb> ->
+            <"user_usage" | db, ai, byok, mb, rm + 1, cb>
+        | _ -> <"user_usage" | d, 0, 0, m, 1, 0>)
+      in
+      <"ok" | plan>
+
+export def pp_plans_check_and_record_cas user is_admin add_bytes =
+  let plan = pp_plans_effective_for user is_admin in
+  let <d, m> = now_buckets <> in
+  let cur = pp_plans_usage_get user in
+  let cur_b = match cur with | <"user_usage" | _, _, _, _, _, cb> -> cb | _ -> 0 in
+  match pp_plans_check_cas_quota plan cur_b add_bytes with
+  | <"err" | e> -> <"err" | e, plan>
+  | <"ok" |> ->
+      let _ = store_update (pp_plans_usage_root user) (<"none" |>) (fn prev ->
+        match pp_plans_roll_usage prev d m with
+        | <"user_usage" | db, ai, byok, mb, rm, cb> ->
+            <"user_usage" | db, ai, byok, mb, rm, cb + max_int 0 add_bytes>
+        | _ -> <"user_usage" | d, 0, 0, m, 0, max_int 0 add_bytes>)
+      in
+      <"ok" | plan>
+
+export def pp_plans_check_and_record_worker_turn user is_admin is_hosted_ai =
+  let plan = pp_plans_effective_for user is_admin in
+  let <d, m> = now_buckets <> in
+  let cur = pp_plans_usage_get user in
+  let used_today =
+    match cur with
+    | <"user_usage" | _, ai_d, byok_d, _, _, _> -> if is_hosted_ai then ai_d else byok_d
+    | _ -> 0
+  in
+  match pp_plans_check_worker_turn plan is_hosted_ai used_today with
+  | <"err" | e> -> <"err" | e, plan, used_today>
+  | <"ok" |> ->
+      let _ = store_update (pp_plans_usage_root user) (<"none" |>) (fn prev ->
+        match pp_plans_roll_usage prev d m with
+        | <"user_usage" | db, ai, byok, mb, rm, cb> ->
+            if is_hosted_ai then <"user_usage" | db, ai + 1, byok, mb, rm, cb>
+            else <"user_usage" | db, ai, byok + 1, mb, rm, cb>
+        | _ ->
+            if is_hosted_ai then <"user_usage" | d, 1, 0, m, 0, 0>
+            else <"user_usage" | d, 0, 1, m, 0, 0>)
+      in
+      <"ok" | plan, used_today + 1>
+
+export def pp_plans_user_summary_json user is_admin =
+  let <en, def_p, bill_u> = pp_plans_cfg_get <> in
+  let plan = pp_plans_effective_for user is_admin in
+  let usage = pp_plans_usage_get user in
+  let sub_rec =
+    match pp_plans_user_get user with
+    | <"some" | r> -> r
+    | _ -> <"none" |>
+  in
+  jobj [
+    <"ok", jbool true>;
+    <"user", jstr user>;
+    <"is_admin", jbool is_admin>;
+    <"enforced", jbool en>;
+    <"default_plan", jstr def_p>;
+    <"billing_url", jstr bill_u>;
+    <"plan", pp_plans_to_json plan>;
+    <"subscription", pp_plans_sub_to_json sub_rec>;
+    <"usage", pp_plans_usage_to_json usage>
+  ]
+
+-- ============================================================================
+-- 5. Verified Specs
+-- ============================================================================
+
+spec pp_plans_get
+  "Normalizes tier aliases, resolves effective plan entitlements, enforces storage/app/request/worker limits, and rolls usage buckets cleanly."
+  status implemented
+  caps []
+  accept "plan catalog normalizes aliases and exposes exact tier limits" =
+    pp_plans_norm_id "Seedling" == "seedling"
+    && pp_plans_norm_id "ENTERPRISE" == "dedicated"
+    && pp_plans_norm_id "bogus" == ""
+    && (pp_plans_get "seedling").blob_quota_bytes == 1073741824
+    && (pp_plans_get "pro").blob_quota_bytes == 53687091200
+    && (pp_plans_get "pro").max_live_apps == 25
+    && (pp_plans_get "power").max_live_apps == 0
+    && (pp_plans_get "seedling").hosted_ai_turns_per_day == 20
+    && (pp_plans_get "pro").hosted_ai_turns_per_day == 150
+    && (pp_plans_get "unlimited").blob_quota_bytes == 0
+  accept "resolves active vs canceled subscriptions and admin/unenforced overrides" =
+    let sub_pro = <"user_plan" | "pro", "active", "stripe", "cus_1", "sub_1", 100> in
+    let sub_dead = <"user_plan" | "pro", "canceled", "stripe", "cus_1", "sub_1", 100> in
+    (pp_plans_resolve_effective false "free" false sub_dead).id == "unlimited"
+    && (pp_plans_resolve_effective true "free" true sub_dead).id == "unlimited"
+    && (pp_plans_resolve_effective true "free" false sub_pro).id == "pro"
+    && (pp_plans_resolve_effective true "free" false sub_dead).id == "free"
+    && (pp_plans_resolve_effective true "seedling" false (<"none" |>)).id == "seedling"
+  accept "enforces live app cap, existing-app edits, live requests, CAS bytes, fuel, and worker turns" =
+    let free_p = pp_plans_get "free" in
+    let seed_p = pp_plans_get "seedling" in
+    let pro_p = pp_plans_get "pro" in
+    pp_plans_check_live_apps free_p ["a"; "b"; "c"] ["b"] == <"ok" |>
+    && pp_plans_check_live_apps free_p ["a"; "b"; "c"] ["d"] == <"err" | "live_app_limit_exceeded">
+    && pp_plans_check_live_req free_p 4999 == <"ok" |>
+    && pp_plans_check_live_req free_p 5000 == <"err" | "live_req_limit_exceeded">
+    && pp_plans_check_cas_quota free_p 52428000 1000 == <"err" | "cas_quota_exceeded">
+    && pp_plans_check_worker_turn free_p true 0 == <"err" | "hosted_ai_not_included">
+    && pp_plans_check_worker_turn seed_p true 19 == <"ok" |>
+    && pp_plans_check_worker_turn seed_p true 20 == <"err" | "ai_turn_limit_exceeded">
+    && pp_plans_check_worker_turn seed_p false 99 == <"ok" |>
+    && pp_plans_check_worker_turn seed_p false 100 == <"err" | "byok_turn_limit_exceeded">
+    && pp_plans_effective_fuel seed_p 50000000 == 20000000
+    && pp_plans_effective_fuel pro_p 50000000 == 50000000
+  accept "rolls over daily and monthly usage buckets while preserving CAS bytes" =
+    let u0 = <"user_usage" | 10, 15, 40, 2, 999, 4096> in
+    pp_plans_roll_usage u0 11 2 == <"user_usage" | 11, 0, 0, 2, 999, 4096>
+    && pp_plans_roll_usage u0 11 3 == <"user_usage" | 11, 0, 0, 3, 0, 4096>
+    && pp_plans_format_bytes 0 == "Unlimited"
+    && pp_plans_format_bytes 536870912 == "512 MiB"
+    && pp_plans_format_bytes 53687091200 == "50 GiB"

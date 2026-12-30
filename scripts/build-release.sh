@@ -34,12 +34,17 @@ TCVM_BIN="$(pick_file "$TUNA_NATIVE/bin/tcvm" "$VENDOR/bin/tcvm")"
 install -m 0755 "$TCVM_BIN" "$STAGE/bin/tcvm"
 install -m 0755 "$ROOT/deploy/pp-os-ctl" "$STAGE/bin/pp-os-ctl"
 install -m 0755 "$ROOT/deploy/pp-horse-worker-run" "$STAGE/bin/pp-horse-worker-run"
+install -m 0755 "$ROOT/bundles/pp-horse-worker-bin" "$STAGE/bin/pp-horse-worker-bin"
 install -m 0755 "$ROOT/deploy/pp-syncd" "$STAGE/bin/pp-syncd"
+install -m 0755 "$ROOT/bundles/pp-syncd-bin" "$STAGE/bin/pp-syncd-bin"
 install -m 0755 "$ROOT/deploy/pp-blobd" "$STAGE/bin/pp-blobd"
+install -m 0755 "$ROOT/bundles/pp-blobd-bin" "$STAGE/bin/pp-blobd-bin"
+install -m 0644 "$ROOT/deploy/pp_stripe_lib.py" "$STAGE/bin/pp_stripe_lib.py"
+install -m 0755 "$ROOT/deploy/pp-billing" "$STAGE/bin/pp-billing"
 install -m 0755 "$ROOT/deploy/seed-showcase.py" "$STAGE/bin/seed-showcase.py"
 
 echo "==> Packaging deploy configs and systemd units..."
-for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-blobs.service pricklypear-horse-worker.service pricklypear-horse-worker.timer \
+for f in Caddyfile nginx.conf pricklypear-os.service pricklypear-blobs.service pricklypear-billing.service pricklypear-horse-worker.service pricklypear-horse-worker.timer \
          tuna-office.service tuna-git.service tuna-maild.service tuna-music.service tuna-bt.service tuna-bt-demo.service; do
   install -m 0644 "$ROOT/deploy/$f" "$STAGE/deploy/$f"
 done
@@ -66,12 +71,15 @@ copy_base pp_factory.tpack       "$ROOT/bundles/pp_factory.tpack"
 copy_base pp_drive.tpack         "$ROOT/bundles/pp_drive.tpack"
 copy_base pp_htmx.tpack          "$ROOT/bundles/pp_htmx.tpack"
 copy_base pp_docs.tpack          "$ROOT/bundles/pp_docs.tpack"
+copy_base pp_plans.tpack         "$ROOT/bundles/pp_plans.tpack"
 copy_base tcvm_pricklypear.tpack "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" "$VENDOR/tpacks/tcvm_pricklypear.tpack"
 copy_base pp_os_runtime.tpack    "$ROOT/bundles/pp_os_runtime.tpack"
 for ef in core_journal core_grants tcvm_horse_prompt tcvm_horse_turn tcvm_horse_park tcvm_horse_schedule tcvm_horse_thread tcvm_horse_runner; do
   copy_base "${ef}.tpack" "$HORSE_BUNDLES/${ef}.tpack" "$VENDOR/tpacks/${ef}.tpack"
 done
 copy_base pp_os_horse_worker.tpack "$ROOT/bundles/pp_os_horse_worker.tpack"
+copy_base pp_horse_worker.tpack    "$ROOT/bundles/pp_horse_worker.tpack"
+copy_base pp_horse_server.tpack    "$ROOT/bundles/pp_horse_server.tpack"
 
 echo "==> Packaging opt-in catalog .tpack bundles..."
 install -m 0644 "$ROOT/bundles/pp_app_inspector.tpack" "$STAGE/catalog/pp_app_inspector.tpack"

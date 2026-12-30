@@ -70,6 +70,7 @@ boot_image() {
     "$BASE_DIR/tpacks/pp_drive.tpack"
     "$BASE_DIR/tpacks/pp_htmx.tpack"
     "$BASE_DIR/tpacks/pp_docs.tpack"
+    "$BASE_DIR/tpacks/pp_plans.tpack"
     "$BASE_DIR/tpacks/tcvm_pricklypear.tpack"
     "$BASE_DIR/tpacks/pp_os_runtime.tpack"
     "$BASE_DIR/tpacks/core_journal.tpack"
@@ -81,6 +82,8 @@ boot_image() {
     "$BASE_DIR/tpacks/tcvm_horse_thread.tpack"
     "$BASE_DIR/tpacks/tcvm_horse_runner.tpack"
     "$BASE_DIR/tpacks/pp_os_horse_worker.tpack"
+    "$BASE_DIR/tpacks/pp_horse_worker.tpack"
+    "$BASE_DIR/tpacks/pp_horse_server.tpack"
   )
   shopt -s nullglob
   for p in "$PLUGINS_DIR"/*.tpack; do
@@ -377,6 +380,35 @@ horse_tick() {
   runuser -u pricklypear-worker -- env -i PATH=/usr/local/bin:/usr/bin:/bin /usr/local/bin/pp-horse-worker-run
 }
 
+set_plans() {
+  local mode="${1:?usage: pp-os-ctl set-plans <on|off> [default_plan] [billing_url]}"
+  local def_plan="${2:-free}"
+  local bill_url="${3:-}"
+  local en=false
+  case "${mode,,}" in
+    on|1|true|yes) en=true ;;
+  esac
+  local payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({"enforced":sys.argv[1]=="true","default_plan":sys.argv[2],"billing_url":sys.argv[3]}))' "$en" "$def_plan" "$bill_url")"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_set_plans_cfg "$payload"
+  fix_store_perms
+}
+
+set_plan() {
+  local user="${1:?usage: pp-os-ctl set-plan <user> <free|seedling|pro|power|dedicated|unlimited> [status]}"
+  local plan="${2:?missing plan id}"
+  local st="${3:-manual}"
+  local payload
+  payload="$(python3 -c 'import json,sys; print(json.dumps({"user":sys.argv[1],"plan":sys.argv[2],"status":sys.argv[3],"provider":"cli"}))' "$user" "$plan" "$st")"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_set_user_plan "$payload"
+  fix_store_perms
+}
+
+get_plan() {
+  local user="${1:?usage: pp-os-ctl get-plan <user>}"
+  run_as_pp "$TCVM" call "$STORE_DIR" --authority data pp_os_get_user_plan "$user"
+}
+
 case "${1:-help}" in
   boot)                boot_image ;;
   init-vault)          init_vault ;;
@@ -385,6 +417,9 @@ case "${1:-help}" in
   set-mothership)      shift; set_mothership "$@" ;;
   mothership-intake)   shift; set_mothership_intake "$@" ;;
   set-signups)         shift; set_signups "$@" ;;
+  set-plans)           shift; set_plans "$@" ;;
+  set-plan)            shift; set_plan "$@" ;;
+  get-plan)            shift; get_plan "$@" ;;
   list-users)          list_users ;;
   delete-user)         shift; delete_user "$@" ;;
   catalog)             list_catalog ;;

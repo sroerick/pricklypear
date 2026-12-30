@@ -55,7 +55,7 @@ LABEL org.opencontainers.image.title="Pricklypear OS Horse Worker" \
       org.opencontainers.image.description="Capability-separated X25519 sealed-box unsealer & LLM runner" \
       org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
 
-RUN apk add --no-cache bash ca-certificates python3 py3-cryptography \
+RUN apk add --no-cache bash ca-certificates curl \
  && addgroup -g 1000 pricklypear \
  && adduser -D -u 1001 -G pricklypear -H -s /sbin/nologin pricklypear-worker \
  && mkdir -p /data/store /secrets \
@@ -66,9 +66,11 @@ COPY --from=extract /opt/pricklypear-os/tpacks /opt/pricklypear-os/tpacks
 COPY --from=extract /opt/pricklypear-os/catalog /opt/pricklypear-os/catalog
 COPY --from=extract /opt/pricklypear-os/bin/tcvm /usr/local/bin/tcvm
 COPY --from=extract /opt/pricklypear-os/bin/pp-horse-worker-run /usr/local/bin/pp-horse-worker-run
+COPY --from=extract /opt/pricklypear-os/bin/pp-horse-worker-bin /usr/local/bin/pp-horse-worker-bin
 COPY --from=extract /opt/pricklypear-os/bin/pp-syncd /usr/local/bin/pp-syncd
+COPY --from=extract /opt/pricklypear-os/bin/pp-syncd-bin /usr/local/bin/pp-syncd-bin
 COPY docker/entrypoint-worker.sh /usr/local/bin/entrypoint-worker.sh
-RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-horse-worker-run /usr/local/bin/pp-syncd /usr/local/bin/entrypoint-worker.sh \
+RUN chmod 0755 /usr/local/bin/tcvm /usr/local/bin/pp-horse-worker-run /usr/local/bin/pp-horse-worker-bin /usr/local/bin/pp-syncd /usr/local/bin/pp-syncd-bin /usr/local/bin/entrypoint-worker.sh \
  && chmod -R go-w /opt/pricklypear-os/tpacks /opt/pricklypear-os/catalog
 
 ENV PP_TCVM_BIN=/usr/local/bin/tcvm \
@@ -92,15 +94,16 @@ LABEL org.opencontainers.image.title="Pricklypear OS Blob Gateway" \
       org.opencontainers.image.description="Capability-separated 1:1 raw blob sidecar (DigitalOcean Spaces / S3 / R2 / B2 / Local)" \
       org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
 
-RUN apk add --no-cache ca-certificates curl python3 \
+RUN apk add --no-cache ca-certificates curl \
  && addgroup -g 1002 pricklypear-blobs \
  && adduser -D -u 1002 -G pricklypear-blobs -h /blobs -s /sbin/nologin pricklypear-blobs \
  && mkdir -p /blobs \
  && chown -R pricklypear-blobs:pricklypear-blobs /blobs
 
 COPY --from=extract /opt/pricklypear-os/bin/pp-blobd /usr/local/bin/pp-blobd
+COPY --from=extract /opt/pricklypear-os/bin/pp-blobd-bin /usr/local/bin/pp-blobd-bin
 COPY --from=extract /opt/pricklypear-os/dist/pricklypear-linux-x86_64 /opt/pricklypear-os/dist/pricklypear-linux-x86_64
-RUN chmod 0755 /usr/local/bin/pp-blobd /opt/pricklypear-os/dist/pricklypear-linux-x86_64
+RUN chmod 0755 /usr/local/bin/pp-blobd /usr/local/bin/pp-blobd-bin /opt/pricklypear-os/dist/pricklypear-linux-x86_64
 
 ENV PP_CORE_URL=http://pricklypear:18080 \
     PP_BLOB_BIND=0.0.0.0 \
@@ -117,7 +120,36 @@ WORKDIR /blobs
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
   CMD curl -fsS http://127.0.0.1:${PP_BLOB_PORT}/api/drive/blobs/health >/dev/null || exit 1
 
-ENTRYPOINT ["/usr/bin/python3", "/usr/local/bin/pp-blobd"]
+ENTRYPOINT ["/usr/local/bin/pp-blobd"]
+
+# ---------------------------------------------------------------------------
+# 3b. Capability-Separated Stripe Billing Sidecar (NEVER sees vault.key; web NEVER sees Stripe keys)
+# ---------------------------------------------------------------------------
+FROM alpine:3.21 AS billing
+LABEL org.opencontainers.image.title="Pricklypear OS Billing Sidecar" \
+      org.opencontainers.image.description="Capability-separated Stripe checkout, portal & webhook sidecar" \
+      org.opencontainers.image.source="https://github.com/sroerick/pricklypear"
+
+RUN apk add --no-cache ca-certificates curl python3 \
+ && addgroup -g 1003 pricklypear-billing \
+ && adduser -D -u 1003 -G pricklypear-billing -H -s /sbin/nologin pricklypear-billing
+
+COPY --from=extract /opt/pricklypear-os/bin/pp_stripe_lib.py /usr/local/bin/pp_stripe_lib.py
+COPY --from=extract /opt/pricklypear-os/bin/pp-billing /usr/local/bin/pp-billing
+RUN chmod 0644 /usr/local/bin/pp_stripe_lib.py \
+ && chmod 0755 /usr/local/bin/pp-billing
+
+ENV PP_CORE_URL=http://pricklypear:18080 \
+    PP_BILLING_BIND=0.0.0.0 \
+    PP_BILLING_PORT=18088
+
+EXPOSE 18088
+USER pricklypear-billing:pricklypear-billing
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=5 \
+  CMD curl -fsS http://127.0.0.1:${PP_BILLING_PORT}/api/billing/health >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/bin/python3", "/usr/local/bin/pp-billing"]
 
 # ---------------------------------------------------------------------------
 # 4. Opt-In Showcase Apps Container (Office, Forge, Mail, Music, BitTorrent)

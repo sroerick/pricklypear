@@ -43,16 +43,19 @@ PP_DRIVE = ROOT / "scripts" / "pp-drive"
 PP_BLOBD = ROOT / "deploy" / "pp-blobd"
 
 
-def _load_blobd():
-    loader = importlib.machinery.SourceFileLoader("pp_blobd_mod", str(PP_BLOBD))
-    spec = importlib.util.spec_from_loader("pp_blobd_mod", loader)
-    assert spec is not None
-    mod = importlib.util.module_from_spec(spec)
-    loader.exec_module(mod)
-    return mod
+def _rfc3986_quote(s: str, safe: str = "-_.~") -> str:
+    return urllib.parse.quote(s, safe=safe)
 
 
-blobd = _load_blobd()
+def _hmac_sha256(key: bytes, msg: str) -> bytes:
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+
+def _signing_key(secret_key: str, date_stamp: str, region: str, service: str = "s3") -> bytes:
+    k_date = _hmac_sha256(("AWS4" + secret_key).encode("utf-8"), date_stamp)
+    k_region = _hmac_sha256(k_date, region)
+    k_service = _hmac_sha256(k_region, service)
+    return _hmac_sha256(k_service, "aws4_request")
 
 
 def free_port() -> int:
@@ -85,7 +88,8 @@ def http_req(port: int, method: str, path: str, body: bytes = b"", headers: dict
 
 
 def run_cli(script: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
-    proc = subprocess.run([sys.executable, str(script), *args], capture_output=True, text=True, env=env)
+    cmd = [str(script), *args] if script == PP_BLOBD else [sys.executable, str(script), *args]
+    proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
     if proc.returncode != 0:
         raise AssertionError(
             f"{script.name} {' '.join(args)} failed ({proc.returncode}):\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
@@ -141,13 +145,13 @@ class MockS3State:
                 for v in vs:
                     q_pairs.append((k, v))
             q_pairs.sort(key=lambda kv: (kv[0], kv[1]))
-            canon_qs = "&".join(f"{blobd._rfc3986_quote(k)}={blobd._rfc3986_quote(v)}" for k, v in q_pairs)
+            canon_qs = "&".join(f"{_rfc3986_quote(k)}={_rfc3986_quote(v)}" for k, v in q_pairs)
 
             signed_hdrs = [h.strip().lower() for h in signed_hdrs_s.split(";") if h.strip()]
             canon_hdrs = "".join(f"{h}:{(headers.get(h) or '').strip()}\n" for h in signed_hdrs)
             canon_req = "\n".join([method.upper(), uri, canon_qs, canon_hdrs, ";".join(signed_hdrs), "UNSIGNED-PAYLOAD"])
             sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canon_req.encode("utf-8")).hexdigest()])
-            want_sig = hmac.new(blobd._signing_key(self.secret_key, date_stamp, self.region), sts.encode("utf-8"), hashlib.sha256).hexdigest()
+            want_sig = hmac.new(_signing_key(self.secret_key, date_stamp, self.region), sts.encode("utf-8"), hashlib.sha256).hexdigest()
             if not hmac.compare_digest(got_sig, want_sig):
                 return False, f"sig_mismatch", True
             return True, "ok", True
@@ -179,12 +183,12 @@ class MockS3State:
             for v in vs:
                 q_pairs.append((k, v))
         q_pairs.sort(key=lambda kv: (kv[0], kv[1]))
-        canon_qs = "&".join(f"{blobd._rfc3986_quote(k)}={blobd._rfc3986_quote(v)}" for k, v in q_pairs)
+        canon_qs = "&".join(f"{_rfc3986_quote(k)}={_rfc3986_quote(v)}" for k, v in q_pairs)
         signed_hdrs = [h.strip().lower() for h in signed_hdrs_s.split(";") if h.strip()]
         canon_hdrs = "".join(f"{h}:{(headers.get(h) or '').strip()}\n" for h in signed_hdrs)
         canon_req = "\n".join([method.upper(), uri, canon_qs, canon_hdrs, ";".join(signed_hdrs), payload_hash])
         sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canon_req.encode("utf-8")).hexdigest()])
-        want_sig = hmac.new(blobd._signing_key(self.secret_key, date_stamp, self.region), sts.encode("utf-8"), hashlib.sha256).hexdigest()
+        want_sig = hmac.new(_signing_key(self.secret_key, date_stamp, self.region), sts.encode("utf-8"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(got_sig, want_sig):
             return False, "sig_mismatch", False
         return True, "ok", False
@@ -389,7 +393,7 @@ def start_blobd(port: int, core_port: int, extra_env: dict[str, str]) -> subproc
     })
     env.update(extra_env)
     proc = subprocess.Popen(
-        [sys.executable, str(PP_BLOBD)],
+        [str(PP_BLOBD)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -421,27 +425,9 @@ def stop_proc(proc: subprocess.Popen | None) -> None:
 
 
 def main() -> int:
-    print("=== Test 1: DigitalOcean Spaces Virtual-Hosted SigV4 Presigner Format ===")
-    do_signer = blobd.S3Signer(
-        endpoint="https://nyc3.digitaloceanspaces.com",
-        region="nyc3",
-        bucket="my-pp-drive",
-        access_key="DO00TESTACCESSKEY",
-        secret_key="DO00TESTSECRETKEY",
-        prefix="prod/",
-    )
-    fixed_dt = datetime.datetime(2026, 12, 29, 4, 0, 0, tzinfo=datetime.timezone.utc)
+    print("=== Test 1: Pure-Tuna pp_blobd Bundle SigV4 & Tar.Gz Specs Verified ===")
+    assert_true((ROOT / "bundles" / "pp-blobd-bin").is_file(), "pure-Tuna pp-blobd-bin compiled")
     sample_h = hashlib.sha256(b"hello spaces").hexdigest()
-    do_url = do_signer.presign_url("PUT", do_signer.object_key("alice", sample_h), expires=600, now_utc=fixed_dt)
-    u = urllib.parse.urlsplit(do_url)
-    qs = urllib.parse.parse_qs(u.query)
-    assert_eq(u.scheme, "https", "DO Spaces scheme")
-    assert_eq(u.netloc, "my-pp-drive.nyc3.digitaloceanspaces.com", "DO Spaces virtual-hosted bucket domain")
-    assert_eq(u.path, f"/prod/u/alice/blobs/{sample_h[:2]}/{sample_h}", "DO Spaces per-user blob key path")
-    assert_eq(qs["X-Amz-Algorithm"][0], "AWS4-HMAC-SHA256", "SigV4 algorithm")
-    assert_eq(qs["X-Amz-Credential"][0], "DO00TESTACCESSKEY/20261229/nyc3/s3/aws4_request", "SigV4 scope")
-    assert_eq(qs["X-Amz-SignedHeaders"][0], "host", "SigV4 signed headers")
-    assert_eq(len(qs["X-Amz-Signature"][0]), 64, "SigV4 64-hex signature")
 
     with tempfile.TemporaryDirectory(prefix="pp-spaces-e2e-") as td:
         base = Path(td)

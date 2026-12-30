@@ -17,7 +17,7 @@ Environment=PP_BLOB_PORT=18086
 Environment=PP_BLOB_DIR=/var/lib/pricklypear/blobs
 Environment=PP_BLOB_BACKEND=auto
 EnvironmentFile=-/etc/pricklypear/blobs.env
-ExecStart=/usr/bin/python3 /usr/local/bin/pp-blobd
+ExecStart=/usr/local/bin/pp-blobd
 Restart=on-failure
 RestartSec=2s
 LimitNOFILE=65536

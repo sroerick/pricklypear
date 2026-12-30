@@ -60,8 +60,11 @@ mkdir -p "$STAGE/bin" "$STAGE/tpacks"
 
 install -m 0755 "$(pick_file "$TUNA_NATIVE/bin/tcvm" "$VENDOR/bin/tcvm")" "$STAGE/bin/tcvm"
 install -m 0755 "$ROOT/deploy/pp-blobd" "$STAGE/bin/pp-blobd"
+install -m 0755 "$ROOT/bundles/pp-blobd-bin" "$STAGE/bin/pp-blobd-bin"
 install -m 0755 "$ROOT/deploy/pp-horse-worker-run" "$STAGE/bin/pp-horse-worker-run"
+install -m 0755 "$ROOT/bundles/pp-horse-worker-bin" "$STAGE/bin/pp-horse-worker-bin"
 install -m 0755 "$ROOT/deploy/pp-syncd" "$STAGE/bin/pp-syncd"
+install -m 0755 "$ROOT/bundles/pp-syncd-bin" "$STAGE/bin/pp-syncd-bin"
 
 copy_base() {
   local name="$1"; shift
@@ -81,12 +84,15 @@ copy_base pp_factory.tpack       "$ROOT/bundles/pp_factory.tpack"
 copy_base pp_drive.tpack         "$ROOT/bundles/pp_drive.tpack"
 copy_base pp_htmx.tpack          "$ROOT/bundles/pp_htmx.tpack"
 copy_base pp_docs.tpack          "$ROOT/bundles/pp_docs.tpack"
+copy_base pp_plans.tpack         "$ROOT/bundles/pp_plans.tpack"
 copy_base tcvm_pricklypear.tpack "$TPACK_REPOS/tcvm-pricklypear/bundles/tcvm_pricklypear.tpack" "$VENDOR/tpacks/tcvm_pricklypear.tpack"
 copy_base pp_os_runtime.tpack    "$ROOT/bundles/pp_os_runtime.tpack"
 for ef in core_journal core_grants tcvm_horse_prompt tcvm_horse_turn tcvm_horse_park tcvm_horse_schedule tcvm_horse_thread tcvm_horse_runner; do
   copy_base "${ef}.tpack" "$HORSE_BUNDLES/${ef}.tpack" "$VENDOR/tpacks/${ef}.tpack"
 done
 copy_base pp_os_horse_worker.tpack "$ROOT/bundles/pp_os_horse_worker.tpack"
+copy_base pp_horse_worker.tpack    "$ROOT/bundles/pp_horse_worker.tpack"
+copy_base pp_horse_server.tpack    "$ROOT/bundles/pp_horse_server.tpack"
 
 if [[ -n "$SNAP_STORE" ]]; then
   mkdir -p "$STAGE/snapshot/store"

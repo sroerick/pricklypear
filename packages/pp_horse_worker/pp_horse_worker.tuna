@@ -1,0 +1,921 @@
+-- pkg/pp_horse_worker: 100% Pure-Tuna Capability-Separated Horse Vault,
+-- Fail-Closed Image Integrity Verifier & Security Validators.
+--
+-- Compiled via `tcvm build --self` into standalone zero-libc static x86-64 ELF
+-- `pp-horse-worker-bin` which executes OUTSIDE the CAS image so `system/main`
+-- can never subvert its own integrity verification.
+--
+-- Subcommands (via `cli.args`):
+--   init-vault <key_path> <pub_path>  Generate X25519 keypair (0600) & publish pubkey to CAS
+--   unseal-test <user> <slot>         Unseal user slot (requires PP_ALLOW_UNSEAL_TEST=1 & 0600 key)
+--   verify-integrity                  Fail-closed cryptographic verification of system/main vs disk
+--   selftest                          Full X25519 + RFC 8439 ChaCha20-Poly1305 self-test
+
+import "core/std" [
+  list_len, list_rev, list_append, list_map, list_filter, list_fold, list_take,
+  list_mem, kv_get, kv_set, kv_keys, dedup, sort_bytes,
+  bytes_len, bytes_slice, bytes_slice_from, bytes_at, bytes_find, bytes_trim,
+  bytes_join, bytes_split, bytes_split_once, bytes_replace, bytes_starts_with,
+  bytes_contains, bytes_sha256, int_to_bytes, bytes_to_int, ascii_lower,
+  is_digit, is_upper, is_lower, is_alnum, is_hex
+]
+import "core/bytes" [
+  byte_of, hex_encode
+]
+import "core/json" [
+  json_parse, json_encode, jobj, jstr, jbool, jint, jarr
+]
+import "core/fs" [
+  fs_open, fs_close, fs_read, fs_write, fs_sync, fs_stat, fs_fstat, fs_list,
+  fs_exists, fs_mkdir_p, fs_read_file, fs_read_text, fs_write_file_atomic,
+  fs_o_rdonly, fs_o_wronly, fs_o_creat, fs_o_excl, fs_o_trunc, fs_o_nofollow
+]
+import "pkg/tcvm_crypto_aead" [
+  tcvm_crypto_aead_ct_eq,
+  tcvm_crypto_aead_is_all_zero,
+  tcvm_crypto_aead_is_low_order_u,
+  tcvm_crypto_aead_hex_decode,
+  tcvm_crypto_aead_hex_encode,
+  tcvm_crypto_aead_aead_encrypt,
+  tcvm_crypto_aead_aead_decrypt,
+  tcvm_crypto_aead_x25519_public,
+  tcvm_crypto_aead_x25519_shared_secret
+]
+
+-- ============================================================================
+-- 1. Pure Security Validators & Secret Scrubbing (caps [])
+-- ============================================================================
+
+export def pp_hw_is_hex64 s =
+  if bytes_len s != 64 then false
+  else
+    let rec go i =
+      if i >= 64 then true
+      else
+        let b = bytes_at s i in
+        if (b >= 48 && b <= 57) || (b >= 97 && b <= 102) then go (i + 1)
+        else false
+    in
+    go 0
+
+export def pp_hw_valid_user u =
+  let n = bytes_len u in
+  if n < 1 || n > 32 then false
+  else
+    let b0 = bytes_at u 0 in
+    if not (is_lower b0 || is_digit b0) then false
+    else
+      let rec go i =
+        if i >= n then true
+        else
+          let b = bytes_at u i in
+          if is_lower b || is_digit b || b == 46 || b == 95 || b == 45 then go (i + 1)
+          else false
+      in
+      go 1
+
+export def pp_hw_valid_session s =
+  let n = bytes_len s in
+  if n < 1 || n > 40 then false
+  else
+    let rec go i =
+      if i >= n then true
+      else
+        let b = bytes_at s i in
+        if is_lower b || is_digit b || b == 46 || b == 95 || b == 45 then go (i + 1)
+        else false
+    in
+    go 0
+
+export def pp_hw_valid_slot s =
+  let n = bytes_len s in
+  if n < 1 || n > 32 then false
+  else
+    let rec go i =
+      if i >= n then true
+      else
+        let b = bytes_at s i in
+        if is_lower b || is_digit b || b == 95 || b == 45 then go (i + 1)
+        else false
+    in
+    go 0
+
+export def pp_hw_valid_key_env k =
+  if bytes_starts_with "USER:" k then
+    pp_hw_valid_slot (bytes_slice_from k 5)
+  else
+    let n = bytes_len k in
+    if n < 1 || n > 64 then false
+    else if not (is_upper (bytes_at k 0)) then false
+    else
+      let rec go i =
+        if i >= n then true
+        else
+          let b = bytes_at k i in
+          if is_upper b || is_digit b || b == 95 then go (i + 1)
+          else false
+      in
+      go 1
+
+export def pp_hw_allowed_llm_hosts = [
+  "api.synthetic.new";
+  "api.openai.com";
+  "api.anthropic.com";
+  "openrouter.ai";
+  "api.fireworks.ai";
+  "generativelanguage.googleapis.com"
+]
+
+def hw_url_chars_clean url =
+  let n = bytes_len url in
+  let rec go i =
+    if i >= n then true
+    else
+      let b = bytes_at url i in
+      if b <= 32 || b >= 127 || b == 35 || b == 92 || b == 64 || b == 63 then false
+      else go (i + 1)
+  in
+  go 0
+
+export def pp_hw_validate_base_url allow_local url =
+  let n = bytes_len url in
+  if n <= 8 || n > 256 || not (hw_url_chars_clean url) then false
+  else if bytes_contains url ".." then false
+  else if bytes_starts_with "https://" url then
+    let rest = bytes_slice_from url 8 in
+    let host_port =
+      match bytes_split_once "/" rest with
+      | <"some" | hp, _> -> hp
+      | _ -> rest
+    in
+    let <host, port_ok> =
+      match bytes_split_once ":" host_port with
+      | <"some" | h, p> -> <ascii_lower h, p == "443">
+      | _ -> <ascii_lower host_port, true>
+    in
+    port_ok && list_mem host pp_hw_allowed_llm_hosts
+  else if allow_local && bytes_starts_with "http://127.0.0.1:" url then
+    let rest = bytes_slice_from url 17 in
+    let port_s =
+      match bytes_split_once "/" rest with
+      | <"some" | ps, _> -> ps
+      | _ -> rest
+    in
+    match bytes_to_int port_s with
+    | <"some" | p> -> p >= 1 && p <= 65535
+    | _ -> false
+  else false
+
+def hw_hex_upper_digit d =
+  match d with
+  | 0 -> "0" | 1 -> "1" | 2 -> "2" | 3 -> "3"
+  | 4 -> "4" | 5 -> "5" | 6 -> "6" | 7 -> "7"
+  | 8 -> "8" | 9 -> "9" | 10 -> "A" | 11 -> "B"
+  | 12 -> "C" | 13 -> "D" | 14 -> "E" | _ -> "F"
+
+def hw_url_encode s =
+  let n = bytes_len s in
+  let rec go i acc =
+    if i >= n then bytes_join "" (list_rev acc)
+    else
+      let b = bytes_at s i in
+      let piece =
+        if is_alnum b || b == 45 || b == 46 || b == 95 || b == 126 then byte_of b
+        else "%" ++ hw_hex_upper_digit (b / 16) ++ hw_hex_upper_digit (b % 16)
+      in
+      go (i + 1) (piece :: acc)
+  in
+  go 0 []
+
+export def pp_hw_scrub_secret text secret =
+  if text == "" || bytes_len secret < 6 then text
+  else
+    let s1 = bytes_replace secret "[REDACTED]" text in
+    let j_raw = json_encode (jstr secret) in
+    let j_esc =
+      if bytes_len j_raw >= 2 then bytes_slice j_raw 1 (bytes_len j_raw - 2)
+      else ""
+    in
+    let s2 =
+      if j_esc != "" && j_esc != secret then bytes_replace j_esc "[REDACTED]" s1
+      else s1
+    in
+    let u_esc = hw_url_encode secret in
+    if u_esc != "" && u_esc != secret then bytes_replace u_esc "[REDACTED]" s2
+    else s2
+
+-- ============================================================================
+-- 2. Pure-Tuna X25519 + RFC 8439 ChaCha20-Poly1305 Key Vault Codec (caps [])
+-- ============================================================================
+
+export def pp_hw_vault_aad user slot =
+  "pp-key:v1:" ++ user ++ ":" ++ slot
+
+export def pp_hw_derive_aead_key shared32 eph_pub32 host_pub32 =
+  let k_hex = bytes_sha256 ("pp-sealed-key:v1:" ++ shared32 ++ eph_pub32 ++ host_pub32) in
+  tcvm_crypto_aead_hex_decode k_hex
+
+export def pp_hw_seal_key_pure eph_priv32 nonce12 host_pub_hex user slot secret_pt =
+  if bytes_len eph_priv32 != 32 then <"err" | "bad_eph_priv">
+  else if bytes_len nonce12 != 12 then <"err" | "bad_nonce">
+  else
+    let? host_pub32 = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim host_pub_hex)) in
+    if bytes_len host_pub32 != 32 then <"err" | "bad_host_pub">
+    else
+      let? eph_pub32 = tcvm_crypto_aead_x25519_public eph_priv32 in
+      let? shared32 = tcvm_crypto_aead_x25519_shared_secret eph_priv32 host_pub32 in
+      if tcvm_crypto_aead_is_all_zero shared32 then <"err" | "zero_shared_secret">
+      else
+        let? aead_key = pp_hw_derive_aead_key shared32 eph_pub32 host_pub32 in
+        let aad = pp_hw_vault_aad user slot in
+        let? ct = tcvm_crypto_aead_aead_encrypt aead_key nonce12 aad secret_pt in
+        <"ok" | <"sealed_key" |
+          "v1",
+          slot,
+          "custom",
+          "***",
+          bytes_slice (bytes_sha256 secret_pt) 0 12,
+          tcvm_crypto_aead_hex_encode host_pub32,
+          tcvm_crypto_aead_hex_encode eph_pub32,
+          tcvm_crypto_aead_hex_encode nonce12,
+          tcvm_crypto_aead_hex_encode ct>>
+
+export def pp_hw_unseal_aead_key aead_key nonce12 ct_raw expected_user expected_slot =
+  let aad = pp_hw_vault_aad expected_user expected_slot in
+  tcvm_crypto_aead_aead_decrypt ct_raw aead_key nonce12 aad
+
+export def pp_hw_unseal_key_envelope priv_hex env_val expected_user expected_slot =
+  match env_val with
+  | <"sealed_key" | ver, slot, _prov, _masked, _fp, host_pub_hex, eph_pub_hex, nonce_hex, ct_hex> ->
+      if ver != "v1" then <"err" | "unsupported_version">
+      else if slot != expected_slot then <"err" | "slot_mismatch">
+      else
+        let? priv32 = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim priv_hex)) in
+        if bytes_len priv32 != 32 then <"err" | "bad_priv_key">
+        else
+          let? host_pub32 = tcvm_crypto_aead_x25519_public priv32 in
+          let host_pub_calc = tcvm_crypto_aead_hex_encode host_pub32 in
+          if not (tcvm_crypto_aead_ct_eq host_pub_calc (ascii_lower (bytes_trim host_pub_hex))) then
+            <"err" | "host_pub_mismatch">
+          else
+            let? eph_pub32 = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim eph_pub_hex)) in
+            let? nonce12 = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim nonce_hex)) in
+            let? ct_raw = tcvm_crypto_aead_hex_decode (ascii_lower (bytes_trim ct_hex)) in
+            if bytes_len eph_pub32 != 32 then <"err" | "bad_eph_pub">
+            else if bytes_len nonce12 != 12 then <"err" | "bad_nonce">
+            else
+              let? shared32 = tcvm_crypto_aead_x25519_shared_secret priv32 eph_pub32 in
+              if tcvm_crypto_aead_is_all_zero shared32 then <"err" | "zero_shared_secret">
+              else
+                let? aead_key = pp_hw_derive_aead_key shared32 eph_pub32 host_pub32 in
+                pp_hw_unseal_aead_key aead_key nonce12 ct_raw expected_user expected_slot
+  | _ -> <"err" | "not_found">
+
+-- ============================================================================
+-- 3. Pure TPK3 Header & Worker-Chain Policy Tables (caps [])
+-- ============================================================================
+
+export def pp_hw_required_worker_packages = [
+  <"pp_os_horse_worker.tpack", "pkg/pp_os_horse_worker">;
+  <"tcvm_horse_runner.tpack", "pkg/tcvm_horse_runner">;
+  <"tcvm_horse_thread.tpack", "pkg/tcvm_horse_thread">;
+  <"tcvm_horse_turn.tpack", "core/horse_turn">;
+  <"tcvm_horse_prompt.tpack", "core/horse_prompt">;
+  <"tcvm_horse_park.tpack", "core/horse_park">;
+  <"tcvm_horse_schedule.tpack", "core/horse_schedule">;
+  <"core_journal.tpack", "core/journal">;
+  <"core_grants.tpack", "core/grants">;
+  <"core_llm.tpack", "core/llm">;
+  <"core_std.tpack", "core/std">;
+  <"core_bytes.tpack", "core/bytes">;
+  <"compiler.tpack", "core/compiler">;
+  <"compiler-package.tpack", "core/compiler-package">
+]
+
+export def pp_hw_optional_trusted_packages = [
+  <"core_json.tpack", "core/json">;
+  <"core_crypto.tpack", "core/crypto">;
+  <"core_fs.tpack", "core/fs">;
+  <"core_http.tpack", "core/http">;
+  <"tcvm_pp_notes.tpack", "pkg/tcvm_pp_notes">;
+  <"tcvm_pp_onetree.tpack", "pkg/tcvm_pp_onetree">;
+  <"pp_os_runtime.tpack", "pkg/pp_os_runtime">;
+  <"tcvm_pricklypear.tpack", "pkg/tcvm_pricklypear">;
+  <"tcvm_crypto_aead.tpack", "pkg/tcvm_crypto_aead">;
+  <"pp_cas_sync.tpack", "pkg/pp_cas_sync">;
+  <"pp_bugs.tpack", "pkg/pp_bugs">;
+  <"pp_factory.tpack", "pkg/pp_factory">;
+  <"pp_drive.tpack", "pkg/pp_drive">;
+  <"pp_htmx.tpack", "pkg/pp_htmx">;
+  <"pp_docs.tpack", "pkg/pp_docs">;
+  <"pp_plans.tpack", "pkg/pp_plans">;
+  <"pp_horse_worker.tpack", "pkg/pp_horse_worker">;
+  <"pp_horse_server.tpack", "pkg/pp_horse_server">
+]
+
+export def pp_hw_worker_optional_pkg_names = [
+  "core/json";
+  "core/fs";
+  "core/http";
+  "pkg/pp_bugs";
+  "pkg/pp_docs";
+  "pkg/pp_horse_worker";
+  "pkg/pp_horse_server";
+  "pkg/tcvm_pp_notes";
+  "pkg/tcvm_pp_onetree"
+]
+
+export def pp_hw_protected_def_prefixes = [
+  "pp_os_horse_";
+  "pp_os_vault_";
+  "pp_horse_worker_";
+  "pp_horse_server_";
+  "pp_hw_";
+  "pp_docs_";
+  "horse_";
+  "tcvm_horse_";
+  "llm_";
+  "journal_";
+  "grant_";
+  "notes_";
+  "onetree_";
+  "compile_"
+]
+
+export def pp_hw_def_is_protected dname =
+  list_fold (fn acc pfx -> acc || bytes_starts_with pfx dname) false pp_hw_protected_def_prefixes
+
+export def pp_hw_parse_tpk3_header raw =
+  if bytes_len raw < 44 then <"err" | "tpk3_truncated">
+  else if bytes_slice raw 0 4 != "TPK3" then <"err" | "tpk3_bad_magic">
+  else
+    let hdr_hash_hex = hex_encode (bytes_slice raw 12 32) in
+    let file_sha = bytes_sha256 raw in
+    <"ok" | <hdr_hash_hex, file_sha>>
+
+export def pp_hw_parse_llm_env_text txt =
+  let lines = bytes_split "\n" txt in
+  list_fold (fn acc raw_line ->
+    let line = bytes_trim raw_line in
+    if line == "" || bytes_starts_with "#" line then acc
+    else
+      match bytes_split_once "=" line with
+      | <"some" | k0, v0> ->
+          let k1 = bytes_trim k0 in
+          let v1 = bytes_trim v0 in
+          let v2 =
+            let vn = bytes_len v1 in
+            if vn >= 2 && ((bytes_at v1 0 == 34 && bytes_at v1 (vn - 1) == 34)
+                           || (bytes_at v1 0 == 39 && bytes_at v1 (vn - 1) == 39)) then
+              bytes_slice v1 1 (vn - 2)
+            else v1
+          in
+          if k1 == "" || v2 == "" then acc
+          else
+            let full_k =
+              if bytes_starts_with "TCVM_VAULT_" k1 then k1
+              else "TCVM_VAULT_" ++ k1
+            in
+            kv_set full_k v2 acc
+      | _ -> acc) [] lines
+
+-- ============================================================================
+-- 4. Filesystem & CAS Vault Operations (caps [fs, store, host])
+-- ============================================================================
+
+def hw_read_regular_nofollow path max_bytes =
+  let flags = fs_o_rdonly + fs_o_nofollow in
+  match fs_open path flags 0 with
+  | <"err" | e> -> <"err" | "open_failed:" ++ e ++ ":" ++ path>
+  | <"ok" | fd> ->
+      let res =
+        match fs_fstat fd with
+        | <"err" | e> -> <"err" | "fstat_failed:" ++ e>
+        | <"ok" | st> ->
+            if st.kind != "file" then <"err" | "not_a_regular_file:" ++ path>
+            else if st.size > max_bytes then <"err" | "file_too_large:" ++ path>
+            else
+              let rec rd off acc =
+                if off >= st.size then <"ok" | bytes_join "" (list_rev acc)>
+                else
+                  let rem = st.size - off in
+                  let ask = if rem > 262144 then 262144 else rem in
+                  match fs_read fd off ask with
+                  | <"err" | e> -> <"err" | "read_failed:" ++ e>
+                  | <"ok" | chunk> ->
+                      let cn = bytes_len chunk in
+                      if cn <= 0 then <"ok" | bytes_join "" (list_rev acc)>
+                      else rd (off + cn) (chunk :: acc)
+              in
+              rd 0 []
+      in
+      let _ = fs_close fd in
+      res
+
+export def pp_hw_read_vault_key_strict path =
+  let flags = fs_o_rdonly + fs_o_nofollow in
+  match fs_open path flags 0 with
+  | <"err" | e> -> <"err" | "cannot_open_vault_key:" ++ e>
+  | <"ok" | fd> ->
+      let res =
+        match fs_fstat fd with
+        | <"err" | e> -> <"err" | "cannot_stat_vault_key:" ++ e>
+        | <"ok" | st> ->
+            if st.kind != "file" then <"err" | "vault_key_not_regular_file">
+            else if (st.mode % 64) != 0 then
+              <"err" | "insecure_vault_key_perms">
+            else
+              match fs_read fd 0 512 with
+              | <"err" | e> -> <"err" | "cannot_read_vault_key:" ++ e>
+              | <"ok" | raw> ->
+                  let h = ascii_lower (bytes_trim raw) in
+                  if pp_hw_is_hex64 h then <"ok" | h>
+                  else <"err" | "invalid_vault_key_hex">
+      in
+      let _ = fs_close fd in
+      res
+
+def hw_parent_dir p =
+  let n = bytes_len p in
+  let rec scan i =
+    if i < 0 then "."
+    else if bytes_at p i == 47 then
+      if i == 0 then "/" else bytes_slice p 0 i
+    else scan (i - 1)
+  in
+  scan (n - 1)
+
+def hw_write_file_mode path mode data =
+  let dir = hw_parent_dir path in
+  let _ = if dir != "." && dir != "/" then fs_mkdir_p dir else <"ok" | <>> in
+  let flags = fs_o_wronly + fs_o_creat + fs_o_trunc + fs_o_nofollow in
+  match fs_open path flags mode with
+  | <"err" | e> -> <"err" | "write_open_failed:" ++ e>
+  | <"ok" | fd> ->
+      let res =
+        match fs_fstat fd with
+        | <"err" | e> -> <"err" | "fstat_failed:" ++ e>
+        | <"ok" | st> ->
+            if mode == 384 && (st.mode % 64) != 0 then
+              <"err" | "failed_to_enforce_0600">
+            else
+              (match fs_write fd 0 data with
+               | <"err" | e> -> <"err" | "write_failed:" ++ e>
+               | <"ok" | _> ->
+                   let _ = fs_sync fd in
+                   <"ok" | <>>)
+      in
+      let _ = fs_close fd in
+      res
+
+def hw_store_save rname val =
+  let h = prim("store.put", val) in
+  let prev = prim("store.get_root", rname) in
+  if prim("store.cas_root", rname, prev, h) then <"ok" | h>
+  else
+    let prev2 = prim("store.get_root", rname) in
+    if prim("store.cas_root", rname, prev2, h) then <"ok" | h>
+    else <"err" | "cas_conflict">
+
+def hw_store_load rname =
+  match prim("store.get_root", rname) with
+  | <true, h> ->
+      (match prim("store.get", h) with
+       | <true, v> -> <"some" | h, v>
+       | _ -> <"none" |>)
+  | _ -> <"none" |>
+
+def rec hw_gen_x25519_keypair attempts =
+  if attempts <= 0 then <"err" | "rng_failed">
+  else
+    let raw32 = prim("host.random_bytes", 32) in
+    if bytes_len raw32 != 32 then hw_gen_x25519_keypair (attempts - 1)
+    else
+      match tcvm_crypto_aead_x25519_public raw32 with
+      | <"ok" | pub32> when bytes_len pub32 == 32 && not (tcvm_crypto_aead_is_low_order_u pub32) ->
+          <"ok" | <tcvm_crypto_aead_hex_encode raw32, tcvm_crypto_aead_hex_encode pub32>>
+      | _ -> hw_gen_x25519_keypair (attempts - 1)
+
+export def pp_hw_init_vault key_path pub_path =
+  let kp_res =
+    if fs_exists key_path then
+      let? priv_hex = pp_hw_read_vault_key_strict key_path in
+      let? priv32 = tcvm_crypto_aead_hex_decode priv_hex in
+      let? pub32 = tcvm_crypto_aead_x25519_public priv32 in
+      let pub_hex = tcvm_crypto_aead_hex_encode pub32 in
+      let? _ = hw_write_file_mode pub_path 420 (pub_hex ++ "\n") in
+      <"ok" | pub_hex>
+    else
+      let? <priv_hex, pub_hex> = hw_gen_x25519_keypair 8 in
+      let? _ = hw_write_file_mode key_path 384 (priv_hex ++ "\n") in
+      let? _ = hw_write_file_mode pub_path 420 (pub_hex ++ "\n") in
+      <"ok" | pub_hex>
+  in
+  match kp_res with
+  | <"err" | e> -> <"err" | e>
+  | <"ok" | pub_hex> ->
+      let? h = hw_store_save "vault/system/pubkey" pub_hex in
+      <"ok" | json_encode (jobj [
+        <"ok", jbool true>;
+        <"pubkey", jstr pub_hex>;
+        <"hash", jstr h>
+      ])>
+
+export def pp_hw_unseal_slot vault_key_path user slot =
+  let clean_slot = ascii_lower (bytes_trim slot) in
+  if not (pp_hw_valid_user user) then <"err" | "invalid_user">
+  else if not (pp_hw_valid_slot clean_slot) then <"err" | "invalid_slot">
+  else
+    let? priv_hex = pp_hw_read_vault_key_strict vault_key_path in
+    match hw_store_load ("vault/u/" ++ user ++ "/slot/" ++ clean_slot) with
+    | <"none" |> -> <"err" | "sealed_key_not_found">
+    | <"some" | _, env_val> ->
+        pp_hw_unseal_key_envelope priv_hex env_val user clean_slot
+
+-- ============================================================================
+-- 5. Fail-Closed Worker Image Integrity Verifier (`verify_worker_image_integrity`)
+-- ============================================================================
+
+def hw_env_or name fallback =
+  match prim("host.env_get", name) with
+  | <true, v> when bytes_trim v != "" -> bytes_trim v
+  | _ -> fallback
+
+def hw_split_colon_dirs s =
+  list_filter (fn d -> d != "" && fs_exists d) (list_map bytes_trim (bytes_split ":" s))
+
+def hw_discover_trusted_dirs _ =
+  let env_dirs = hw_env_or "PP_TRUSTED_TPACKS_DIR" "" in
+  let primary =
+    if env_dirs != "" then hw_split_colon_dirs env_dirs
+    else
+      let defaults = [
+        "/opt/pricklypear-os/tpacks";
+        "./bundles";
+        "../tuna-native/libraries";
+        "../tuna-native/seed";
+        "../tpack-repos/tcvm-horse/bundles";
+        "../tpack-repos/tcvm-pricklypear/bundles";
+        "../tpack-repos/tcvm-pp-notes/bundles";
+        "../tpack-repos/tcvm-pp-onetree/bundles"
+      ] in
+      list_filter fs_exists defaults
+  in
+  let extra_env = hw_env_or "PP_TRUSTED_CATALOG_DIR" "" in
+  let extra =
+    if extra_env != "" then hw_split_colon_dirs extra_env
+    else list_filter fs_exists ["/opt/pricklypear-os/catalog"]
+  in
+  <primary, extra>
+
+def hw_find_file_in_dirs dirs fname =
+  let rec go ds =
+    match ds with
+    | [] -> <"none" |>
+    | d :: rest ->
+        let p = d ++ "/" ++ fname in
+        if fs_exists p then <"some" | p> else go rest
+  in
+  go dirs
+
+def hw_collect_expected_pkg_map dirs =
+  let load_one acc pair =
+    match pair with
+    | <fname, pname> ->
+        (match hw_find_file_in_dirs dirs fname with
+         | <"none" |> -> <"ok" | acc>
+         | <"some" | fpath> ->
+             let? raw = hw_read_regular_nofollow fpath 33554432 in
+             let? <hdr_h, fsha> = pp_hw_parse_tpk3_header raw in
+             <"ok" | kv_set pname <hdr_h, fsha, fpath> acc>)
+    | _ -> <"ok" | acc>
+  in
+  let all_specs = list_append pp_hw_required_worker_packages pp_hw_optional_trusted_packages in
+  let rec go xs acc =
+    match xs with
+    | [] -> <"ok" | acc>
+    | x :: rest ->
+        let? acc2 = load_one acc x in
+        go rest acc2
+  in
+  go all_specs []
+
+def hw_collect_extra_trusted_hashes extra_dirs =
+  let rec scan_dirs ds acc =
+    match ds with
+    | [] -> acc
+    | d :: rest ->
+        let acc2 =
+          match fs_list d with
+          | <"ok" | entries> ->
+              list_fold (fn a e ->
+                let n = bytes_len e.name in
+                if n > 6 && bytes_slice e.name (n - 6) 6 == ".tpack" then
+                  match hw_read_regular_nofollow (d ++ "/" ++ e.name) 33554432 with
+                  | <"ok" | raw> ->
+                      (match pp_hw_parse_tpk3_header raw with
+                       | <"ok" | <hh, fsha>> -> kv_set hh fsha a
+                       | _ -> a)
+                  | _ -> a
+                else a) acc entries
+          | _ -> acc
+        in
+        scan_dirs rest acc2
+  in
+  scan_dirs extra_dirs []
+
+def hw_check_no_shadowing pname defs_kv =
+  let rec go xs =
+    match xs with
+    | [] -> <"ok" | <>>
+    | pair :: rest ->
+        (match pair with
+         | <dname, _> ->
+             if pp_hw_def_is_protected dname then
+               <"err" | "untrusted package " ++ pname ++ " attempts to shadow protected worker def " ++ dname>
+             else go rest
+         | _ -> <"err" | "malformed_def_entry_in_" ++ pname>)
+  in
+  go defs_kv
+
+def hw_validate_core_pkgs_list core_pkgs =
+  let rec go xs acc =
+    match xs with
+    | [] -> <"ok" | list_rev acc>
+    | pair :: rest ->
+        (match pair with
+         | <pname, phash> ->
+             if pname == "" then <"err" | "empty_package_name_in_system_main">
+             else if not (pp_hw_is_hex64 phash) then
+               <"err" | "invalid_package_hash_for_" ++ pname>
+             else if kv_get pname acc != <"none" |> then
+               <"err" | "duplicate_package_in_system_main:" ++ pname>
+             else go rest (kv_set pname phash acc)
+         | _ -> <"err" | "malformed_package_entry_in_system_main">)
+  in
+  go core_pkgs []
+
+def hw_verify_required_present expected_map image_pkgs =
+  let rec go reqs =
+    match reqs with
+    | [] -> <"ok" | <>>
+    | <fname, pname> :: rest ->
+        (match kv_get pname expected_map with
+         | <"none" |> -> <"err" | "missing_trusted_tpack_on_disk:" ++ fname>
+         | <"some" | <exp_h, _, _>> ->
+             (match kv_get pname image_pkgs with
+              | <"none" |> -> <"err" | "required_worker_package_missing:" ++ pname>
+              | <"some" | got_h> ->
+                  if got_h != exp_h then
+                    <"err" | "worker_package_hash_mismatch:" ++ pname>
+                  else go rest))
+  in
+  go pp_hw_required_worker_packages
+
+def hw_verify_one_pkg_chunk store_dir expected_map extra_map pname phash =
+  let cpath = store_dir ++ "/chunks/" ++ bytes_slice phash 0 2 ++ "/" ++ phash ++ ".tpack" in
+  let? raw = hw_read_regular_nofollow cpath 33554432 in
+  let? <hdr_h, csha> = pp_hw_parse_tpk3_header raw in
+  if hdr_h != phash then <"err" | "chunk_header_hash_mismatch:" ++ pname>
+  else
+    match kv_get pname expected_map with
+    | <"some" | <exp_h, exp_sha, _>> ->
+        if phash != exp_h then <"err" | "trusted_package_hash_mismatch:" ++ pname>
+        else if csha == exp_sha then <"ok" | <>>
+        else
+          -- Fallback to full native Merkle verification when chunk encoding differs
+          (match prim("store.get", phash) with
+           | <true, pkg_tr> ->
+               if prim("tree.hash", pkg_tr) != exp_h then <"err" | "tampered_chunk_merkle:" ++ pname>
+               else
+                 (match pkg_tr with
+                  | <"pkg", <inner_name, <_, <_, <_, _>>>>> ->
+                      if inner_name != pname then <"err" | "package_name_mismatch:" ++ pname>
+                      else <"ok" | <>>
+                  | _ -> <"err" | "invalid_pkg_tree:" ++ pname>)
+           | _ -> <"err" | "unreadable_chunk:" ++ pname>)
+    | <"none" |> ->
+        if list_mem pname pp_hw_worker_optional_pkg_names then
+          <"err" | "worker_adjacent_package_without_trusted_tpack:" ++ pname>
+        else
+          (match kv_get phash extra_map with
+           | <"some" | exp_extra_sha> when exp_extra_sha == csha -> <"ok" | <>>
+           | _ ->
+               -- Untrusted / extra opt-in package: full native Merkle + anti-shadowing check
+               (match prim("store.get", phash) with
+                | <true, pkg_tr> ->
+                    if prim("tree.hash", pkg_tr) != phash then <"err" | "tampered_extra_chunk:" ++ pname>
+                    else
+                      (match pkg_tr with
+                       | <"pkg", <inner_name, <_, <_, <_, defs_kv>>>>> ->
+                           if inner_name != pname then
+                             <"err" | "extra_package_name_spoofing:" ++ pname>
+                           else if kv_get inner_name expected_map != <"none" |>
+                                   || list_mem inner_name pp_hw_worker_optional_pkg_names then
+                             <"err" | "extra_package_spoofs_protected:" ++ inner_name>
+                           else hw_check_no_shadowing pname defs_kv
+                       | _ -> <"err" | "invalid_extra_pkg_tree:" ++ pname>)
+                | _ -> <"err" | "unreadable_extra_chunk:" ++ pname>))
+
+export def pp_hw_verify_worker_image_integrity store_dir =
+  let <primary_dirs, extra_dirs> = hw_discover_trusted_dirs <> in
+  if primary_dirs == [] then <"err" | "no_trusted_tpacks_dir_found">
+  else
+    let? expected_map = hw_collect_expected_pkg_map primary_dirs in
+    let extra_map = hw_collect_extra_trusted_hashes extra_dirs in
+    let img_root_path = store_dir ++ "/roots/system_2fmain.root" in
+    let? img_h_raw = hw_read_regular_nofollow img_root_path 256 in
+    let img_h = ascii_lower (bytes_trim img_h_raw) in
+    if not (pp_hw_is_hex64 img_h) then <"err" | "invalid_system_main_root_hash">
+    else
+      let img_chunk_path = store_dir ++ "/chunks/" ++ bytes_slice img_h 0 2 ++ "/" ++ img_h ++ ".tpack" in
+      let? img_raw = hw_read_regular_nofollow img_chunk_path 16777216 in
+      let? <img_hdr_h, _> = pp_hw_parse_tpk3_header img_raw in
+      if img_hdr_h != img_h then <"err" | "system_main_header_hash_mismatch">
+      else
+        match prim("store.get", img_h) with
+        | <true, img_tr> ->
+            if prim("tree.hash", img_tr) != img_h then <"err" | "system_main_merkle_mismatch">
+            else
+              (match img_tr with
+               | <"image", <core_pkgs, <overlay_defs, _prev>>> ->
+                   if overlay_defs != <> then <"err" | "unexpected_overlay_defs_in_system_main">
+                   else
+                     let? image_pkgs = hw_validate_core_pkgs_list core_pkgs in
+                     let? _ = hw_verify_required_present expected_map image_pkgs in
+                     let rec chk_all xs =
+                       match xs with
+                       | [] -> <"ok" | image_pkgs>
+                       | <pn, ph> :: rest ->
+                           let? _ = hw_verify_one_pkg_chunk store_dir expected_map extra_map pn ph in
+                           chk_all rest
+                       | _ -> <"err" | "malformed_image_pkg">
+                     in
+                     chk_all image_pkgs
+               | _ -> <"err" | "system_main_invalid_image_tree">)
+        | _ -> <"err" | "system_main_chunk_unreadable">
+
+-- ============================================================================
+-- 6. CLI Entrypoint (`pp-horse-worker-bin`)
+-- ============================================================================
+
+export def pp_hw_self_test_x25519 _ =
+  let host_priv_hex = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a" in
+  let eph_priv_hex  = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb" in
+  let nonce_hex     = "070000004041424344454647" in
+  let secret_val    = "sk-pure-tuna-horse-key-9999" in
+  match <tcvm_crypto_aead_hex_decode host_priv_hex, tcvm_crypto_aead_hex_decode eph_priv_hex, tcvm_crypto_aead_hex_decode nonce_hex> with
+  | << "ok" | hpriv>, <"ok" | epriv>, <"ok" | nonce>> ->
+      (match tcvm_crypto_aead_x25519_public hpriv with
+       | <"ok" | hpub> ->
+           let hpub_hex = tcvm_crypto_aead_hex_encode hpub in
+           (match pp_hw_seal_key_pure epriv nonce hpub_hex "admin" "openai" secret_val with
+            | <"ok" | env_v> ->
+                let ok1 = pp_hw_unseal_key_envelope host_priv_hex env_v "admin" "openai" == <"ok" | secret_val> in
+                let rej_u = match pp_hw_unseal_key_envelope host_priv_hex env_v "eve" "openai" with | <"err" | _> -> true | _ -> false in
+                let rej_s = match pp_hw_unseal_key_envelope host_priv_hex env_v "admin" "fireworks" with | <"err" | _> -> true | _ -> false in
+                let rej_k = match pp_hw_unseal_key_envelope eph_priv_hex env_v "admin" "openai" with | <"err" | _> -> true | _ -> false in
+                if ok1 && rej_u && rej_s && rej_k then "ok" else "fail"
+            | _ -> "fail_seal")
+       | _ -> "fail_pub")
+  | _ -> "fail_hex"
+
+def hw_exit_err code msg =
+  let _ = prim("cli.stderr_write", msg ++ "\n") in
+  prim("cli.exit", code)
+
+def hw_exit_ok msg =
+  let _ = prim("cli.stdout_write", msg ++ "\n") in
+  prim("cli.exit", 0)
+
+export def main _ =
+  let args = prim("cli.args", <>) in
+  match args with
+  | "selftest" :: _ ->
+      let r = pp_hw_self_test_x25519 <> in
+      if r == "ok" then hw_exit_ok "ok" else hw_exit_err 1 ("selftest failed: " ++ r)
+  | "init-vault" :: key_path :: pub_path :: _ ->
+      (match pp_hw_init_vault key_path pub_path with
+       | <"ok" | out> -> hw_exit_ok out
+       | <"err" | e> -> hw_exit_err 1 ("ERROR: init-vault failed: " ++ e))
+  | "unseal-test" :: user :: slot :: _ ->
+      let vault_key = hw_env_or "PP_VAULT_KEY" "/etc/pricklypear/vault.key" in
+      if hw_env_or "PP_ALLOW_UNSEAL_TEST" "" != "1" then
+        hw_exit_err 2 "ERROR: --unseal-test is disabled; set PP_ALLOW_UNSEAL_TEST=1 to enable."
+      else
+        (match pp_hw_unseal_slot vault_key user slot with
+         | <"ok" | pt> -> hw_exit_ok pt
+         | <"err" | e> ->
+             let err_json = json_encode (jobj [<"ok", jbool false>; <"error", jstr e>]) in
+             let _ = prim("cli.stdout_write", err_json ++ "\n") in
+             prim("cli.exit", 1))
+  | "verify-integrity" :: _ ->
+      let store_dir = hw_env_or "PP_STORE_DIR" "/var/lib/pricklypear/store" in
+      (match pp_hw_verify_worker_image_integrity store_dir with
+       | <"ok" | pkgs> ->
+           let pkg_j = jobj (list_map (fn p -> match p with | <k, v> -> <k, jstr v> | _ -> <"", jstr "">) pkgs) in
+           hw_exit_ok (json_encode (jobj [<"ok", jbool true>; <"packages", pkg_j>]))
+       | <"err" | e> ->
+           let crit = json_encode (jobj [
+             <"level", jstr "CRITICAL">;
+             <"event", jstr "worker_image_integrity_failed">;
+             <"store", jstr store_dir>;
+             <"error", jstr e>
+           ]) in
+           hw_exit_err 1 crit)
+  | _ ->
+      hw_exit_err 2 "usage: pp-horse-worker-bin <init-vault KEY PUB | unseal-test USER SLOT | verify-integrity | selftest>"
+
+-- ============================================================================
+-- 7. Pure Acceptance Specs (`tcvm verify`)
+-- ============================================================================
+
+def test_validators _ =
+  pp_hw_valid_user "alice"
+  && pp_hw_valid_user "dev-1.user_ok"
+  && not (pp_hw_valid_user "")
+  && not (pp_hw_valid_user "../root")
+  && not (pp_hw_valid_user "Alice")
+  && pp_hw_valid_session "s_1234.main-1"
+  && not (pp_hw_valid_session "")
+  && not (pp_hw_valid_session "bad/sess")
+  && pp_hw_valid_key_env "USER:fireworks"
+  && pp_hw_valid_key_env "OPENAI_API_KEY"
+  && not (pp_hw_valid_key_env "USER:../evil")
+  && not (pp_hw_valid_key_env "lowercase_env")
+  && pp_hw_validate_base_url false "https://api.fireworks.ai/inference/v1"
+  && pp_hw_validate_base_url false "https://api.openai.com:443/v1"
+  && pp_hw_validate_base_url false "https://api.anthropic.com/v1"
+  && pp_hw_validate_base_url false "https://api.synthetic.new/openai/v1"
+  && pp_hw_validate_base_url false "https://openrouter.ai/api/v1"
+  && pp_hw_validate_base_url false "https://generativelanguage.googleapis.com/v1beta"
+  && not (pp_hw_validate_base_url false "http://api.openai.com/v1")
+  && not (pp_hw_validate_base_url false "https://evil.example.com/v1")
+  && not (pp_hw_validate_base_url false "https://api.openai.com:8443/v1")
+  && not (pp_hw_validate_base_url false "https://user@api.openai.com/v1")
+  && not (pp_hw_validate_base_url false "https://api.openai.com/v1/../admin")
+  && not (pp_hw_validate_base_url false "http://127.0.0.1:8080/v1")
+  && pp_hw_validate_base_url true "http://127.0.0.1:18099/v1"
+  && not (pp_hw_validate_base_url true "http://127.0.0.1:99999/v1")
+
+def test_scrub_and_env _ =
+  let sec = "fw_secret+key/123" in
+  let msg = "Bearer " ++ sec ++ " and url=" ++ hw_url_encode sec in
+  let scrubbed = pp_hw_scrub_secret msg sec in
+  let env_kv = pp_hw_parse_llm_env_text "# comment\nFIREWORKS_API_KEY=\"fw_123\"\nTCVM_VAULT_OPENAI_KEY='sk_456'\n" in
+  not (bytes_contains scrubbed sec)
+  && not (bytes_contains scrubbed (hw_url_encode sec))
+  && bytes_contains scrubbed "[REDACTED]"
+  && kv_get "TCVM_VAULT_FIREWORKS_API_KEY" env_kv == <"some" | "fw_123">
+  && kv_get "TCVM_VAULT_OPENAI_KEY" env_kv == <"some" | "sk_456">
+
+def test_aead_and_shadowing _ =
+  let shared_hex = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742" in
+  let eph_hex    = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f" in
+  let host_hex   = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a" in
+  let nonce_hex  = "070000004041424344454647" in
+  let secret_val = "sk-test-horse-vault-12345" in
+  let aead_ok =
+    match <tcvm_crypto_aead_hex_decode shared_hex, tcvm_crypto_aead_hex_decode eph_hex, tcvm_crypto_aead_hex_decode host_hex, tcvm_crypto_aead_hex_decode nonce_hex> with
+    | << "ok" | sh32>, <"ok" | ep32>, <"ok" | hp32>, <"ok" | nonce12>> ->
+        (match pp_hw_derive_aead_key sh32 ep32 hp32 with
+         | <"ok" | aead_key> ->
+             let aad = pp_hw_vault_aad "admin" "openai" in
+             (match tcvm_crypto_aead_aead_encrypt aead_key nonce12 aad secret_val with
+              | <"ok" | ct> ->
+                  pp_hw_unseal_aead_key aead_key nonce12 ct "admin" "openai" == <"ok" | secret_val>
+                  && (match pp_hw_unseal_aead_key aead_key nonce12 ct "eve" "openai" with | <"err" | _> -> true | _ -> false)
+                  && (match pp_hw_unseal_aead_key aead_key nonce12 ct "admin" "anthropic" with | <"err" | _> -> true | _ -> false)
+              | _ -> false)
+         | _ -> false)
+    | _ -> false
+  in
+  let shad_ok =
+    pp_hw_def_is_protected "pp_os_horse_worker_tick"
+    && pp_hw_def_is_protected "pp_os_vault_get_sealed"
+    && pp_hw_def_is_protected "pp_horse_worker_serve"
+    && pp_hw_def_is_protected "compile_program_source"
+    && not (pp_hw_def_is_protected "pp_app_todo_view")
+    && (match pp_hw_parse_tpk3_header "NOPE" with | <"err" | "tpk3_truncated"> -> true | _ -> false)
+    && (match pp_hw_parse_tpk3_header ("BAD4" ++ "0123456789012345678901234567890123456789") with
+        | <"err" | "tpk3_bad_magic"> -> true | _ -> false)
+    && (match hw_check_no_shadowing "pkg/evil" [<"pp_os_vault_steal", 1>] with | <"err" | _> -> true | _ -> false)
+    && (match hw_check_no_shadowing "pkg/good" [<"my_app_view", 1>] with | <"ok" | _> -> true | _ -> false)
+  in
+  aead_ok && shad_ok
+
+spec pp_hw_validate_base_url
+  "Fail-closed Horse worker URL allowlist, key_env/user validators, secret scrubbing, and llm.env parser."
+  status implemented
+  caps []
+  accept "enforces strict HTTPS provider allowlist and user/session/key_env rules" =
+    test_validators <>
+  accept "scrubs raw and URL-encoded secrets and parses llm.env key assignments" =
+    test_scrub_and_env <>
+
+spec pp_hw_unseal_key_envelope
+  "Pure-Tuna X25519 + RFC 8439 ChaCha20-Poly1305 vault unsealer and anti-shadowing integrity guards."
+  status implemented
+  caps []
+  accept "round-trips AEAD sealed API keys with strict AAD binding and enforces TPK3 header + anti-shadowing checks" =
+    test_aead_and_shadowing <>

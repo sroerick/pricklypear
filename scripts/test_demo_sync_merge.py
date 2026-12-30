@@ -241,7 +241,7 @@ def main() -> int:
         blob_env["PP_BLOB_BACKEND"] = "local"
         blob_env["PP_EXPORT_BASE_BIN"] = str(BASE_BIN)
         blob_proc = subprocess.Popen(
-            [sys.executable, str(BLOBD), "--bind", "127.0.0.1", "--port", str(blob_port)],
+            [str(BLOBD), "--bind", "127.0.0.1", "--port", str(blob_port)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=blob_env,
         )
         procs.append(blob_proc)
@@ -409,7 +409,7 @@ def main() -> int:
         dsync_env["PP_VAULT_KEY"] = str(docker_secrets / "vault.key")
         dsync_env["PP_SYNC_INTERVAL"] = "1"
         dsync_proc = subprocess.Popen(
-            [sys.executable, str(SYNCD)],
+            [str(SYNCD)],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=dsync_env,
         )
         procs.append(dsync_proc)

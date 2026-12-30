@@ -3,6 +3,8 @@
 	encode gzip zstd
 	request_header -X-Pricklypear-User
 	request_header -X-Pricklypear-Admin
+	request_header -X-Pricklypear-Plan
+	request_header -X-Pricklypear-Blob-Quota
 	request_header -X-PP-Branch
 	@shutdown path_regexp shutdown (?i)^/(_?shutdown)(/|$)
 	respond @shutdown 403
@@ -32,6 +34,14 @@
 		reverse_proxy 127.0.0.1:18087 {
 			header_up X-Real-IP {remote_host}
 			flush_interval -1
+		}
+	}
+
+	# --- Capability-Separated Stripe Billing Sidecar (opt-in) ---
+	@billing_api path /api/billing/*
+	handle @billing_api {
+		reverse_proxy 127.0.0.1:18088 {
+			header_up X-Real-IP {remote_host}
 		}
 	}
 
@@ -196,6 +206,14 @@
 		reverse_proxy 127.0.0.1:18087 {
 			header_up X-Real-IP {remote_host}
 			flush_interval -1
+		}
+	}
+
+	# --- Capability-Separated Stripe Billing Sidecar (opt-in) ---
+	@billing_api path /api/billing/*
+	handle @billing_api {
+		reverse_proxy 127.0.0.1:18088 {
+			header_up X-Real-IP {remote_host}
 		}
 	}
 

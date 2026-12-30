@@ -1,0 +1,46 @@
+[Unit]
+Description=Pricklypear Capability-Separated Stripe Billing Sidecar
+After=network-online.target pricklypear-os.service
+Wants=network-online.target pricklypear-os.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=pricklypear-blobs
+Group=pricklypear-blobs
+UMask=0027
+Environment=PP_CORE_URL=http://127.0.0.1:18080
+Environment=PP_BILLING_BIND=127.0.0.1
+Environment=PP_BILLING_PORT=18088
+EnvironmentFile=-/etc/pricklypear/billing.env
+ExecStart=/usr/bin/python3 /usr/local/bin/pp-billing
+Restart=on-failure
+RestartSec=2s
+LimitNOFILE=4096
+TasksMax=64
+MemoryMax=128M
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+InaccessiblePaths=/etc/pricklypear /var/lib/pricklypear/store /var/lib/pricklypear/blobs /var/lib/pricklypear/suite
+
+[Install]
+WantedBy=multi-user.target
