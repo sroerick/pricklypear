@@ -16,7 +16,7 @@ on:
 env:
   REGISTRY: ghcr.io
   TUNA_REPO: sroerick/tuna
-  TUNA_VERSION: v0.4.1
+  TUNA_VERSION: v0.4.2
 
 permissions:
   contents: read
